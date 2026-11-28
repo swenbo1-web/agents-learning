@@ -34,9 +34,16 @@ class AtomicPublicDeliveryTests(unittest.TestCase):
         r.task_update(project, conversation, "continue", status="delivered", expected_task_id=task["id"],
                       expected_write_version=task["write_version"])
         text = text if text is not None else ("Result " + "保留原限制。" * reply_chars)[:reply_chars]
-        stop, _ = r._event(project, conversation, "Stop", {"last_assistant_message": text},
+        capture = {"last_assistant_message": text}
+        if host == "antigravity":
+            # Exercise the already-persisted native public projection from a DB
+            # before the typed Stop index was added, with the real AG contract.
+            capture.update(source="antigravity_public_hook", completion="complete", termination_reason="NO_TOOL_CALL",
+                capture_coverage={"workspace_association": "installed_workspace", "trajectory_identity": "current",
+                    "finalModelOutput": {"available": True, "truncated": False, "full_original_available": True}})
+        stop, _ = r._event(project, conversation, "Stop", capture,
             outcome="reported", task_id=task["id"], task_revision=task["revision"])
-        r._work_capture_event(project, stop["id"], workspace, raw={"last_assistant_message": text})
+        r._work_capture_event(project, stop["id"], workspace, raw=capture)
         if before_seal:
             before_seal(r, project, stop)
         with r.transaction():

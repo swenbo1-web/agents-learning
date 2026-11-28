@@ -96,6 +96,8 @@ def install_storage(runtime):
     runtime.db.execute("CREATE INDEX IF NOT EXISTS antigravity_receipt_raw ON antigravity_receipts(project,conversation,raw_digest)")
     runtime.db.execute("CREATE INDEX IF NOT EXISTS antigravity_receipt_recency ON "
                        "antigravity_receipts(project,kind,host_epoch,created DESC,event_key DESC)")
+    from .antigravity_stop_diagnostics import install
+    install(runtime)
 
 
 def _number(raw, field):
@@ -534,6 +536,8 @@ class AntigravityAdapter:
                                 window["execution_user_digest"] = None
                 self.runtime._event(project, conversation, "AntigravityPublicWindow", window,
                     event_id=["antigravity-public-window", conversation, pre_key])
+                observed["_history_boundary"] = digest([window.get("path_digest"), window.get("file_identity"),
+                    window.get("branch_identity"), window["user_step"], window["user_digest"], prior_stop_id])
                 observed["public_window"] = {"available": True, "reason": "bound",
                                              "trailing_system_steps": len(trailing)}
                 if native_prompt:
@@ -877,6 +881,7 @@ class AntigravityAdapter:
         if fresh and observed["fullyIdle"]:
             self.runtime._execution_fence(project, conversation, "antigravity_execution_stopped")
         if fresh:
+            from .antigravity_stop_diagnostics import record, result
             text = observed.get("finalModelOutput")
             complete = (observed["fullyIdle"] and observed["terminationReason"] in {"model_stop", "NO_TOOL_CALL"}
                         and not observed["error"]
@@ -886,6 +891,7 @@ class AntigravityAdapter:
             if isinstance(text, str) and (final_coverage.get("truncated")
                                          or final_coverage.get("full_original_available") is False):
                 complete = False
+            stop_result = result(observed, complete)
             # 原生终止事实与公开说明分别留证。停止不等于任务交付，部分输出
             # 仍可作为 reported 工作记录，但不能触发交付案例或AI阶段摘要。
             if isinstance(text, str) and text.strip():
@@ -903,12 +909,14 @@ class AntigravityAdapter:
                     task_write_version=task["write_version"] if task else None,
                     execution_epoch=task["execution_epoch"] if task else None,
                     outcome="reported" if observed_public("Stop", payload) else "unknown")
+                record(self.runtime, project, event["id"], public["id"], stop_result)
                 if public_fresh:
                     if complete:
                         self.runtime._capture_delivery(project, conversation, task, public, payload)
                     self.runtime._work_capture_safely(project, public["id"], str(self.workspace), raw=payload,
                                                       summarize=complete, conversation=conversation)
             else:
+                record(self.runtime, project, event["id"], None, stop_result)
                 self.runtime._work_capture_safely(project, event["id"], str(self.workspace), raw=observed,
                                                   summarize=complete, conversation=conversation)
         # 后置签名也必须在相同快照内取得，不能接纳提交后出现的新任务。
@@ -1124,6 +1132,7 @@ class AntigravityAdapter:
             if event != "Stop" and len(mounted) == 1 and not trajectory["ambiguous"]:
                 self._transcript_public(project, conversation, observed, raw,
                                         epoch, generation, phase_guard)
+        work_refresh = None
         if event == "PreInvocation":
             self._public_input(project, conversation, observed, event_key, phase_guard)
             source_event_id = None
@@ -1141,12 +1150,17 @@ class AntigravityAdapter:
             # but cannot become a new query or inherit an old continuation.
             query = fault["query"] if fault and fault["query"].strip() else (
                 observed.get("lastUserInput", "") if complete_input else "")
+            if complete_input and query.strip() and not fault and len(mounted) == 1 and not trajectory["ambiguous"]:
+                from .antigravity_work_context import AntigravityWorkRefresh
+                prompt_scope = observed.get("_history_boundary") or source_event_id or digest(query)
+                work_refresh = AntigravityWorkRefresh(r, project, conversation,
+                    [epoch, governance_epoch, generation, task_signature, prompt_scope])
             outcome = {}
             text = r._context(project, conversation,
                               query=query, context_handle=access["context_handle"],
                               expected_epoch=epoch, delivery="ephemeral", _phase_guard=phase_guard, _outcome=outcome,
                               workspace=str(self.workspace), raw=raw, _query_available=bool(query.strip()),
-                              _source_event_id=source_event_id)
+                              _source_event_id=source_event_id, _work_refresh=work_refresh)
             if fault:
                 with r.transaction():
                     phase_guard()
@@ -1223,6 +1237,8 @@ class AntigravityAdapter:
             else:
                 r.db.execute("UPDATE antigravity_receipts SET state='complete',output=? WHERE project=? AND conversation=? AND event_key=?",
                              (encode(output), project, conversation, event_key))
+            if work_refresh is not None:
+                work_refresh.commit(output)
         if event == "Stop" and observed["fullyIdle"]:
             self._schedule(project, governance_epoch, phase_guard)
         elif event == "PreInvocation" and len(mounted) == 1 and not trajectory["ambiguous"]:

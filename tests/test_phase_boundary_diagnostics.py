@@ -7,8 +7,10 @@ import time
 import unittest
 from unittest.mock import patch
 
+from agent_learning.antigravity import AntigravityAdapter
 from agent_learning.phase_boundary_diagnostics import delivery_boundary_diagnostics, EVENT_SCAN_LIMIT, SAMPLE_LIMIT
-from agent_learning.phase_review import configure, status
+from agent_learning.phase_review import configure, seal_phase, status
+from agent_learning.phase_seal_recovery import recover, request
 from agent_learning.runtime import Runtime
 
 
@@ -90,6 +92,98 @@ class PhaseBoundaryDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(item["delivery_version"], phase["delivery_version"])
                 self.assertEqual(item["current_task_relation"], "task_changed")
                 self.assertEqual(r.db.execute("SELECT state,event_id FROM review_phases WHERE id=?", (phase["id"],)).fetchone()[0], "awaiting_stop")
+
+    def antigravity_stop(self, r, **override):
+        return AntigravityAdapter(r, self.workspace).handle("Stop", {
+            "conversationId": "chat", "workspacePaths": [str(self.workspace)], "fullyIdle": True,
+            "terminationReason": "NO_TOOL_CALL", "executionNum": 0, **override})
+
+    def test_antigravity_stop_distinguishes_matching_failure_and_public_coverage(self):
+        for args, reason in (({"terminationReason": "ERROR", "error": "SECRET_ERROR"}, "antigravity_stop_error"),
+                             ({"fullyIdle": False}, "antigravity_stop_not_terminal"),
+                             ({}, "antigravity_stop_public_missing"),
+                             ({"finalModelOutput": "SECRET" * 9000}, "antigravity_stop_public_partial")):
+            with self.subTest(reason=reason):
+                r, p = self.runtime("antigravity")
+                c, phase = self.phase(r, p)
+                self.assertEqual(self.antigravity_stop(r, **args), {"decision": "stop"})
+                self.assertEqual(self.only(r, p)["reason"], reason)
+                with r.transaction():
+                    recover(r, p, force=True)
+                self.assertFalse(self.only(r, p)["stop_observed"])
+                self.assertFalse(self.only(r, p)["request_pending"])
+                self.assertEqual(r.db.execute("SELECT COUNT(*) FROM phase_seal_requests").fetchone()[0], 0)
+                self.assertEqual(r.db.execute("SELECT state,event_id FROM review_phases WHERE id=?", (phase["id"],)).fetchone()[0], "awaiting_stop")
+
+    def test_antigravity_uses_only_matching_complete_stop_for_recovery(self):
+        r, p = self.runtime("antigravity")
+        c, phase = self.phase(r, p)
+        self.antigravity_stop(r, fullyIdle=False, finalModelOutput="SECRET_PARTIAL")
+        partial = r.db.execute("SELECT id FROM events WHERE type='Stop'").fetchone()[0]
+        self.assertIsNone(request(r, p, partial, str(self.workspace), c))
+        self.assertFalse(seal_phase(r, p, phase, partial))
+        self.request(r, phase, {"id": partial}, attempts=2)
+        self.assertEqual(self.only(r, p)["reason"], "antigravity_stop_not_terminal")
+        with patch.object(r, "_work_capture_safely"):
+            self.antigravity_stop(r, executionNum=1, finalModelOutput="SECRET_FULL_PUBLIC_REPLY")
+        complete = r.db.execute("SELECT public_stop_id FROM antigravity_stop_diagnostics WHERE result='complete'").fetchone()[0]
+        # A prior derived request on a partial Stop must not mask an otherwise
+        # recoverable complete Stop when automatic registration also failed.
+        from agent_learning.work_files import checkout_key
+
+        r.db.execute("INSERT INTO work_event_checkouts VALUES(?,?,?)", (p, complete, checkout_key(self.workspace)))
+        with r.transaction():
+            recover(r, p, force=True)
+        row = r.db.execute("SELECT state,event_id FROM review_phases WHERE id=?", (phase["id"],)).fetchone()
+        self.assertEqual(tuple(row), ("sealed", complete))
+        self.assertEqual(r.db.execute("SELECT COUNT(*) FROM phase_seal_requests").fetchone()[0], 0)
+        self.assertIsNotNone(r.db.execute("SELECT 1 FROM events WHERE id=?", (partial,)).fetchone())
+
+    def test_antigravity_legacy_partial_stop_remains_unverified_and_is_not_recovered(self):
+        r, p = self.runtime("antigravity")
+        c, phase = self.phase(r, p)
+        self.antigravity_stop(r, fullyIdle=False, finalModelOutput="SECRET_PARTIAL")
+        r.db.execute("DELETE FROM antigravity_stop_diagnostics")
+        self.assertEqual(self.only(r, p)["reason"], "antigravity_stop_metadata_unavailable")
+        with r.transaction():
+            recover(r, p, force=True)
+        self.assertEqual(r.db.execute("SELECT COUNT(*) FROM phase_seal_requests").fetchone()[0], 0)
+        self.assertEqual(r.db.execute("SELECT state FROM review_phases WHERE id=?", (phase["id"],)).fetchone()[0], "awaiting_stop")
+        r.db.execute("DROP TABLE antigravity_stop_diagnostics")
+        r.db.execute("DROP INDEX antigravity_phase_stop_events")
+        r.db.execute("UPDATE runtime_storage_receipt SET signature=replace(signature,'startup15','startup14')")
+        r.db.execute("PRAGMA query_only=ON")
+        self.assertEqual(self.only(r, p)["reason"], "antigravity_stop_metadata_unavailable")
+        upgraded = Runtime(r.home, host="antigravity", config={})
+        self.addCleanup(upgraded.close)
+        self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 25)
+        self.assertEqual({row[0] for row in upgraded.db.execute("SELECT name FROM sqlite_master WHERE name IN (?,?)",
+            ("antigravity_stop_diagnostics", "antigravity_phase_stop_events"))},
+            {"antigravity_stop_diagnostics", "antigravity_phase_stop_events"})
+        self.assertEqual(self.only(upgraded, p)["reason"], "antigravity_stop_metadata_unavailable")
+        self.assertEqual(upgraded.db.execute("SELECT state FROM review_phases WHERE id=?", (phase["id"],)).fetchone()[0], "awaiting_stop")
+
+    def test_antigravity_wrong_delivery_detected_with_metadata_only_in_large_chat(self):
+        r, p = self.runtime("antigravity")
+        c, old = self.phase(r, p)
+        task = r.task(p, c)
+        r.task_update(p, c, task["goal"], resume=True)
+        self.antigravity_stop(r, terminationReason="ERROR", error="SECRET_ERROR")
+        _, recent = self.phase(r, p)
+        r.db.executemany("INSERT INTO events(id,project,conversation,type,outcome,payload,created) VALUES(?,?,?,'PostToolUse','unknown','{}',?)",
+                         [("ag-tool-" + str(n), p, c, time.time() + n) for n in range(2500)])
+        def authorize(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and table == "events" and column == "payload":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        r.db.execute("PRAGMA query_only=ON")
+        r.db.set_authorizer(authorize)
+        value = delivery_boundary_diagnostics(r, p)
+        self.assertTrue(value["checked"], value)
+        reasons = {item["phase_id"]: item["reason"] for item in value["items"]}
+        self.assertEqual(reasons[old["id"]], "antigravity_stop_other_delivery")
+        self.assertEqual(reasons[recent["id"]], "awaiting_host_stop")
+
 
     def test_current_revision_or_status_change_is_an_observed_boundary(self):
         for field, value in (("revision", 2), ("status", "active")):

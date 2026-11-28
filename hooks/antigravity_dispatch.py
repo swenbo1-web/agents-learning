@@ -20,6 +20,11 @@ def _emit(value):
 
 def _failure(event, mode, code):
     # 固定故障分类，不回传异常、JSON、路径或潜在凭据。
+    if event == "Stop":
+        try:
+            sys.stderr.write("Agent Learning [Antigravity Stop]: " + code + "\n")
+        except OSError:
+            pass
     if event == "PreToolUse" and mode != "observe":
         _emit({"decision": "deny", "reason": "Agent Learning [" + code + "]: execution checks could not be confirmed."})
     else:

@@ -233,7 +233,7 @@ class KnowledgeContextMixin:
 
     def _context(self, project, conversation, query="", compact=False, agent_id=None, context_handle=None,
                  expected_epoch=None, tool_only=False, delivery="persistent", _phase_guard=None, _outcome=None,
-                 workspace=None, raw=None, _source_event_id=None, _query_available=True):
+                 workspace=None, raw=None, _source_event_id=None, _query_available=True, _work_refresh=None):
         if delivery not in {"persistent", "ephemeral"}:
             from .runtime import ContractError
             raise ContractError("unsupported context delivery")
@@ -851,6 +851,14 @@ class KnowledgeContextMixin:
                             cost = len(note) + 1 + prefix_cost
                         if cost > work_budget - work_used:
                             continue
+                        if _work_refresh is not None:
+                            shortened = _work_refresh.shorten(dedup.scope, work_item, card)
+                            if shortened is not card:
+                                # Reserve the conclusion slot even when rendered as a lookup index.
+                                conclusion_used |= bool(expanded and card.get("summary") == expanded)
+                                card = shortened
+                                note = "[工作历史] " + encode(card)
+                                cost = len(note) + 1 + prefix_cost
                         delivery_entry = dedup.prepare("work", work_item, card)
                         if dedup.repeated(delivery_entry):
                             continue

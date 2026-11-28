@@ -756,7 +756,7 @@ Every Antigravity stateful MCP request must explicitly supply the current Hook h
 | Automatic context | Supported user prompt, session and restoration events | PreInvocation using registered goals, recent queries and actual errors |
 | Current user prompt | Supported Hook prompt | Native public fields or verified public user fields from the Hook-supplied transcriptPath and matching invocation; use task_update when unavailable |
 | Public responses | Actual public output supplied by the host | Matched PostInvocation may save a bounded response as partial working history; it does not establish task delivery |
-| Context delivery | Track previous injections and avoid repeated text | Render bounded ephemeralMessage from cached references each invocation |
+| Context delivery | Track previous injections and avoid repeated text | Render bounded ephemeralMessage each invocation, with compact lookup indexes for recently repeated routine history |
 | Tool observations | Classify actual responses | Nonempty PostToolUse.error is failure; empty means call_completed only |
 | Execution checks | Connected rules and trusted approvals | Observe omits PreToolUse; enforce returns ask on passing checks and deny on rejection |
 | Stop | Registered delivery and public output | Records loop stopping; fullyIdle does not prove user acceptance |
@@ -766,6 +766,8 @@ Every Antigravity stateful MCP request must explicitly supply the current Hook h
 The adapter follows the [official Hooks contract](https://antigravity.google/docs/hooks). A Hook-supplied `transcriptPath` permits bounded recovery of recognized public fields only for the verified current invocation and conversation directory. It does not scan account history, artifacts, tool payloads, internal reasoning or old Stop records. Without final outputs, exit codes or asynchronous outcomes, it does not generate tool_success evidence or satisfy publication policies requiring that level. Feedback retains its reported status. In observe mode, a Post without a verified Pre remains unassociated with a task; errors can still trigger bounded followup searches. Repeated ephemeral summaries still use model context. Caching avoids repeated retrieval; it is not evidence of net token savings.
 
 Invocation completion, searchable public responses, stage delivery and administrator review are checked separately. Recent project capture observations may concern different invocations and cannot be combined to claim complete coverage of one turn.
+
+Once the native response receipt is complete, Antigravity may render repeated, healthy routine history without file associations as a short index with its ID and revision. After 180 seconds the full form is eligible again. Source, task and verified user boundary changes get a fresh check. Error recovery, source risks, file notices, published knowledge and candidate references keep their existing delivery paths. Stage diagnostics distinguish missing matching receipts, errors, incompatible versions and missing public text. Sealing still requires valid evidence for the exact delivery.
 
 Multi-workspace callbacks must mount the bound project. Tool resources verify attribution; uncertain callbacks stay unassociated, and enforce rejects them. Native tool argument mappings are distinct from Codex. For example, run_command is command execution and cannot bypass read-only protection through a rule labeling it as a read.
 

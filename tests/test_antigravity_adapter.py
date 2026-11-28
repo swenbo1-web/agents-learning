@@ -571,9 +571,12 @@ class AntigravityDispatcherTests(unittest.TestCase):
         self.assertFalse(created)
 
     def test_stop_failure_always_allows_stop_with_required_decision(self):
-        output, created = self.dispatch(b"broken JSON", "Stop", "observe")
+        diagnostic = io.StringIO()
+        with contextlib.redirect_stderr(diagnostic):
+            output, created = self.dispatch(b"SECRET_INVALID_JSON", "Stop", "observe")
         self.assertEqual(output, {"decision": "stop"})
         self.assertFalse(created)
+        self.assertEqual(diagnostic.getvalue(), "Agent Learning [Antigravity Stop]: input_invalid\n")
 
     def test_disabled_stop_still_returns_required_native_decision(self):
         with patch.dict("os.environ", {"ALP_DISABLED": "1"}):

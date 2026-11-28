@@ -259,6 +259,10 @@ def seal_phase(runtime, project, phase, event_id):
                != (row["conversation"], row["task_id"], row["task_revision"], row["delivery_version"])
             or stop["created"] < row["start_time"]):
         return False
+    if runtime.host == "antigravity":
+        from .antigravity_stop_diagnostics import accepts_public_stop
+        if not accepts_public_stop(runtime, project, event_id):
+            return False
     from .work_summaries import _PUBLIC_PREVIEW_FILTER
     from .phase_window import event_bounds
     first_write, first_sequence = event_bounds(runtime, project, row)

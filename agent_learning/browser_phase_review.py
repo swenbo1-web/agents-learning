@@ -82,6 +82,13 @@ phaseBoundaryWaiting:['The current delivery is still waiting for its host Stop r
 phaseBoundaryMissing:['The task boundary has changed; the original matching Stop receipt was not found within the checked range.','任务边界已变化；已检查范围内未找到原交付对应的 Stop 回执。'],
 phaseBoundarySeal:['The matching Stop receipt exists; local sealing is pending.','已存在匹配 Stop 回执，等待本地封存。'],
 phaseBoundaryRetry:['The original receipt is retained; local sealing needs recovery.','原始回执已保留，本地封存待恢复。'],
+phaseAgStopOtherDelivery:['This chat reported an Antigravity Stop for a different task boundary or delivery version.','此会话收到的 Antigravity Stop 属于其他任务边界或交付版本。'],
+phaseAgStopError:['Antigravity reported a terminal error for this delivery.','Antigravity 为本次交付报告了宿主错误。'],
+phaseAgStopNonterminal:['The matching Antigravity Stop did not confirm normal completion.','匹配的 Antigravity Stop 尚未确认正常结束。'],
+phaseAgStopBoundary:['The matching Antigravity Stop did not verify the workspace or trajectory.','匹配的 Antigravity Stop 未能核验工作区或轨迹。'],
+phaseAgStopPublicMissing:['The matching Antigravity Stop did not provide a verified public final reply.','匹配的 Antigravity Stop 缺少经核验的公开终稿。'],
+phaseAgStopPublicPartial:['The matching Antigravity Stop provided only partial public output.','匹配的 Antigravity Stop 只提供了部分公开输出。'],
+phaseAgStopMetadata:['A matching event exists, but typed Antigravity Stop evidence is unavailable.','已有匹配事件，Antigravity Stop 的分类元数据暂不可用。'],
 phaseBoundaryHistorical:['This stage belongs to an earlier host or session boundary.','该阶段属于较早的宿主或会话边界。'],
 phaseBoundaryUnknown:['The bounded check cannot confirm the original delivery receipt.','有界检查尚不能确认原交付回执。'],
 phaseBoundaryUnavailable:['Delivery receipt diagnostics are unavailable; pending stages remain unverified. Basic settings remain usable.','交付回执诊断暂不可用，待处理阶段仍未核实；基本设置仍可操作。'],
@@ -100,7 +107,10 @@ function renderPhaseBoundary(root,diagnostic){
  if(!(diagnostic.sampled>0))return;
  const detail=document.createElement('details'),title=document.createElement('summary');
  title.textContent=t('phaseBoundarySample',{n:diagnostic.sampled,limit:diagnostic.sample_limit});detail.append(title);
- const reasons={awaiting_host_stop:'phaseBoundaryWaiting',missing_host_stop_after_boundary:'phaseBoundaryMissing',awaiting_local_seal:'phaseBoundarySeal',local_seal_retry:'phaseBoundaryRetry',historical_boundary:'phaseBoundaryHistorical'};
+ const reasons={awaiting_host_stop:'phaseBoundaryWaiting',missing_host_stop_after_boundary:'phaseBoundaryMissing',awaiting_local_seal:'phaseBoundarySeal',local_seal_retry:'phaseBoundaryRetry',historical_boundary:'phaseBoundaryHistorical',
+  antigravity_stop_other_delivery:'phaseAgStopOtherDelivery',antigravity_stop_error:'phaseAgStopError',antigravity_stop_not_terminal:'phaseAgStopNonterminal',
+  antigravity_stop_boundary_unverified:'phaseAgStopBoundary',antigravity_stop_public_missing:'phaseAgStopPublicMissing',
+  antigravity_stop_public_partial:'phaseAgStopPublicPartial',antigravity_stop_metadata_unavailable:'phaseAgStopMetadata'};
  for(const item of (Array.isArray(diagnostic.items)?diagnostic.items:[]).slice(0,8)){
   const identity=t('phaseBoundaryItem',{id:String(item.phase_id??'?').slice(0,10),task:String(item.task_id??'?').slice(0,10),revision:item.task_revision??'?',delivery:item.delivery_version??'?'});
   detail.append(node('p',identity+' · '+t(reasons[item.reason]||'phaseBoundaryUnknown'),'note'));

@@ -1,0 +1,172 @@
+"""Exercise Antigravity history shaping through completed native callbacks."""
+
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from agent_learning.antigravity import AntigravityAdapter
+from agent_learning.runtime import Runtime
+
+
+class AntigravityWorkContextTests(unittest.TestCase):
+    QUERY = "ledgerchecksum reconciliation"
+    SUMMARY = "The ledgerchecksum reconciliation orders recovered batches."
+
+    def setUp(self):
+        base = Path(__file__).resolve().parents[1] / "build" / "local" / "ag-work-context-tests"
+        base.mkdir(parents=True, exist_ok=True)
+        temp = tempfile.TemporaryDirectory(dir=base)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.workspace = self.root / "workspace"
+        self.home = self.root / "home"
+        for path in (self.workspace, self.home, self.root / "tmp", self.root / "codex", self.root / "releases"):
+            path.mkdir()
+        config = self.root / "config.json"
+        config.write_text("{}", encoding="utf-8")
+        environment = {
+            "ALP_HOME": str(self.home), "ALP_CONFIG": str(config),
+            "ALP_RUNTIME_STORE": str(self.root / "releases"), "CODEX_HOME": str(self.root / "codex"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        environment.update({name: str(self.root / "tmp") for name in ("TMP", "TEMP", "TMPDIR")})
+        isolated = patch.dict(os.environ, environment)
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        self.runtime = Runtime(self.home, host="antigravity", config={
+            "admin": {"enabled": False}, "scheduler": {"enabled": False}, "hindsight": {"enabled": False},
+        })
+        self.addCleanup(self.runtime.close)
+        self.project = self.runtime.project(self.workspace)
+        self.conversation = self.runtime.host_conversation("current")
+        self.adapter = AntigravityAdapter(self.runtime, self.workspace)
+        source = self.runtime.host_conversation("source")
+        self.adapter.handle("Stop", self.event(conversationId="source", executionNum=1, fullyIdle=True,
+            terminationReason="model_stop", finalModelOutput=self.SUMMARY))
+        memory = self.runtime.db.execute("SELECT id FROM work_memories WHERE project=? AND conversation=?",
+                                         (self.project, source)).fetchone()
+        self.assertIsNotNone(memory)
+        self.memory = memory["id"]
+
+    def event(self, **fields):
+        return {"conversationId": "current", "workspacePaths": [str(self.workspace)], **fields}
+
+    def invoke(self, invocation, **fields):
+        fields = {"initialNumSteps": invocation + 1, "lastUserInput": self.QUERY, **fields}
+        return self.adapter.handle("PreInvocation", self.event(invocationNum=invocation, **fields))
+
+    def work_card(self, output):
+        cards = [json.loads(line.removeprefix("[工作历史] "))
+                 for step in output.get("injectSteps", ()) if "ephemeralMessage" in step
+                 for line in step["ephemeralMessage"].splitlines() if line.startswith("[工作历史] ")]
+        matches = [card for card in cards if card["memory_id"] == self.memory]
+        self.assertEqual(len(matches), 1, cards)
+        return matches[0]
+
+    def assert_complete_card(self, output):
+        card = self.work_card(output)
+        self.assertIn("ledgerchecksum reconciliation", card["summary"])
+        return card
+
+    def test_distinct_invocation_uses_index_and_exact_replay_keeps_receipt(self):
+        first = self.assert_complete_card(self.invoke(1))
+        second_response = self.invoke(2)
+        second = self.work_card(second_response)
+        self.assertNotIn("summary", second)
+        self.assertIn("ledgerchecksum", second["title"])
+        self.assertNotIn("[truncated]", second["title"])
+        self.assertEqual(second["revision"], first["revision"])
+        self.assertTrue(second["read_required"])
+        self.assertEqual(self.invoke(2), second_response)
+        self.assertEqual(self.runtime.db.execute(
+            "SELECT COUNT(*) FROM antigravity_receipts WHERE conversation=? AND kind='PreInvocation' AND state='complete'",
+            (self.conversation,)).fetchone()[0], 2)
+
+    def test_elapsed_refresh_is_measured_from_full_card_not_short_replays(self):
+        start = time.time()
+        with patch("time.time", return_value=start):
+            self.assert_complete_card(self.invoke(1))
+        with patch("time.time", return_value=start + 170):
+            self.assertNotIn("summary", self.work_card(self.invoke(2)))
+        with patch("time.time", return_value=start + 181):
+            self.assert_complete_card(self.invoke(3))
+
+    def test_fifteen_invocations_without_transcript_keep_bounded_full_refreshes(self):
+        start = time.time()
+        cards = []
+        for offset in range(15):
+            with patch("time.time", return_value=start + offset * 60):
+                cards.append(self.work_card(self.invoke(offset + 1)))
+        self.assertEqual([offset for offset, card in enumerate(cards) if "summary" in card], [0, 3, 6, 9, 12])
+        self.assertTrue(all(card["read_required"] and card["revision"] == cards[0]["revision"] for card in cards))
+        self.assertLess(sum(len(json.dumps(card)) for card in cards), 15 * len(json.dumps(cards[0])))
+        self.assertEqual(self.runtime.db.execute(
+            "SELECT COUNT(*) FROM events WHERE conversation=? AND type='AntigravityPublicWindow'",
+            (self.conversation,)).fetchone()[0], 0)
+
+    def test_different_complete_input_can_refresh_the_same_card_without_transcript(self):
+        self.assert_complete_card(self.invoke(1))
+        self.assertNotIn("summary", self.work_card(self.invoke(2)))
+        self.assert_complete_card(self.invoke(3, lastUserInput="ledgerchecksum recovered batches"))
+
+    def test_task_change_refreshes_same_material(self):
+        self.assert_complete_card(self.invoke(1))
+        self.assertNotIn("summary", self.work_card(self.invoke(2)))
+        self.runtime.task_update(self.project, self.conversation, self.QUERY, {"mode": "analysis"}, new_task=True)
+        self.assert_complete_card(self.invoke(3))
+
+    def test_unfinished_native_receipt_does_not_mark_the_full_card_seen(self):
+        self.runtime.db.execute("""CREATE TEMP TRIGGER test_fail_native_receipt
+            BEFORE UPDATE OF state ON antigravity_receipts
+            WHEN OLD.kind='PreInvocation' AND NEW.state='complete'
+            BEGIN SELECT RAISE(ABORT, 'synthetic incomplete receipt'); END""")
+        try:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "synthetic incomplete receipt"):
+                self.invoke(1)
+        finally:
+            self.runtime.db.execute("DROP TRIGGER test_fail_native_receipt")
+        self.assertEqual(self.runtime.db.execute(
+            "SELECT state FROM antigravity_receipts WHERE conversation=? AND kind='PreInvocation'",
+            (self.conversation,)).fetchone()[0], "pending")
+        self.assert_complete_card(self.invoke(2))
+
+    def test_identical_text_in_a_new_verified_user_step_refreshes_material(self):
+        artifact = self.root / "brain" / "current"
+        transcript = artifact / ".system_generated" / "logs" / "transcript.jsonl"
+        transcript.parent.mkdir(parents=True)
+        rows = [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                 "content": self.QUERY}]
+        boundaries = {"artifactDirectoryPath": str(artifact), "transcriptPath": str(transcript)}
+        transcript.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+        self.assert_complete_card(self.invoke(1, initialNumSteps=1, **boundaries))
+        self.assertNotIn("summary", self.work_card(self.invoke(2, initialNumSteps=1, **boundaries)))
+        rows.append({**rows[0], "step_index": 1})
+        transcript.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        self.assert_complete_card(self.invoke(3, initialNumSteps=2, **boundaries))
+        self.assertEqual(self.runtime.db.execute(
+            "SELECT COUNT(*) FROM events WHERE conversation=? AND type='AntigravityPublicWindow'",
+            (self.conversation,)).fetchone()[0], 3)
+
+    def test_observed_failure_repeatedly_delivers_its_original_card(self):
+        failed = self.runtime.host_conversation("failed")
+        self.adapter.handle("PostToolUse", self.event(conversationId="failed", stepIdx=1,
+            toolCall={"name": "run_command", "args": {"CommandLine": "localfixture damagedchecksum reproduction"}},
+            error="The damagedchecksum reproduction lost the ledger."))
+        row = self.runtime.db.execute("SELECT id FROM work_memories WHERE project=? AND conversation=?",
+                                      (self.project, failed)).fetchone()
+        self.assertIsNotNone(row)
+        self.memory = row["id"]
+        first = self.work_card(self.invoke(1, lastUserInput="damagedchecksum reproduction"))
+        second = self.work_card(self.invoke(2, lastUserInput="damagedchecksum reproduction"))
+        self.assertEqual(first["state"], "failed")
+        self.assertIn("damagedchecksum", first["summary"])
+        self.assertEqual(second, first)
+
+
+if __name__ == "__main__":
+    unittest.main()

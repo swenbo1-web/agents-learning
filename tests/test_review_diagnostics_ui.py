@@ -40,6 +40,18 @@ SCENARIOS = r'''
   assert(text.includes('matching Stop receipt exists'));assert(text.includes('local sealing needs recovery'));
   assert(text.includes('earlier host or session boundary'));assert(!text.includes('not all pending stages'));
   language('zh-CN');text=textOfTree(get('phase-results'));assert(text.includes('本地封存待恢复'));
+ }else if(scenario==='antigravity_boundary_states'){
+  const value=clone(latest);
+  value.phase_review.delivery_boundary_diagnostics={checked:true,sampled:5,sample_limit:8,unknown_count:0,
+   items:['antigravity_stop_other_delivery','antigravity_stop_error','antigravity_stop_not_terminal','antigravity_stop_public_missing','antigravity_stop_public_partial']
+    .map((reason,i)=>({phase_id:'p'+i,task_id:'t',task_revision:1,delivery_version:1,reason}))};
+  mount(value);language('en');let text=textOfTree(get('phase-results'));
+  assert(text.includes('different task boundary or delivery version'));assert(text.includes('reported a terminal error'));
+  assert(text.includes('did not confirm normal completion'));assert(text.includes('verified public final reply'));
+  assert(text.includes('only partial public output'));assert(!text.includes('local sealing needs recovery'));
+  language('zh-CN');text=textOfTree(get('phase-results'));
+  assert(text.includes('缺少经核验的公开终稿'));assert(text.includes('其他任务边界或交付版本'));
+  assert(!calls.some(c=>c.options.method==='POST'));
  }else if(scenario==='frozen_input_cost'){
   const value=clone(latest),m=value.phase_review.recent_batches[1].metrics;
   m.input_cost={status:'recorded',unit:'characters',instruction_chars:2200,schema_chars:400,transport_saved_chars:96,
@@ -76,6 +88,7 @@ class ReviewDiagnosticsUITests(unittest.TestCase):
 
     def test_delivery_receipt_sample_is_localized_read_only_and_separate(self): self.scenario("delivery_diagnostics")
     def test_local_sealing_and_historical_states_are_not_missing_stop(self): self.scenario("local_boundary_states")
+    def test_antigravity_states_are_distinct_and_localized(self): self.scenario("antigravity_boundary_states")
     def test_failed_receipt_diagnostics_do_not_look_like_an_empty_healthy_queue(self): self.scenario("unavailable_boundary")
     def test_input_composition_is_localized_and_not_billing(self): self.scenario("frozen_input_cost")
     def test_old_or_unverifiable_costs_stay_unknown(self): self.scenario("unknown_input_cost")

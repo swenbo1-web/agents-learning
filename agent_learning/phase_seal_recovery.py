@@ -36,6 +36,19 @@ def _checked_identity(runtime, phase_id):
         runtime.db.execute("RELEASE phase_seal_identity_position")
 
 
+def _discard_partial_antigravity_requests(runtime, project, limit, *, phase_id=None):
+    from .antigravity_stop_diagnostics import partial_public_filter
+    current = (project, runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch())
+    boundary = "AND q.phase_id=? " if phase_id is not None else ""
+    args = (*current, phase_id, limit) if phase_id is not None else (*current, limit)
+    # This projection is disposable. Preserve original events, stage identity
+    # and unknown legacy evidence without a definitive verdict.
+    runtime.db.execute("DELETE FROM phase_seal_requests WHERE phase_id IN ("
+        "SELECT q.phase_id FROM phase_seal_requests q JOIN events e ON e.project=q.project AND e.id=q.event_id "
+        "WHERE q.project=? AND q.host_scope=? AND q.session_epoch=? AND q.governance_epoch=? "
+        "AND e.type='Stop' " + boundary + "AND " + partial_public_filter("e") + " ORDER BY q.created LIMIT ?)", args)
+
+
 def request(runtime, project, event_id, workspace, conversation, raw=None):
     from .phase_review import scope
     from .phase_turns import matches_receipt
@@ -46,6 +59,10 @@ def request(runtime, project, event_id, workspace, conversation, raw=None):
         "AND type='Stop' AND agent IS NULL", (project, event_id, conversation)).fetchone()
     if not event or not event["task_id"] or event["task_status"] != "delivered":
         return None
+    if runtime.host == "antigravity":
+        from .antigravity_stop_diagnostics import accepts_public_stop
+        if not accepts_public_stop(runtime, project, event_id):
+            return None
     phase = runtime.db.execute("SELECT * FROM review_phases WHERE project=? AND host_scope=? AND conversation=? "
         "AND task_id=? AND task_revision=? AND delivery_version=? AND state='awaiting_stop' "
         "AND session_epoch=? AND governance_epoch=? AND start_time<=?", (project, runtime._session_scope(),
@@ -53,6 +70,8 @@ def request(runtime, project, event_id, workspace, conversation, raw=None):
         runtime.session_epoch(), runtime.host_epoch(), event["created"])).fetchone()
     if not phase or not matches_receipt(runtime, phase["id"], event_id):
         return None
+    if runtime.host == "antigravity":
+        _discard_partial_antigravity_requests(runtime, project, 1, phase_id=phase["id"])
     payload = json.loads(event["payload"])
     capture = {key: payload[key] for key in ("last_assistant_message", "completion", "capture_coverage",
                "last_assistant_message_truncated", "truncated") if key in payload}
@@ -81,6 +100,10 @@ def pinned_event(runtime, project, phase_id, fallback):
     row = runtime.db.execute("SELECT event_id FROM phase_seal_requests WHERE project=? AND phase_id=? "
         "AND host_scope=? AND session_epoch=? AND governance_epoch=?", (project, phase_id,
         runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch())).fetchone()
+    if row and runtime.host == "antigravity":
+        from .antigravity_stop_diagnostics import accepts_public_stop
+        if not accepts_public_stop(runtime, project, row[0]):
+            return fallback
     return row[0] if row else fallback
 
 
@@ -100,6 +123,14 @@ def recover(runtime, project, *, limit=8, force=False):
         raise ContractError("stage recovery requires a writer transaction")
     if scope(runtime, project) is None:
         return
+    terminal_filter = ""
+    request_filter = ""
+    if runtime.host == "antigravity":
+        from .antigravity_stop_diagnostics import complete_public_filter
+        _discard_partial_antigravity_requests(runtime, project, limit)
+        terminal_filter = "AND " + complete_public_filter("first") + " "
+        request_filter = ("AND EXISTS(SELECT 1 FROM events original WHERE original.project=q.project "
+                          "AND original.id=q.event_id AND " + complete_public_filter("original") + ") ")
     # A pre-savepoint write can itself fail. Reconstruct only an exact original
     # Stop bound to the delivered write version, never the latest conversation.
     missing = runtime.db.execute("SELECT p.*,e.id original_stop FROM review_phases p "
@@ -114,6 +145,7 @@ def recover(runtime, project, *, limit=8, force=False):
         "AND first.task_write_version=p.delivery_version AND first.task_status='delivered' "
         "AND first.type='Stop' AND first.agent IS NULL AND first.created>=p.start_time "
         "AND NOT EXISTS(SELECT 1 FROM phase_delivery_turns t WHERE t.phase_id=p.id AND t.stop_event IS NOT first.id) "
+        + terminal_filter +
         "ORDER BY first.created,first.rowid LIMIT 1) "
         "ORDER BY COALESCE(scan.position,0),p.created,e.created,e.rowid LIMIT ?", (project, runtime._session_scope(),
         runtime.session_epoch(), runtime.host_epoch(), limit)).fetchall()
@@ -132,7 +164,7 @@ def recover(runtime, project, *, limit=8, force=False):
     now = time.time()
     rows = runtime.db.execute("SELECT q.* FROM phase_seal_requests q JOIN review_phases p ON p.id=q.phase_id "
         "AND p.project=q.project WHERE q.project=? AND q.host_scope=? AND q.session_epoch=? AND q.governance_epoch=? "
-        "AND p.state='awaiting_stop' AND (? OR q.next_try<=?) ORDER BY q.next_try,q.created LIMIT ?",
+        "AND p.state='awaiting_stop' AND (? OR q.next_try<=?) " + request_filter + "ORDER BY q.next_try,q.created LIMIT ?",
         (project, runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch(), int(force), now, limit)).fetchall()
     for row in rows:
         runtime.db.execute("SAVEPOINT phase_seal_retry")
