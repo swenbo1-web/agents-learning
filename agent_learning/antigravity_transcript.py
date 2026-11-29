@@ -102,6 +102,7 @@ def read_public(raw):
             return _failure("transcript_scan_budget")
         records, last_step, branch_identity = [], -1, None
         branch_recovered, line_position = False, data_offset
+        conflict_through, prefix_conflict_discarded = None, False
         for raw_line in lines:
             position = line_position
             line_position += len(raw_line)
@@ -135,21 +136,32 @@ def read_public(raw):
                         or any(not isinstance(item, str) for item in truncation)):
                     return _failure("transcript_schema_unknown")
                 record["truncated"] = "content" in truncation
-            if step <= last_step:
+            explicit_user = ((record["type"], record["source"], record["status"]) ==
+                             ("USER_INPUT", "USER_EXPLICIT", "DONE")
+                             and isinstance(record.get("content"), str) and bool(record["content"].strip()))
+            complete_user = explicit_user and not record.get("truncated")
+            if conflict_through is not None:
+                # An old ambiguous prefix cannot certify this invocation. A
+                # later complete user above every ambiguous step can start a
+                # fresh suffix, subject to the caller's native anchor checks.
+                if not complete_user or step <= conflict_through:
+                    conflict_through = max(conflict_through, step)
+                    continue
+                conflict_through = None
+                branch_recovered = True
+                prefix_conflict_discarded = True
+            elif step <= last_step:
                 # An explicit user can replace a prior exported suffix. Keep
                 # the physical order and discard that entire abandoned branch;
                 # never sort or merge competing model/tool records. Consumers
                 # must independently bind a recovered branch to a native input.
-                if (step == last_step or (record["type"], record["source"], record["status"]) !=
-                        ("USER_INPUT", "USER_EXPLICIT", "DONE")
-                        or not isinstance(record.get("content"), str) or not record["content"].strip()
-                        or record.get("truncated")):
-                    return _failure("transcript_step_conflict")
+                records.clear()
+                if step == last_step or not complete_user:
+                    conflict_through = last_step
+                    continue
                 branch_recovered = True
-                records = []
             last_step = step
-            if ((record["type"], record["source"], record["status"]) == ("USER_INPUT", "USER_EXPLICIT", "DONE")
-                    and isinstance(record.get("content"), str) and record["content"].strip()):
+            if explicit_user:
                 # Byte position is stable when a bounded tail advances. A fresh
                 # physical user line still has a distinct identity even when
                 # the host reuses its index and exact public text.
@@ -160,10 +172,13 @@ def read_public(raw):
             del entry
         if time.monotonic() - started > READ_SECONDS:
             return _failure("transcript_read_deadline")
+        if conflict_through is not None:
+            return _failure("transcript_step_conflict")
         return {"available": True, "source": "antigravity_transcript", "records": records,
                 "head_omitted": bool(offset), "last_step": last_step,
                 "file_identity": _hash([before.st_dev, before.st_ino]),
                 "path_digest": _hash(os.path.normcase(str(path))),
-                "branch_identity": branch_identity, "branch_recovered": branch_recovered}
+                "branch_identity": branch_identity, "branch_recovered": branch_recovered,
+                "prefix_conflict_discarded": prefix_conflict_discarded}
     except (OSError, ValueError, OverflowError):
         return _failure("transcript_unavailable")

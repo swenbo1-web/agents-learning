@@ -87,6 +87,31 @@ class AntigravityWorkContextTests(unittest.TestCase):
             "SELECT COUNT(*) FROM antigravity_receipts WHERE conversation=? AND kind='PreInvocation' AND state='complete'",
             (self.conversation,)).fetchone()[0], 2)
 
+    def test_short_index_fits_tight_budget_after_complete_native_delivery(self):
+        def history_cost(output):
+            return sum(len(line) + 1 for step in output.get("injectSteps", ())
+                       for line in step["ephemeralMessage"].splitlines()
+                       if line.startswith(("工作历史索引", "[工作历史] ")))
+
+        first = self.invoke(1)
+        self.assert_complete_card(first)
+        replay = self.invoke(2)
+        index = self.work_card(replay)
+        self.assertNotIn("summary", index)
+        self.assertIn("ledgerchecksum", index["title"])
+        budget = history_cost(replay)
+        self.assertLess(budget, history_cost(first))
+
+        with patch.dict(self.runtime.config["work_memory"], {"max_context_chars": budget}):
+            self.assertEqual(self.work_card(self.invoke(3)), index)
+            unseen = self.invoke(1, conversationId="unseen")
+        self.assertLessEqual(history_cost(unseen), budget)
+        self.assertIsNone(self.runtime.db.execute(
+            "SELECT 1 FROM work_notice_delivery WHERE project=? AND conversation=? "
+            "AND path_key LIKE 'ag-work-refresh:%'",
+            (self.project, self.runtime.host_conversation("unseen"))).fetchone())
+        self.assert_complete_card(self.invoke(2, conversationId="unseen"))
+
     def test_elapsed_refresh_is_measured_from_full_card_not_short_replays(self):
         start = time.time()
         with patch("time.time", return_value=start):
@@ -117,8 +142,38 @@ class AntigravityWorkContextTests(unittest.TestCase):
     def test_task_change_refreshes_same_material(self):
         self.assert_complete_card(self.invoke(1))
         self.assertNotIn("summary", self.work_card(self.invoke(2)))
-        self.runtime.task_update(self.project, self.conversation, self.QUERY, {"mode": "analysis"}, new_task=True)
+        task = self.runtime.task_update(self.project, self.conversation, self.QUERY,
+                                        {"mode": "analysis"}, new_task=True)
         self.assert_complete_card(self.invoke(3))
+        changes = (
+            {"scope": {"mode": "analysis", "verification": ["catalog rechecked"]}},
+            {"status": "delivered"},
+            {"resume": True},
+            {"new_task": True},
+        )
+        for invocation, change in enumerate(changes, 4):
+            with self.subTest(change=change):
+                task = self.runtime.task_update(self.project, self.conversation, self.QUERY,
+                                                expected_task_id=task["id"],
+                                                expected_write_version=task["write_version"], **change)
+                self.assert_complete_card(self.invoke(invocation))
+
+    def test_result_progress_keeps_index_but_invalidates_stale_native_replay(self):
+        task = self.runtime.task_update(self.project, self.conversation, self.QUERY,
+                                        {"mode": "analysis"}, new_task=True)
+        first = self.assert_complete_card(self.invoke(1))
+        progress = self.runtime.task_update(self.project, self.conversation, self.QUERY,
+            {"mode": "analysis", "result": {"progress": "catalog inspected"}},
+            expected_task_id=task["id"], expected_write_version=task["write_version"])
+        boundary = ("id", "revision", "execution_epoch", "status")
+        self.assertEqual([progress[key] for key in boundary], [task[key] for key in boundary])
+        self.assertEqual(progress["write_version"], task["write_version"] + 1)
+
+        self.assertEqual(self.invoke(1), {})
+        index = self.work_card(self.invoke(2))
+        self.assertNotIn("summary", index)
+        self.assertEqual(index["revision"], first["revision"])
+        self.assertTrue(index["read_required"])
 
     def test_unfinished_native_receipt_does_not_mark_the_full_card_seen(self):
         self.runtime.db.execute("""CREATE TEMP TRIGGER test_fail_native_receipt

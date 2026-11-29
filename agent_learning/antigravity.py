@@ -243,17 +243,23 @@ class AntigravityAdapter:
             return False
         return bool(paths) or len(mounted) == 1
 
-    def _task_signature(self, project, conversation):
-        task = self.runtime.task(project, conversation)
+    @staticmethod
+    def _task_snapshot_signature(task):
         return digest([task[key] for key in ("id", "revision", "write_version", "execution_epoch", "status")]) if task else digest(None)
 
-    def _receipt_signature(self, project, conversation, event):
-        signature = self._task_signature(project, conversation)
-        if event == "PreInvocation":
-            # 同一次原生 invocation 的重播不能再次提供已撤销或来源已变的摘要。
-            manifest = self.runtime.db.execute("SELECT generation,revocation_epoch,source_epoch FROM projects WHERE id=?", (project,)).fetchone()
-            return digest([signature, list(manifest)])
-        return signature
+    def _task_signature(self, project, conversation):
+        return self._task_snapshot_signature(self.runtime.task(project, conversation))
+
+    def _receipt_signatures(self, project, conversation, event):
+        task = self.runtime.task(project, conversation)
+        task_signature = self._task_snapshot_signature(task)
+        if event != "PreInvocation":
+            return task_signature, task_signature, None
+        manifest = list(self.runtime.db.execute(
+            "SELECT generation,revocation_epoch,source_epoch FROM projects WHERE id=?", (project,)).fetchone())
+        # 原生回执保留精确写入版本。普通历史复用同一合同，进度写入不刷新全文。
+        history_task = [task[key] for key in ("id", "revision", "execution_epoch", "status")] if task else None
+        return digest([task_signature, manifest]), task_signature, digest([history_task, manifest])
 
     def _assert_phase(self, project, conversation, epoch, generation, task_signature=None):
         """在调用者写事务内核对快照；旧回调不能穿过换号、重置或任务切换。"""
@@ -402,6 +408,8 @@ class AntigravityAdapter:
                     and saved.get("pre_receipt_signature") == receipt["task_signature"]
                     and saved.get("user_step") == user["step_index"]
                     and saved.get("user_digest") == value["public_input_digest"]
+                    and (not snapshot.get("prefix_conflict_discarded")
+                         or saved.get("branch_identity") == snapshot["branch_identity"])
                     and saved.get("file_identity") == snapshot["file_identity"]
                     and saved.get("path_digest") == snapshot["path_digest"])
         # The native input can precede a delayed export, so its first window may
@@ -480,7 +488,18 @@ class AntigravityAdapter:
                     # cannot establish this invocation's response window.
                     unavailable("transcript_native_prompt_mismatch")
                     return
-                if (snapshot.get("branch_recovered") and not native_prompt
+                if snapshot.get("prefix_conflict_discarded"):
+                    # After an ambiguous prefix, the first window must still
+                    # align to the verified native start. Later callbacks can
+                    # reuse the same public user and physical branch identity.
+                    native_coverage = observed["capture_coverage"].get(field, {})
+                    at_native_start = (native_prompt and native_coverage.get("full_original_available") is True
+                                       and _native_user_position(records, user, initial))
+                    if user.get("truncated") or (not at_native_start and not self._native_branch_anchor(
+                            project, conversation, observed, snapshot, user, epoch, generation)):
+                        unavailable("transcript_window_unbound")
+                        return
+                elif (snapshot.get("branch_recovered") and not native_prompt
                         and not self._native_branch_anchor(project, conversation, observed, snapshot, user, epoch, generation)):
                     unavailable("transcript_window_unbound")
                     return
@@ -1067,8 +1086,10 @@ class AntigravityAdapter:
                     # 宿主审批仍必须执行；缓存通过不能转换成自动 allow。
                     return {"decision": "ask", "reason": "Agent Learning: execution checks passed; retain host approval."}
                 if old["state"] == "complete":
-                    if event == "PreInvocation" and old["task_signature"] != self._receipt_signature(project, conversation, event):
-                        return {}
+                    if event == "PreInvocation":
+                        receipt_signature, _, _ = self._receipt_signatures(project, conversation, event)
+                        if old["task_signature"] != receipt_signature:
+                            return {}
                     if (event == "Stop" and observed["fullyIdle"] and not trajectory["ambiguous"]
                             and old["task_signature"] == self._task_signature(project, conversation)):
                         replayed_stop = True
@@ -1081,13 +1102,12 @@ class AntigravityAdapter:
                                                            old, epoch, trajectory["generation"]) is None)
                     if not recover_stop:
                         return {"decision": "stop"} if event == "Stop" else {}
-            task_signature = self._receipt_signature(project, conversation, event)
-            phase_task_signature = self._task_signature(project, conversation)
+            receipt_signature, phase_task_signature, history_signature = self._receipt_signatures(project, conversation, event)
             governance_epoch = r.host_epoch()
             if not old:
                 r.db.execute("INSERT INTO antigravity_receipts(project,conversation,event_key,kind,host_epoch,generation,raw_digest,task_signature,created) "
                              "VALUES(?,?,?,?,?,?,?,?,?)", (project, conversation, event_key, event, epoch,
-                                                           trajectory["generation"], raw_digest, task_signature, time.time()))
+                                                           trajectory["generation"], raw_digest, receipt_signature, time.time()))
                 if event in {"PreInvocation", "Stop"} and not trajectory["ambiguous"]:
                     try:
                         r.admin_observe_model(project, conversation, raw.get("modelName"), expected_epoch=epoch)
@@ -1154,7 +1174,7 @@ class AntigravityAdapter:
                 from .antigravity_work_context import AntigravityWorkRefresh
                 prompt_scope = observed.get("_history_boundary") or source_event_id or digest(query)
                 work_refresh = AntigravityWorkRefresh(r, project, conversation,
-                    [epoch, governance_epoch, generation, task_signature, prompt_scope])
+                    [epoch, governance_epoch, generation, history_signature, prompt_scope])
             outcome = {}
             text = r._context(project, conversation,
                               query=query, context_handle=access["context_handle"],

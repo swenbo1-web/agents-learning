@@ -799,6 +799,13 @@ class KnowledgeContextMixin:
                                               **({"checkout_key": file["checkout_key"]}
                                                  if file_state_key(file, work_item.get("file_state")) != file.get("relative_path", "") else {})}
                                              for file in files[:2] if isinstance(file, dict)]
+                        shortened_conclusion = False
+                        if _work_refresh is not None:
+                            shortened = _work_refresh.shorten(dedup.scope, work_item, card)
+                            if shortened is not card:
+                                # Give an already-delivered card's lookup index a chance to fit.
+                                shortened_conclusion = bool(expanded and card.get("summary") == expanded)
+                                card = shortened
                         note = "[工作历史] " + encode(card)
                         prefix_cost = len(work_header) + 1 if not work_delivered else 0
                         cost = len(note) + 1 + prefix_cost
@@ -851,14 +858,6 @@ class KnowledgeContextMixin:
                             cost = len(note) + 1 + prefix_cost
                         if cost > work_budget - work_used:
                             continue
-                        if _work_refresh is not None:
-                            shortened = _work_refresh.shorten(dedup.scope, work_item, card)
-                            if shortened is not card:
-                                # Reserve the conclusion slot even when rendered as a lookup index.
-                                conclusion_used |= bool(expanded and card.get("summary") == expanded)
-                                card = shortened
-                                note = "[工作历史] " + encode(card)
-                                cost = len(note) + 1 + prefix_cost
                         delivery_entry = dedup.prepare("work", work_item, card)
                         if dedup.repeated(delivery_entry):
                             continue
@@ -877,7 +876,7 @@ class KnowledgeContextMixin:
                         work_delivered.append(dict(work_item, _visible_file_paths=visible_paths))
                         notices.record(work_item, card)
                         notices.record_index(work_item, card)
-                        if expanded and card.get("summary") == expanded:
+                        if shortened_conclusion or (expanded and card.get("summary") == expanded):
                             conclusion_used = True
                         dedup.record(delivery_entry)
                     if work_delivered:

@@ -11,6 +11,7 @@ import time
 # concurrent first openers should survive a slow, valid migration. Keep this
 # finite and below the normal Hook's 10s outer deadline. Warm opens skip it.
 INITIALIZATION_LOCK_TIMEOUT = 5.0
+STORAGE_RECEIPT_LIMIT = 8
 
 
 @contextmanager
@@ -33,20 +34,24 @@ def _signature():
     from . import __version__
     from .knowledge_index import INDEX_VERSION
     from .work_memory import WORK_INDEX_VERSION
-    return f"{__version__}:schema25:knowledge{INDEX_VERSION}:work{WORK_INDEX_VERSION}:startup15"
+    return f"{__version__}:schema25:knowledge{INDEX_VERSION}:work{WORK_INDEX_VERSION}:startup16"
 
 
 def storage_ready(runtime):
-    """Check one read snapshot; an external schema/index change invalidates the receipt."""
+    """Check one read snapshot; an external schema/index change invalidates every receipt."""
     runtime.db.execute("BEGIN")
     try:
         if runtime.db.execute("PRAGMA user_version").fetchone()[0] != 25:
             return False
+        cookie = runtime.db.execute("PRAGMA schema_version").fetchone()[0]
+        signature = _signature()
         receipt = runtime.db.execute(
             "SELECT signature,schema_cookie FROM runtime_storage_receipt WHERE id=1").fetchone()
-        if not receipt or receipt[0] != _signature():
+        if not receipt or receipt[0] is None or receipt[1] != cookie:
             return False
-        if receipt[1] != runtime.db.execute("PRAGMA schema_version").fetchone()[0]:
+        if receipt[0] != signature and not runtime.db.execute(
+                "SELECT 1 FROM runtime_storage_ready_signatures WHERE signature=? AND schema_cookie=?",
+                (signature, cookie)).fetchone():
             return False
         from .knowledge_index import INDEX_VERSION
         from .work_memory import WORK_INDEX_VERSION
@@ -73,19 +78,35 @@ def ensure_host_scope(runtime):
                            "SELECT ?,epoch FROM host_state WHERE id=1", (scope,))
 
 
+def _ensure_receipt_table(runtime, name, definition):
+    expected = f"CREATE TABLE {name}({definition})"
+    table = runtime.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+    if table and table[0] == expected:
+        return
+    if table:
+        # Only these disposable caches belong to us. Never rebuild authority
+        # tables or fabricate epochs as a side effect of receipt recovery.
+        runtime.db.execute(f"DROP TABLE {name}")
+    runtime.db.execute(expected)
+
+
 def mark_storage_ready(runtime):
     if not runtime.db.in_transaction:
         raise RuntimeError("initialization receipt requires a write transaction")
-    columns = [(row[1], row[2].upper(), row[5]) for row in
-               runtime.db.execute("PRAGMA table_info(runtime_storage_receipt)")]
-    expected = [("id", "INTEGER", 1), ("signature", "TEXT", 0), ("schema_cookie", "INTEGER", 0)]
-    if columns and columns != expected:
-        # Only this disposable cache belongs to us. Never rebuild authority
-        # tables or fabricate epochs as a side effect of receipt recovery.
-        runtime.db.execute("DROP TABLE runtime_storage_receipt")
-    runtime.db.execute("CREATE TABLE IF NOT EXISTS runtime_storage_receipt("
-                       "id INTEGER PRIMARY KEY CHECK(id=1),signature TEXT NOT NULL,schema_cookie INTEGER NOT NULL)")
+    _ensure_receipt_table(runtime, "runtime_storage_receipt",
+                          "id INTEGER PRIMARY KEY CHECK(id=1),signature TEXT NOT NULL,schema_cookie INTEGER NOT NULL")
+    _ensure_receipt_table(runtime, "runtime_storage_ready_signatures",
+                          "signature TEXT PRIMARY KEY NOT NULL,schema_cookie INTEGER NOT NULL")
     cookie = runtime.db.execute("PRAGMA schema_version").fetchone()[0]
+    signature = _signature()
+    # Old binaries still require the singleton. Keep their valid receipt when
+    # this initializer didn't change its schema; this release has its own row.
     runtime.db.execute("INSERT INTO runtime_storage_receipt VALUES(1,?,?) "
-                       "ON CONFLICT(id) DO UPDATE SET signature=excluded.signature,schema_cookie=excluded.schema_cookie",
-                       (_signature(), cookie))
+                       "ON CONFLICT(id) DO UPDATE SET signature=excluded.signature,schema_cookie=excluded.schema_cookie "
+                       "WHERE runtime_storage_receipt.schema_cookie IS NOT excluded.schema_cookie "
+                       "OR runtime_storage_receipt.signature IS NULL",
+                       (signature, cookie))
+    runtime.db.execute("INSERT OR REPLACE INTO runtime_storage_ready_signatures VALUES(?,?)", (signature, cookie))
+    runtime.db.execute("DELETE FROM runtime_storage_ready_signatures WHERE schema_cookie!=? OR rowid NOT IN ("
+                       "SELECT rowid FROM runtime_storage_ready_signatures WHERE schema_cookie=? "
+                       "ORDER BY rowid DESC LIMIT ?)", (cookie, cookie, STORAGE_RECEIPT_LIMIT))

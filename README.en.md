@@ -661,7 +661,7 @@ flowchart LR
     DB -.-> Remote["Optional derived distribution target"]
 ```
 
-Development source, exported plugins, fixed runtime copies and live databases are maintained separately. Exported Hooks and MCP point to the same fixed copy; its manifest records version, protocol and file digests. SQLite stores events, tasks, working observations, published knowledge and receipts. Knowledge and work indices are maintained separately, remote copies are derived capabilities, and Runtime uses local reference material.
+Development source, exported plugins, fixed runtime copies and live databases are maintained separately. Exported Hooks and MCP point to the same fixed copy; its manifest records version, protocol and file digests. SQLite stores events, tasks, working observations, published knowledge and receipts. Compatible runtimes that share SQLite can reuse their own initialization receipts. Structural or index-version changes trigger a fresh check. Knowledge and work indices are maintained separately, remote copies are derived capabilities, and Runtime uses local reference material.
 
 The same project and data directory can retain knowledge across login accounts. After an account change is confirmed, a host adapter or operator sends a boundary notification to invalidate old connections, handles and administrator writebacks. Desktop account change notifications still require explicit wiring.
 
@@ -767,7 +767,7 @@ The adapter follows the [official Hooks contract](https://antigravity.google/doc
 
 Invocation completion, searchable public responses, stage delivery and administrator review are checked separately. Recent project capture observations may concern different invocations and cannot be combined to claim complete coverage of one turn.
 
-Once the native response receipt is complete, Antigravity may render repeated, healthy routine history without file associations as a short index with its ID and revision. After 180 seconds the full form is eligible again. Source, task and verified user boundary changes get a fresh check. Error recovery, source risks, file notices, published knowledge and candidate references keep their existing delivery paths. Stage diagnostics distinguish missing matching receipts, errors, incompatible versions and missing public text. Sealing still requires valid evidence for the exact delivery.
+Once the native response receipt is complete, Antigravity may render repeated, healthy routine history without file associations as a short index with its ID and revision. The index can still fit when the budget shrinks. Progress updates can reuse it. Source, task contract, execution epoch and verified user boundary changes get a fresh check. After 180 seconds the full form is eligible again. Error recovery, source risks, file notices, published knowledge and candidate references keep their existing delivery paths. After an older transcript step conflict, public response recovery requires a new complete user step verified against the native boundary. Stage diagnostics distinguish missing matching receipts, errors, incompatible versions and missing public text. Sealing still requires valid evidence for the exact delivery.
 
 Multi-workspace callbacks must mount the bound project. Tool resources verify attribution; uncertain callbacks stay unassociated, and enforce rejects them. Native tool argument mappings are distinct from Codex. For example, run_command is command execution and cannot bypass read-only protection through a rule labeling it as a read.
 

@@ -661,7 +661,7 @@ flowchart LR
 | 7. 知识发布与版本治理 | 通过受信入口发布、更新、撤销、恢复和晋升；保存批次清单、安全回退与可选分发状态 | [knowledge_lifecycle.py](agent_learning/knowledge_lifecycle.py)、[publication_state.py](agent_learning/publication_state.py)、[knowledge_releases.py](agent_learning/knowledge_releases.py)、[knowledge_sync.py](agent_learning/knowledge_sync.py)、[hindsight.py](agent_learning/hindsight.py) |
 | 8. 后台调度、预算与效果评估 | 持久待办、调用预算、知识展示与采用记录，以及独立的成对任务评估 | [scheduler.py](agent_learning/scheduler.py)、[admin_usage.py](agent_learning/admin_usage.py)、[learning_evaluation.py](agent_learning/learning_evaluation.py)、[task_evaluation.py](agent_learning/task_evaluation.py) |
 
-[runtime.py](agent_learning/runtime.py) 组合八个模块，统一项目、会话、账户边界与数据库事务。模块共用版本和数据契约，在同一运行端协作。
+[runtime.py](agent_learning/runtime.py) 组合八个模块，统一项目、会话、账户边界与数据库事务。模块共用版本和数据契约，在同一运行端协作。兼容版本共用 SQLite 时，Runtime 可按版本复用初始化回执。数据库结构或索引版本变化后重新核对。
 
 宿主会话边界在 [host_sessions.py](agent_learning/host_sessions.py)，原生事件适配在 [antigravity.py](agent_learning/antigravity.py) 与 [dsh.py](agent_learning/dsh.py)；Antigravity 与 DSH 的独立资源分别位于 [host_resources/antigravity](host_resources/antigravity/) 与 [host_resources/dsh](host_resources/dsh/)。三种安装 profile 使用同一知识、检索和治理核心。
 
@@ -772,7 +772,7 @@ dsh plugin --profile "$learning_profile" add "$learning_plugin"
 
 `transcriptPath` 仅用于当前受信调用的有界公开记录恢复，需核对宿主提供的会话目录和已识别格式；不读取内部思考、工具内容、其他聊天或旧停止记录。调用完成、公开回复可检索、阶段交付与管理员审核分别判断。面板的近期采集观察可能来自项目不同调用，不能合并声称同一轮已完整覆盖。
 
-Antigravity 在完整回执后，将同一范围内健康、无文件关联的重复普通历史改为保留 ID 和修订的短索引。完整样式最多延后 180 秒，来源、任务或已验证用户边界变化后重新判断。故障补查、来源风险、文件提醒、正式知识和候选仍走各自的投递链路。阶段诊断区分匹配回执缺失、异常终止、版本不匹配和公开正文缺失，封存仍要求匹配交付的有效结束证据。
+Antigravity 在完整回执后，将同一范围内健康、无文件关联的重复普通历史改为保留 ID 和修订的短索引。预算缩紧时先尝试放入短索引。同一任务上报进度后仍可复用，来源、任务合同、执行轮次或已验证用户边界变化时重新判断，完整摘要最多延后 180 秒。故障补查、来源风险、文件提醒、正式知识和候选仍走各自的投递链路。旧公开轨迹出现步骤冲突后，只有新的完整用户步骤与宿主原生边界吻合时，才能恢复该步骤之后的公开回复。阶段诊断区分匹配回执缺失、异常终止、版本不匹配和公开正文缺失，封存仍要求匹配交付的有效结束证据。
 
 公开事件没有可靠的新用户提示边界时，不能自动确认当前用户要求是否替换了旧任务。worker 需在新的目标或范围变化时及时 `task_update`；执行保护核对已登记合同及受信许可，不表示已经核验每次原生用户提示的授权。Antigravity 安装忽略继承环境中的 `ALP_CONTEXT_HANDLE`，每次有状态请求使用当前 Hook 的显式句柄。
 

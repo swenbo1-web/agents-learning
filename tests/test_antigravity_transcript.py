@@ -561,6 +561,89 @@ class AntigravityTranscriptTests(unittest.TestCase):
         self.add("PLANNER_RESPONSE", "two", step_index=0)
         self.assertEqual(read_public(self.raw())["reason"], "transcript_step_conflict")
 
+    def add_conflicting_prefix(self):
+        self.add("USER_INPUT", "abandoned request")
+        self.add("PLANNER_RESPONSE", "abandoned reply")
+        self.add("GENERIC", "conflicting old record", step_index=1)
+
+    def test_old_step_conflict_requires_current_native_prompt_to_bind_new_window(self):
+        self.add_conflicting_prefix()
+        prompt = "review the current sqlite outbox"
+        self.add("USER_INPUT", prompt)
+        self.invoke()
+        unbound = self.input_metadata()["public_window"]
+        self.assertFalse(unbound["available"])
+        self.assertEqual(len(self.events("UserPromptSubmit")), 0)
+
+        self.invoke(1, lastUserInput=prompt)
+        self.assertTrue(self.input_metadata()["public_window"]["available"])
+        self.assertEqual(unbound["reason"], "transcript_window_unbound")
+        self.add("PLANNER_RESPONSE", tool_calls=[{"name": "synthetic_read_only"}])
+        self.add("GENERIC", "excluded read-only tool result")
+        self.post()
+        self.assertEqual(self.coverage()["reason"], "transcript_final_public_missing")
+
+        self.invoke(2)
+        self.assertTrue(self.input_metadata()["public_window"]["available"])
+        self.add("PLANNER_RESPONSE", "current outbox observations")
+        self.post()
+        self.assertTrue(self.coverage()["available"], self.coverage())
+        self.assertEqual(len(self.events("Stop")), 0)
+        segment, = self.events("PublicMessageSegment")
+        self.assertIn("current outbox observations", segment["payload"])
+        self.assertNotIn("abandoned", segment["payload"])
+        self.stop()
+        self.assertEqual(len(self.events("Stop")), 1)
+
+    def test_matching_native_prompt_cannot_first_bind_across_a_tool_step(self):
+        self.add_conflicting_prefix()
+        prompt = "review the current sqlite outbox"
+        self.add("USER_INPUT", prompt)
+        self.add("GENERIC", "tool step before the first native invocation")
+        self.invoke(lastUserInput=prompt)
+        metadata = self.input_metadata()
+        self.assertTrue(metadata["capture_coverage"]["lastUserInput"]["full_original_available"])
+        self.assertEqual(metadata["public_window"]["reason"], "transcript_window_unbound")
+        self.assertEqual(len(self.events("AntigravityPublicWindow")), 0)
+        self.add("PLANNER_RESPONSE", "response may not use the unbound input")
+        self.post()
+        self.assertEqual(self.coverage()["reason"], "transcript_window_unbound")
+        self.assertEqual(len(self.events("PublicMessageSegment")), 0)
+
+    def test_old_step_conflict_allows_exact_prior_native_anchor_for_delayed_export(self):
+        self.add_conflicting_prefix()
+        prompt = "review the current sqlite outbox"
+        self.invoke(initialNumSteps=4, lastUserInput=prompt)
+        self.assertEqual(self.input_metadata()["public_window"]["reason"], "transcript_step_conflict")
+        self.add("USER_INPUT", prompt)
+        self.invoke(1)
+        self.assertTrue(self.input_metadata()["public_window"]["available"])
+        self.add("PLANNER_RESPONSE", "current outbox observations")
+        self.post()
+        self.assertTrue(self.coverage()["available"], self.coverage())
+        self.assertEqual(len(self.events("PublicMessageSegment")), 1)
+
+    def test_current_window_conflict_cannot_reuse_or_replace_its_user_anchor(self):
+        self.add_conflicting_prefix()
+        prompt = "review the current sqlite outbox"
+        self.add("USER_INPUT", prompt)
+        self.invoke(lastUserInput=prompt)
+        self.assertTrue(self.input_metadata()["public_window"]["available"])
+        self.add("USER_INPUT", prompt, step_index=3)
+        self.assertEqual(read_public(self.raw())["reason"], "transcript_step_conflict")
+        self.rows.pop()
+        self.add("PLANNER_RESPONSE", "must not become public evidence")
+        self.add("GENERIC", "conflicting current record", step_index=4)
+        self.assertEqual(read_public(self.raw())["reason"], "transcript_step_conflict")
+        self.add("USER_INPUT", prompt, step_index=3)
+        self.add("USER_INPUT", "still not above the high water mark", step_index=4)
+        self.add("USER_INPUT", "partial potential replacement", truncated_fields=["content"])
+        self.assertEqual(read_public(self.raw())["reason"], "transcript_step_conflict")
+        self.post()
+        self.assertEqual(self.coverage()["reason"], "transcript_step_conflict")
+        self.assertEqual(len(self.events("PublicMessageSegment")), 0)
+        self.assertEqual(len(self.events("Stop")), 0)
+
     def test_deadline_is_an_explicit_capture_gap(self):
         self.add("USER_INPUT", "request")
         with patch("agent_learning.antigravity_transcript.READ_SECONDS", -1):
