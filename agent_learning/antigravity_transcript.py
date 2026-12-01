@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import time
 
@@ -18,6 +19,18 @@ MAX_LINE_BYTES = 256 * 1024
 MAX_RECORDS = 1024
 READ_SECONDS = .15
 _TRANSCRIPT_FILENAMES = ("transcript.jsonl", "transcript_full.jsonl")
+_USER_REQUEST_ENVELOPE = re.compile(
+    r"<USER_REQUEST>\n(.+)\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
+    r"The current local time is: [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})\.\n</ADDITIONAL_METADATA>",
+    re.DOTALL,
+)
+
+
+def exported_user_request(text):
+    """Project the request from the desktop export's exact timestamp envelope."""
+    match = _USER_REQUEST_ENVELOPE.fullmatch(text)
+    return match[1] if match else None
 
 
 def _hash(value):

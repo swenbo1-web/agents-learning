@@ -75,6 +75,68 @@ class AntigravityTranscriptTests(unittest.TestCase):
         self.post()
         self.stop()
 
+    def wrapped_request(self, request, clock="2026-12-01T23:32:42+08:00"):
+        return (f"<USER_REQUEST>\n{request}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
+                f"The current local time is: {clock}.\n</ADDITIONAL_METADATA>")
+
+    def test_timestamp_envelope_binds_native_request_and_later_invocation(self):
+        request = "Verify the sqlite outbox\nKeep the original request unchanged."
+        self.add("USER_INPUT", self.wrapped_request(request))
+        self.invoke(lastUserInput=request)
+        self.assertTrue(self.input_metadata()["public_window"]["available"])
+        self.add("PLANNER_RESPONSE", "The outbox check is in progress.")
+        self.post()
+        self.assertTrue(self.coverage()["available"])
+        self.assertEqual(len(self.events("Stop")), 0)
+
+        self.add("TOOL_RESULT", "private tool fixture")
+        self.invoke(1, lastUserInput=request)
+        self.assertTrue(self.input_metadata()["public_window"]["available"])
+        self.add("PLANNER_RESPONSE", "The outbox check completed.")
+        self.post()
+        self.assertTrue(self.coverage()["available"])
+        prompt, = self.events("UserPromptSubmit")
+        self.assertEqual(json.loads(prompt["payload"])["prompt"], request)
+        first, second = [json.loads(row["payload"]) for row in self.events("AntigravityPublicWindow")]
+        self.assertNotEqual(first["native_user_digest"], first["user_digest"])
+        self.assertEqual(second["native_user_digest"], first["native_user_digest"])
+        self.assertEqual(second["user_digest"], first["user_digest"])
+
+        self.stop()
+        delivery, = self.events("Stop")
+        self.assertEqual(json.loads(delivery["payload"])["last_assistant_message"], "The outbox check completed.")
+
+    def test_timestamp_envelope_requires_exact_request_and_metadata(self):
+        request = "Verify the sqlite outbox"
+        self.add("USER_INPUT", self.wrapped_request(request + " later"))
+        self.invoke(lastUserInput=request)
+        self.assertEqual(self.input_metadata()["public_window"]["reason"], "transcript_native_prompt_mismatch")
+
+        self.add("USER_INPUT", self.wrapped_request(request, "malformed timestamp"))
+        self.invoke(1, lastUserInput=request)
+        self.assertEqual(self.input_metadata()["public_window"]["reason"], "transcript_native_prompt_mismatch")
+        self.assertEqual(self.events("AntigravityPublicWindow"), [])
+
+    def test_timestamp_envelope_does_not_anchor_first_pre_across_a_tool_step(self):
+        request = "Verify the sqlite outbox"
+        self.add("USER_INPUT", self.wrapped_request(request))
+        self.add("TOOL_RESULT", "private tool fixture")
+        self.invoke(lastUserInput=request)
+        self.assertEqual(self.input_metadata()["public_window"]["reason"], "transcript_window_unbound")
+        self.assertEqual(self.events("AntigravityPublicWindow"), [])
+
+    def test_timestamp_envelope_rewrite_cannot_reuse_pre_binding(self):
+        request = "Verify the sqlite outbox"
+        self.add("USER_INPUT", self.wrapped_request(request))
+        self.invoke(lastUserInput=request)
+        self.assertTrue(self.input_metadata()["public_window"]["available"])
+        self.rows[0]["content"] = self.wrapped_request(request, "2026-12-01T23:33:42+08:00")
+        self.add("PLANNER_RESPONSE", "The outbox check completed.")
+        self.post()
+        self.assertEqual(self.coverage()["reason"], "transcript_user_boundary_changed")
+        self.stop()
+        self.assertEqual(self.events("Stop"), [])
+
     def test_public_prompt_final_and_progressive_work_memory(self):
         self.normal()
         self.assertEqual(len(self.events("UserPromptSubmit")), 1)

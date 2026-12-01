@@ -800,7 +800,7 @@ class KnowledgeContextMixin:
                                                  if file_state_key(file, work_item.get("file_state")) != file.get("relative_path", "") else {})}
                                              for file in files[:2] if isinstance(file, dict)]
                         shortened_conclusion = False
-                        if _work_refresh is not None:
+                        if _work_refresh is not None and (not fault or work_item.get("state") != "failed"):
                             shortened = _work_refresh.shorten(dedup.scope, work_item, card)
                             if shortened is not card:
                                 # Give an already-delivered card's lookup index a chance to fit.

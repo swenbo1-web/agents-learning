@@ -24,19 +24,23 @@ class AntigravityWorkRefresh:
     def shorten(self, scope, item, card):
         from .runtime import digest, encode
 
-        # Only ordinary reported, non-file history can become a lookup index.
-        # Failure evidence, handoffs and source/file warnings keep their text.
+        # A verified historical tool failure can use the same bounded lookup
+        # cache as ordinary reported history. Live recovery bypasses this lane.
+        observed_failure = (item.get("state") == "failed" and item.get("type") == "tool_failure"
+                            and item.get("validation_level") == "tool_observed" and bool(card.get("summary")))
         coverage = item.get("coverage") or {}
-        if (item.get("state") not in {"reported", "model_reported"}
+        if ((item.get("state") not in {"reported", "model_reported"} and not observed_failure)
                 or item.get("completion", "complete") != "complete"
                 or item.get("reference_role") or item.get("files") or item.get("file_state")
                 or not item.get("source_version") or not item.get("source_event_refs")
-                or not isinstance(coverage, dict) or coverage.get("truncated")
+                or not isinstance(coverage, dict) or (coverage.get("truncated") and not observed_failure)
                 or any(item.get(key) for key in _RECHECK_FLAGS)):
             return card
         title = " ".join((item.get("title") or card["title"]).split())
         short = dict(card, title=title[:32].rstrip() + ("…" if len(title) > 32 else ""))
         short.pop("summary", None)
+        if observed_failure and coverage.get("truncated"):
+            short.setdefault("source_coverage", "partial")
         original = encode(card)
         if len(encode(short)) >= len(original):
             return card

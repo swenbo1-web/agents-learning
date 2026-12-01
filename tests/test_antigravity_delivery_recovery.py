@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 from agent_learning.antigravity import AntigravityAdapter, reset_session
 from agent_learning.antigravity_health import capture_status
+from agent_learning.phase_review import configure
+from agent_learning.phase_seal_recovery import recover
 from agent_learning.runtime import Runtime
 
 
@@ -88,6 +90,41 @@ class AntigravityDeliveryRecoveryTests(unittest.TestCase):
         self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM review_phases").fetchone()[0], 0)
         self.assertTrue(all(json.loads(row["payload"])["completion"] == "partial"
                             for row in self.events("PublicMessageSegment")))
+
+    def test_child_stop_and_native_error_cannot_seal_parent_public_window(self):
+        configure(self.r, self.p, {"mode": "phase", "every_phases": 1}, 0)
+        goal = "Verify the current delivery"
+        self.r.task_update(self.p, self.c, goal, new_task=True)
+        self.r.task_update(self.p, self.c, goal, status="delivered")
+        self.pair()
+        self.assertEqual(len(self.events("AntigravityPublicWindow")), 1)
+        self.assertEqual([json.loads(row["payload"])["completion"]
+                          for row in self.events("PublicMessageSegment")], ["partial"])
+
+        child = self.r.host_conversation("child")
+        self.adapter.handle("Stop", {"conversationId": "child", "workspacePaths": [str(self.workspace)],
+            "executionNum": 0, "fullyIdle": True, "terminationReason": "model_stop",
+            "finalModelOutput": "The child analysis finished."})
+        with self.r.transaction():
+            recover(self.r, self.p, force=True)
+        phase = "SELECT state,event_id FROM review_phases WHERE project=? AND conversation=?"
+        self.assertEqual(tuple(self.r.db.execute(phase, (self.p, self.c)).fetchone()), ("awaiting_stop", None))
+
+        with patch("agent_learning.antigravity_transcript.read_public",
+                   side_effect=AssertionError("an error Stop cannot recover public output")):
+            self.stop(error="native execution failed")
+        with self.r.transaction():
+            recover(self.r, self.p, force=True)
+
+        diagnostic = "SELECT result,public_stop_id FROM antigravity_stop_diagnostics WHERE event_id=?"
+        diagnostics = {row["conversation"]: tuple(self.r.db.execute(diagnostic, (row["id"],)).fetchone())
+                       for row in self.events("AntigravityStop")}
+        public_stop, = self.events("Stop")
+        self.assertEqual(public_stop["conversation"], child)
+        self.assertEqual(diagnostics, {child: ("complete", public_stop["id"]), self.c: ("native_error", None)})
+        self.assertEqual(tuple(self.r.db.execute(phase, (self.p, self.c)).fetchone()), ("awaiting_stop", None))
+        for table in ("deliveries", "phase_seal_requests", "phase_review_batches", "admin_calls"):
+            self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0], 0, table)
 
     def test_explicit_delivered_task_can_capture_its_complete_public_delivery(self):
         self.r.task_update(self.p, self.c, "current explicit task", new_task=True)

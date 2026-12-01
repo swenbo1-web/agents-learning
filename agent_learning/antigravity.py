@@ -347,7 +347,8 @@ class AntigravityAdapter:
                      "(SELECT signature FROM antigravity_faults WHERE project=? AND conversation=? ORDER BY created DESC LIMIT 32)",
                      (project, conversation, project, conversation))
 
-    def _native_branch_anchor(self, project, conversation, observed, snapshot, user, epoch, generation):
+    def _native_branch_anchor(self, project, conversation, observed, snapshot, user, epoch, generation,
+                              *, native_user_digest=None):
         """A fresh Pre may rebind an exported branch to an exact native input.
 
         Public model text, ordinary history and inputs before the latest Stop
@@ -375,13 +376,15 @@ class AntigravityAdapter:
         field = coverage.get("lastUserInput", {})
         if not isinstance(field, dict):
             return False
+        user_digest = digest(clean(user["content"]))
+        input_digest = native_user_digest or user_digest
         invocation, initial = value.get("invocation_num"), value.get("initial_steps")
         if (value.get("host_epoch") != epoch or value.get("generation") != generation
                 or coverage.get("workspace_association") != "installed_workspace"
                 or coverage.get("trajectory_identity") != "current"
                 or field.get("available") is not True or field.get("truncated") is not False
                 or field.get("full_original_available") is not True
-                or value.get("public_input_digest") != digest(clean(user["content"]))
+                or value.get("public_input_digest") != input_digest
                 or type(invocation) is not int or type(initial) is not int
                 or observed["invocationNum"] <= invocation or observed["initialNumSteps"] < initial):
             return False
@@ -407,15 +410,16 @@ class AntigravityAdapter:
                     and saved.get("pre_receipt_key") == pre_key
                     and saved.get("pre_receipt_signature") == receipt["task_signature"]
                     and saved.get("user_step") == user["step_index"]
-                    and saved.get("user_digest") == value["public_input_digest"]
-                    and (not snapshot.get("prefix_conflict_discarded")
+                    and saved.get("user_digest") == user_digest
+                    and saved.get("native_user_digest", user_digest) == input_digest
+                    and (not (native_user_digest or snapshot.get("prefix_conflict_discarded"))
                          or saved.get("branch_identity") == snapshot["branch_identity"])
                     and saved.get("file_identity") == snapshot["file_identity"]
                     and saved.get("path_digest") == snapshot["path_digest"])
         # The native input can precede a delayed export, so its first window may
         # be absent. Require the explicit user immediately before its native
         # initial step, allowing only a fully present run of SDK ephemeral steps.
-        return _native_user_position(snapshot["records"], user, initial)
+        return native_user_digest is None and _native_user_position(snapshot["records"], user, initial)
 
     def _transcript_public(self, project, conversation, observed, raw,
                            epoch, generation, phase_guard, *, _snapshot=None):
@@ -424,7 +428,7 @@ class AntigravityAdapter:
         PostInvocation proves a model invocation, not completion of the user's
         task or execution. It must never manufacture a Stop or a review phase.
         """
-        from .antigravity_transcript import read_public
+        from .antigravity_transcript import exported_user_request, read_public
         before = observed["kind"] == "PreInvocation"
         field = "lastUserInput" if before else "finalModelOutput"
         native_prompt = before and field in raw
@@ -483,20 +487,26 @@ class AntigravityAdapter:
                         ("EPHEMERAL_MESSAGE", "SYSTEM_SDK", "DONE") for item in trailing)):
                     unavailable("transcript_ahead_of_invocation")
                     return
-                if native_prompt and digest(clean(raw[field])) != user_digest:
-                    # Keep the host's direct prompt. A different public file
-                    # cannot establish this invocation's response window.
-                    unavailable("transcript_native_prompt_mismatch")
-                    return
-                if snapshot.get("prefix_conflict_discarded"):
+                native_user_digest = None
+                native_coverage = observed["capture_coverage"].get(field, {})
+                complete_native = (native_prompt and native_coverage.get("full_original_available") is True
+                                   and not user.get("truncated"))
+                if native_prompt:
+                    direct_digest = digest(clean(raw[field]))
+                    if direct_digest != user_digest:
+                        if not complete_native or exported_user_request(user["content"]) != raw[field]:
+                            unavailable("transcript_native_prompt_mismatch")
+                            return
+                        native_user_digest = direct_digest
+                if native_user_digest or snapshot.get("prefix_conflict_discarded"):
                     # After an ambiguous prefix, the first window must still
                     # align to the verified native start. Later callbacks can
                     # reuse the same public user and physical branch identity.
-                    native_coverage = observed["capture_coverage"].get(field, {})
-                    at_native_start = (native_prompt and native_coverage.get("full_original_available") is True
+                    at_native_start = (complete_native
                                        and _native_user_position(records, user, initial))
                     if user.get("truncated") or (not at_native_start and not self._native_branch_anchor(
-                            project, conversation, observed, snapshot, user, epoch, generation)):
+                            project, conversation, observed, snapshot, user, epoch, generation,
+                            native_user_digest=native_user_digest)):
                         unavailable("transcript_window_unbound")
                         return
                 elif (snapshot.get("branch_recovered") and not native_prompt
@@ -530,6 +540,8 @@ class AntigravityAdapter:
                               and previous_stop["host_epoch"] == epoch and previous_stop["generation"] == generation else None),
                           "execution_user_step": anchor.get("execution_user_step", user["step_index"]),
                           "execution_user_digest": anchor.get("execution_user_digest", user_digest)}
+                if native_user_digest:
+                    window["native_user_digest"] = native_user_digest
                 if snapshot.get("branch_identity"):
                     window["branch_identity"] = snapshot["branch_identity"]
                     if not anchor:
@@ -547,7 +559,7 @@ class AntigravityAdapter:
                         if first:
                             original = json.loads(first[0])
                             original_field = original.get("capture_coverage", {}).get("lastUserInput", {})
-                            if (original.get("public_input_digest") != user_digest
+                            if (original.get("public_input_digest") != (native_user_digest or user_digest)
                                     or original_field.get("full_original_available") is not True
                                     or original_field.get("truncated") is not False
                                     or not _native_user_position(snapshot["records"], user, original.get("initial_steps"))):
@@ -781,11 +793,13 @@ class AntigravityAdapter:
                 return unavailable("stop_boundary_changed")
             post_field = post.get("capture_coverage", {}).get("finalModelOutput", {})
             input_field = public_input.get("capture_coverage", {}).get("lastUserInput", {})
+            archive_digest = window.get("native_user_digest", window.get("user_digest"))
             if (not post.get("public_response_digest") or post_field.get("available") is not True
                     or post_field.get("truncated") is not False
                     or post_field.get("full_original_available") is not True):
                 return unavailable("stop_public_response_unverified")
-            if (public_input.get("public_input_digest") != window.get("user_digest")
+            if (public_input.get("public_input_digest") != archive_digest
+                    or ("native_user_digest" in window and input_field.get("source") != "native_hook")
                     or input_field.get("available") is not True or input_field.get("truncated") is not False
                     or input_field.get("full_original_available") is not True):
                 return unavailable("stop_input_unverified")
@@ -796,12 +810,12 @@ class AntigravityAdapter:
                                 window["user_step"], window["user_digest"]]]
             else:
                 legacy = ["antigravity-public-prompt", epoch, generation,
-                          window["prior_stop_event"], window["user_digest"]]
+                          window["prior_stop_event"], archive_digest]
                 source_keys = [[legacy[0], conversation, *legacy[1:]], legacy]
             archived = False
             for key in source_keys:
                 payload = event_payload(digest([project, key]), "UserPromptSubmit")
-                if payload and digest(json.loads(payload).get("prompt")) == window["user_digest"]:
+                if payload and digest(json.loads(payload).get("prompt")) == archive_digest:
                     archived = True
             if not archived:
                 return unavailable("stop_input_unverified")

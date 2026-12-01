@@ -10,12 +10,13 @@ import unittest
 from unittest.mock import patch
 
 from agent_learning.antigravity import AntigravityAdapter
-from agent_learning.runtime import Runtime
+from agent_learning.runtime import Runtime, encode
 
 
 class AntigravityWorkContextTests(unittest.TestCase):
     QUERY = "ledgerchecksum reconciliation"
     SUMMARY = "The ledgerchecksum reconciliation orders recovered batches."
+    FAILURE_QUERY = "damagedchecksum reproduction"
 
     def setUp(self):
         base = Path(__file__).resolve().parents[1] / "build" / "local" / "ag-work-context-tests"
@@ -72,6 +73,18 @@ class AntigravityWorkContextTests(unittest.TestCase):
         card = self.work_card(output)
         self.assertIn("ledgerchecksum reconciliation", card["summary"])
         return card
+
+    def observe_failure(self, conversation="failed", step=1, *, error=None, file=None):
+        tool = ({"name": "run_command", "args": {"CommandLine": "localfixture damagedchecksum reproduction"}}
+                if file is None else {"name": "view_file", "args": {"AbsolutePath": str(file)}})
+        self.adapter.handle("PostToolUse", self.event(conversationId=conversation, stepIdx=step, toolCall=tool,
+            error=error or "The damagedchecksum reproduction lost the ledger."))
+        event = self.runtime.db.execute("SELECT m.id,m.body FROM work_memories m JOIN events e "
+            "ON e.project=m.project AND e.id=m.event_id WHERE m.project=? AND m.conversation=? "
+            "AND e.type='PostToolUse' ORDER BY e.rowid DESC LIMIT 1",
+            (self.project, self.runtime.host_conversation(conversation))).fetchone()
+        self.assertIsNotNone(event)
+        return event
 
     def test_distinct_invocation_uses_index_and_exact_replay_keeps_receipt(self):
         first = self.assert_complete_card(self.invoke(1))
@@ -207,20 +220,57 @@ class AntigravityWorkContextTests(unittest.TestCase):
             "SELECT COUNT(*) FROM events WHERE conversation=? AND type='AntigravityPublicWindow'",
             (self.conversation,)).fetchone()[0], 3)
 
-    def test_observed_failure_repeatedly_delivers_its_original_card(self):
-        failed = self.runtime.host_conversation("failed")
-        self.adapter.handle("PostToolUse", self.event(conversationId="failed", stepIdx=1,
-            toolCall={"name": "run_command", "args": {"CommandLine": "localfixture damagedchecksum reproduction"}},
-            error="The damagedchecksum reproduction lost the ledger."))
-        row = self.runtime.db.execute("SELECT id FROM work_memories WHERE project=? AND conversation=?",
-                                      (self.project, failed)).fetchone()
-        self.assertIsNotNone(row)
-        self.memory = row["id"]
-        first = self.work_card(self.invoke(1, lastUserInput="damagedchecksum reproduction"))
-        second = self.work_card(self.invoke(2, lastUserInput="damagedchecksum reproduction"))
-        self.assertEqual(first["state"], "failed")
-        self.assertIn("damagedchecksum", first["summary"])
-        self.assertEqual(second, first)
+    def test_many_ordinary_invocations_index_the_same_truncated_observed_failure(self):
+        event = self.observe_failure(error="The damagedchecksum reproduction failed. " * 40)
+        self.assertTrue(json.loads(event["body"])["coverage"]["truncated"])
+        self.memory = event["id"]
+        start = time.time()
+        cards = []
+        for index in range(77):
+            with patch("time.time", return_value=start + index * 32):
+                cards.append(self.work_card(self.invoke(index + 1, lastUserInput=self.FAILURE_QUERY)))
+        full = cards[0]
+        self.assertIn("damagedchecksum", full["summary"])
+        self.assertEqual([i for i, card in enumerate(cards) if "summary" in card], list(range(0, 77, 6)))
+        for card in cards:
+            self.assertEqual(card["state"], "failed")
+            self.assertEqual(card["validation_level"], "tool_observed")
+            self.assertEqual(card["revision"], full["revision"])
+            self.assertTrue(card["read_required"])
+            if "summary" not in card:
+                self.assertEqual(card["source_coverage"], "partial")
+        self.assertLess(sum(len(encode(card)) for card in cards), 77 * len(encode(full)))
+
+    def test_a_new_failure_source_is_not_shortened_by_the_old_receipt(self):
+        self.memory = self.observe_failure()["id"]
+        self.assertIn("summary", self.work_card(self.invoke(1, lastUserInput=self.FAILURE_QUERY)))
+        self.assertNotIn("summary", self.work_card(self.invoke(2, lastUserInput=self.FAILURE_QUERY)))
+        fresh = self.observe_failure(step=2)
+        self.assertNotEqual(fresh["id"], self.memory)
+        self.memory = fresh["id"]
+        self.assertIn("summary", self.work_card(self.invoke(3, lastUserInput=self.FAILURE_QUERY)))
+
+    def test_file_associated_failure_still_returns_the_original_summary(self):
+        file = self.workspace / "ledger.md"
+        file.write_text("damagedchecksum reproduction", encoding="utf-8")
+        self.memory = self.observe_failure(file=file)["id"]
+        for invocation in range(1, 3):
+            card = self.work_card(self.invoke(invocation, lastUserInput=self.FAILURE_QUERY))
+            self.assertIn("summary", card)
+            self.assertEqual(card["files"][0]["path"], file.name)
+
+    def test_active_task_fault_lookup_keeps_the_prior_failure_summary(self):
+        self.memory = self.observe_failure()["id"]
+        self.runtime.task_update(self.project, self.conversation, self.FAILURE_QUERY,
+                                 {"mode": "analysis"}, new_task=True)
+        self.assertIn("summary", self.work_card(self.invoke(1, lastUserInput="continue")))
+        self.assertNotIn("summary", self.work_card(self.invoke(2, lastUserInput="continue")))
+
+        self.observe_failure(conversation="current", step=3, error="schema export fixture refused")
+        pending = self.runtime.db.execute("SELECT 1 FROM context_faults WHERE project=? AND conversation=? "
+                                         "AND state='pending'", (self.project, self.conversation)).fetchone()
+        self.assertIsNotNone(pending)
+        self.assertIn("summary", self.work_card(self.invoke(3, lastUserInput="continue")))
 
 
 if __name__ == "__main__":
