@@ -220,7 +220,8 @@ class KnowledgeContextMixin:
         signature = digest([self._task_key(source), epoch, tool, stable])
         key = (project, conversation, agent_id or "")
         count = self.db.execute("SELECT COUNT(*) FROM context_faults WHERE project=? AND conversation=? AND agent=? "
-            "AND task_id=? AND task_revision=? AND host_epoch=?", (*key, source["id"], source["revision"], epoch)).fetchone()[0]
+            "AND task_id=? AND task_revision=? AND host_epoch=? AND state IN ('pending','ready')",
+            (*key, source["id"], source["revision"], epoch)).fetchone()[0]
         if count >= 3:
             return
         self.db.execute("INSERT OR IGNORE INTO context_faults(project,conversation,agent,signature,task_id,task_revision,"
@@ -233,7 +234,8 @@ class KnowledgeContextMixin:
 
     def _context(self, project, conversation, query="", compact=False, agent_id=None, context_handle=None,
                  expected_epoch=None, tool_only=False, delivery="persistent", _phase_guard=None, _outcome=None,
-                 workspace=None, raw=None, _source_event_id=None, _query_available=True, _work_refresh=None):
+                 workspace=None, raw=None, _source_event_id=None, _query_available=True, _work_refresh=None,
+                 _native_user_started=None):
         if delivery not in {"persistent", "ephemeral"}:
             from .runtime import ContractError
             raise ContractError("unsupported context delivery")
@@ -245,6 +247,8 @@ class KnowledgeContextMixin:
         from .knowledge_index import normalized_query_plan, _MAX_QUERY_CHARS
         from .knowledge_output import _summary, _shrink_summary, reference_status
         from .work_memory import _prompt_text
+        # Only the Antigravity adapter supplies a verified user-step boundary.
+        fault_since = _native_user_started if self.host == "antigravity" and delivery == "ephemeral" and not agent_id else None
         # 检索在写事务外进行；最终提交重新核身份、任务及上下文版本。
         with self.transaction():
             epoch = self.assert_session_epoch(expected_epoch)
@@ -260,9 +264,11 @@ class KnowledgeContextMixin:
             fault = self.db.execute("SELECT * FROM context_faults WHERE project=? AND conversation=? AND agent=? "
                 "AND state IN ('pending','ready') AND task_id IS ? AND task_revision IS ? "
                 + ("AND task_write_version IS ? " if agent_id else "") +
+                ("AND created>=? " if fault_since is not None else "") +
                 "AND host_epoch=? ORDER BY created LIMIT 1",
                 (project, conversation, agent_id or "", *self._task_key(task)[:2],
-                 *((self._task_key(task)[2],) if agent_id else ()), epoch)).fetchone()
+                 *((self._task_key(task)[2],) if agent_id else ()),
+                 *((fault_since,) if fault_since is not None else ()), epoch)).fetchone()
         original_query = clean(query).strip()
         query = _prompt_text(original_query).strip()
         wrapper_only = bool(original_query and not query)
@@ -271,8 +277,8 @@ class KnowledgeContextMixin:
         # Missing or partial native input cannot assert that the user meant
         # "continue". Keep real faults, task boundaries and notices independent.
         continuation = _query_available and _continuation_query(query)
-        if _query_available and not (tool_only or continuation or compact):
-            # 新提示优先查询当前问题；旧故障保留到后续工具前置，不抢占注意力。
+        if _query_available and not (tool_only or continuation or compact or fault_since is not None):
+            # 新主题优先。宿主验证仍是同一个用户步骤时，可优先补查该步骤内的故障。
             fault = None
         # Older contexts may already contain an acknowledgement as last_query.
         # Recover the current task focus instead of recalling that generic word.
@@ -361,10 +367,13 @@ class KnowledgeContextMixin:
                 and work_settings.get("max_context_chars", 600)):
             # 文件触发独立于故障队列；工作历史只给索引，不能转成解法或执行许可。
             # 在写事务外召回，最终只登记完整进入共享预算的卡片。
+            fault_work = fault is not None and fault_since is not None
+            work_focus = retrieval if fault_work else effective
+            work_plan = retrieval_plan if fault_work else effective_plan
             work_query = ("" if tool_only or (self.host == "antigravity" and delivery == "ephemeral"
-                                              and not query.strip()) else effective)
+                                              and not query.strip() and not fault_work) else work_focus)
             try:
-                if not focus_missing and (effective_plan["automatic_safe"] or not work_query or (compact and not tool_only)):
+                if not focus_missing and (work_plan["automatic_safe"] or not work_query or (compact and not tool_only)):
                     work_items = self.work_context_items(
                         project, conversation, query=work_query, workspace=workspace, raw=raw,
                         agent_id=agent_id, limit=work_settings.get("max_items", 3),
@@ -372,8 +381,8 @@ class KnowledgeContextMixin:
                         context_epoch=work_context_epoch, file_only=tool_only,
                         exclude_event_id=_source_event_id,
                         allow_unfocused_history=_query_available or bool(effective.strip()),
-                        handoff_only=bool(work_query and not effective_plan["automatic_safe"]),
-                        conclusion_max_chars=240, applicability_query=effective, _notice_gate=work_notices)
+                        handoff_only=bool(work_query and not work_plan["automatic_safe"]),
+                        conclusion_max_chars=240, applicability_query=work_focus, _notice_gate=work_notices)
                 else:
                     # Safety/expiry notices stay independent of optional recall.
                     work_items = self.work_exposure_updates(project, conversation, agent_id, workspace=workspace,
@@ -688,6 +697,7 @@ class KnowledgeContextMixin:
                     work_budget = min(remaining(), max(0, optional_budget - candidate_used))
                     work_used = 0
                     conclusion_used = False
+                    from .antigravity_work_context import observed_tool_failure
                     from .work_memory import _work_file_risk
                     from .work_notice_delivery import (FileNoticeGate, coalesce, file_notice,
                                                        protocol_only_file_summary, visible_exposures,
@@ -709,6 +719,12 @@ class KnowledgeContextMixin:
                                 "state": work_item.get("state", "reported"),
                                 "validation_level": work_item.get("validation_level", "reported"),
                                 "read_required": True}
+                        coverage = work_item.get("coverage")
+                        coverage = coverage if isinstance(coverage, dict) else {}
+                        partial_source = coverage.get("truncated") or coverage.get("full_original_available") is False
+                        preserve_coverage = self.host == "antigravity" and observed_tool_failure(work_item) and partial_source
+                        if preserve_coverage:
+                            card["source_coverage"] = "partial"
                         expanded = (work_item.get("_conclusion_preview")
                                     if not conclusion_used and not handoff and not changed_work and not file_recheck else None)
                         if expanded:
@@ -721,9 +737,7 @@ class KnowledgeContextMixin:
                             card.pop("summary", None)
                             card["title"] = "文件修改索引"
                             expanded = None
-                            coverage = work_item.get("coverage")
-                            coverage = coverage if isinstance(coverage, dict) else {}
-                            if coverage.get("truncated") or coverage.get("full_original_available") is False:
+                            if partial_source:
                                 card["source_coverage"] = "partial"
                             elif coverage.get("full_original_available") is not True:
                                 card["source_coverage"] = "unknown"
@@ -802,6 +816,8 @@ class KnowledgeContextMixin:
                         shortened_conclusion = False
                         if _work_refresh is not None and (not fault or work_item.get("state") != "failed"):
                             shortened = _work_refresh.shorten(dedup.scope, work_item, card)
+                            if shortened is None:
+                                continue
                             if shortened is not card:
                                 # Give an already-delivered card's lookup index a chance to fit.
                                 shortened_conclusion = bool(expanded and card.get("summary") == expanded)
@@ -809,7 +825,7 @@ class KnowledgeContextMixin:
                         note = "[工作历史] " + encode(card)
                         prefix_cost = len(work_header) + 1 if not work_delivered else 0
                         cost = len(note) + 1 + prefix_cost
-                        if cost > work_budget - work_used and "source_coverage" in card:
+                        if cost > work_budget - work_used and "source_coverage" in card and not preserve_coverage:
                             # This optional label cannot displace a previously
                             # fitting file path, source warning or read contract.
                             card.pop("source_coverage")

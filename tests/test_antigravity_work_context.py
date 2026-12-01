@@ -61,13 +61,25 @@ class AntigravityWorkContextTests(unittest.TestCase):
         fields = {"initialNumSteps": invocation + 1, "lastUserInput": self.QUERY, **fields}
         return self.adapter.handle("PreInvocation", self.event(invocationNum=invocation, **fields))
 
+    def work_cards(self, output):
+        return [json.loads(line.removeprefix("[工作历史] "))
+                for step in output.get("injectSteps", ()) if "ephemeralMessage" in step
+                for line in step["ephemeralMessage"].splitlines() if line.startswith("[工作历史] ")]
+
     def work_card(self, output):
-        cards = [json.loads(line.removeprefix("[工作历史] "))
-                 for step in output.get("injectSteps", ()) if "ephemeralMessage" in step
-                 for line in step["ephemeralMessage"].splitlines() if line.startswith("[工作历史] ")]
+        cards = self.work_cards(output)
         matches = [card for card in cards if card["memory_id"] == self.memory]
         self.assertEqual(len(matches), 1, cards)
         return matches[0]
+
+    def user_transcript(self, *requests):
+        artifact = self.root / "brain" / "current"
+        transcript = artifact / ".system_generated" / "logs" / "transcript.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        rows = [{"step_index": index, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+                 "content": request} for index, request in enumerate(requests)]
+        transcript.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        return {"artifactDirectoryPath": str(artifact), "transcriptPath": str(transcript)}
 
     def assert_complete_card(self, output):
         card = self.work_card(output)
@@ -204,17 +216,10 @@ class AntigravityWorkContextTests(unittest.TestCase):
         self.assert_complete_card(self.invoke(2))
 
     def test_identical_text_in_a_new_verified_user_step_refreshes_material(self):
-        artifact = self.root / "brain" / "current"
-        transcript = artifact / ".system_generated" / "logs" / "transcript.jsonl"
-        transcript.parent.mkdir(parents=True)
-        rows = [{"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
-                 "content": self.QUERY}]
-        boundaries = {"artifactDirectoryPath": str(artifact), "transcriptPath": str(transcript)}
-        transcript.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+        boundaries = self.user_transcript(self.QUERY)
         self.assert_complete_card(self.invoke(1, initialNumSteps=1, **boundaries))
         self.assertNotIn("summary", self.work_card(self.invoke(2, initialNumSteps=1, **boundaries)))
-        rows.append({**rows[0], "step_index": 1})
-        transcript.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        boundaries = self.user_transcript(self.QUERY, self.QUERY)
         self.assert_complete_card(self.invoke(3, initialNumSteps=2, **boundaries))
         self.assertEqual(self.runtime.db.execute(
             "SELECT COUNT(*) FROM events WHERE conversation=? AND type='AntigravityPublicWindow'",
@@ -237,9 +242,57 @@ class AntigravityWorkContextTests(unittest.TestCase):
             self.assertEqual(card["validation_level"], "tool_observed")
             self.assertEqual(card["revision"], full["revision"])
             self.assertTrue(card["read_required"])
-            if "summary" not in card:
-                self.assertEqual(card["source_coverage"], "partial")
+            self.assertEqual(card["source_coverage"], "partial")
         self.assertLess(sum(len(encode(card)) for card in cards), 77 * len(encode(full)))
+
+    def test_verified_user_step_delivers_one_old_failed_card_across_77_invocations(self):
+        self.memory = self.observe_failure(error="The damagedchecksum reproduction failed. " * 40)["id"]
+        request = (f"<USER_REQUEST>\n{self.FAILURE_QUERY}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
+                   "The current local time is: 2026-12-01T23:32:42+08:00.\n</ADDITIONAL_METADATA>")
+        boundaries = self.user_transcript(request)
+        start = time.time()
+        cards = []
+        for index in range(77):
+            with patch("time.time", return_value=start + index * 32):
+                output = self.invoke(index, initialNumSteps=1, lastUserInput=self.FAILURE_QUERY, **boundaries)
+            cards.extend(card for card in self.work_cards(output) if card["memory_id"] == self.memory)
+        first, = cards
+        self.assertIn("damagedchecksum", first["summary"])
+        self.assertEqual(first["source_coverage"], "partial")
+
+        boundaries = self.user_transcript(request, request)
+        with patch("time.time", return_value=start + 77 * 32):
+            refreshed = self.work_card(self.invoke(77, initialNumSteps=2,
+                                                  lastUserInput=self.FAILURE_QUERY, **boundaries))
+        self.assertEqual(refreshed, first)
+
+    def test_verified_failure_identity_changes_when_its_source_changes(self):
+        self.memory = self.observe_failure()["id"]
+        boundaries = self.user_transcript(self.FAILURE_QUERY)
+        fields = dict(initialNumSteps=1, lastUserInput=self.FAILURE_QUERY, **boundaries)
+        self.assertIn("summary", self.work_card(self.invoke(0, **fields)))
+        self.assertFalse(any(card["memory_id"] == self.memory for card in self.work_cards(self.invoke(1, **fields))))
+        fresh = self.observe_failure(step=2)
+        self.assertNotEqual(fresh["id"], self.memory)
+        self.memory = fresh["id"]
+        self.assertIn("summary", self.work_card(self.invoke(2, **fields)))
+
+    def test_tight_budget_preserves_partial_failure_evidence_label(self):
+        self.memory = self.observe_failure(error="The damagedchecksum reproduction failed. " * 40)["id"]
+        output = self.invoke(1, lastUserInput=self.FAILURE_QUERY, conversationId="budget-sizing")
+        full = self.work_card(output)
+        self.assertEqual(full["source_coverage"], "partial")
+        used = sum(len(line) + 1 for step in output["injectSteps"] for line in step["ephemeralMessage"].splitlines()
+                   if line.startswith(("工作历史索引", "[工作历史] ")))
+        budget = used - 1
+        boundaries = self.user_transcript(self.FAILURE_QUERY)
+        fields = dict(initialNumSteps=1, lastUserInput=self.FAILURE_QUERY, **boundaries)
+        with patch.dict(self.runtime.config["work_memory"], {"max_context_chars": budget}):
+            tight = self.work_card(self.invoke(0, **fields))
+        self.assertNotIn("summary", tight)
+        self.assertEqual(tight["source_coverage"], "partial")
+        self.assertIn("summary", self.work_card(self.invoke(1, **fields)))
+        self.assertFalse(any(card["memory_id"] == self.memory for card in self.work_cards(self.invoke(2, **fields))))
 
     def test_a_new_failure_source_is_not_shortened_by_the_old_receipt(self):
         self.memory = self.observe_failure()["id"]

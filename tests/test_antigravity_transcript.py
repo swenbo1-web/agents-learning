@@ -137,6 +137,90 @@ class AntigravityTranscriptTests(unittest.TestCase):
         self.stop()
         self.assertEqual(self.events("Stop"), [])
 
+    def test_timestamp_envelope_delayed_export_uses_original_native_position(self):
+        request = "Verify the sqlite outbox"
+        self.invoke(initialNumSteps=1, lastUserInput=request)
+        self.assertEqual(self.input_metadata()["public_window"]["reason"], "transcript_unavailable")
+        self.add("USER_INPUT", self.wrapped_request(request))
+        self.add("TOOL_RESULT", "excluded fixture output")
+        self.invoke(1, lastUserInput=request)
+        self.assertTrue(self.input_metadata()["public_window"]["available"])
+        self.add("PLANNER_RESPONSE", "The delayed export was verified.")
+        self.post()
+        self.assertTrue(self.coverage()["available"])
+        self.stop()
+        self.assertEqual(len(self.events("Stop")), 1)
+
+    def test_timestamp_envelope_delayed_export_cannot_switch_declared_path(self):
+        request = "Verify the sqlite outbox"
+        self.invoke(initialNumSteps=1, lastUserInput=request)
+        self.assertEqual(self.input_metadata()["public_window"]["reason"], "transcript_unavailable")
+        other_filename = "transcript_full.jsonl" if self.path.name == "transcript.jsonl" else "transcript.jsonl"
+        self.path = self.path.with_name(other_filename)
+        self.add("USER_INPUT", self.wrapped_request(request))
+        self.add("TOOL_RESULT", "excluded fixture output")
+        self.invoke(1, lastUserInput=request)
+        self.assertEqual(self.input_metadata()["public_window"]["reason"], "transcript_window_unbound")
+
+    def test_timestamp_envelope_recovers_after_transient_read_on_same_branch(self):
+        request = "Verify the sqlite outbox"
+        self.add("USER_INPUT", self.wrapped_request(request))
+        self.invoke(lastUserInput=request)
+        self.add("TOOL_RESULT", "excluded fixture output")
+        failure = {"available": False, "reason": "transcript_changed_during_read"}
+        with patch("agent_learning.antigravity_transcript.read_public", return_value=failure):
+            self.invoke(1, lastUserInput=request)
+        self.assertEqual(self.input_metadata()["public_window"]["reason"], failure["reason"])
+        self.add("TOOL_RESULT", "other excluded fixture output")
+        self.invoke(2, lastUserInput=request)
+        self.assertTrue(self.input_metadata()["public_window"]["available"])
+        self.add("PLANNER_RESPONSE", "The current branch was verified.")
+        self.post()
+        self.stop()
+        self.assertEqual(len(self.events("Stop")), 1)
+
+    def test_timestamp_envelope_transient_read_cannot_anchor_replacement_branch(self):
+        request = "Verify the sqlite outbox"
+        self.add("USER_INPUT", self.wrapped_request(request))
+        self.invoke(lastUserInput=request)
+        self.add("TOOL_RESULT", "excluded fixture output")
+        failure = {"available": False, "reason": "transcript_changed_during_read"}
+        with patch("agent_learning.antigravity_transcript.read_public", return_value=failure):
+            self.invoke(1, lastUserInput=request)
+        self.rows[0]["content"] = self.wrapped_request(request, "2026-12-01T23:33:42+08:00")
+        self.add("TOOL_RESULT", "other excluded fixture output")
+        self.invoke(2, lastUserInput=request)
+        self.assertEqual(self.input_metadata()["public_window"]["reason"], "transcript_window_unbound")
+
+    def test_timestamp_envelope_without_later_native_text_reuses_canonical_prompt(self):
+        request = "Verify the sqlite outbox"
+        self.add("USER_INPUT", self.wrapped_request(request))
+        self.invoke(lastUserInput=request)
+        self.add("TOOL_RESULT", "excluded fixture output")
+        self.invoke(1)
+        input_coverage = self.input_metadata()["capture_coverage"]["lastUserInput"]
+        self.assertTrue(input_coverage["native_match_verified"])
+        self.assertEqual(input_coverage["source"], "antigravity_transcript")
+        prompt, = self.events("UserPromptSubmit")
+        self.assertEqual(json.loads(prompt["payload"])["prompt"], request)
+        self.add("PLANNER_RESPONSE", "The SQLite outbox was verified.")
+        self.post()
+        self.stop()
+        self.assertEqual(len(self.events("Stop")), 1)
+
+    def test_identical_text_in_new_user_step_starts_new_verified_window(self):
+        request = "Verify the sqlite outbox"
+        self.add("USER_INPUT", self.wrapped_request(request))
+        self.invoke(lastUserInput=request)
+        self.add("USER_INPUT", self.wrapped_request(request))
+        self.invoke(1, lastUserInput=request)
+        self.add("TOOL_RESULT", "excluded fixture output")
+        self.invoke(2, lastUserInput=request)
+        before, new, repeated = [json.loads(row["payload"]) for row in self.events("AntigravityPublicWindow")]
+        self.assertNotEqual(before["branch_identity"], new["branch_identity"])
+        self.assertLess(before["user_started"], new["user_started"])
+        self.assertEqual(new["user_started"], repeated["user_started"])
+
     def test_public_prompt_final_and_progressive_work_memory(self):
         self.normal()
         self.assertEqual(len(self.events("UserPromptSubmit")), 1)

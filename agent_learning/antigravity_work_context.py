@@ -8,6 +8,7 @@ import time
 REFRESH_SECONDS = 180
 _MAX_RECEIPTS = 32
 _KEY_PREFIX = "ag-work-refresh:"
+_VERIFIED_KEY_PREFIX = _KEY_PREFIX + "verified:"
 _RECHECK_FLAGS = (
     "source_changed", "source_files_changed", "file_state_changed", "file_state_unverified",
     "file_projection_incomplete", "candidate_reference_risk", "published_knowledge_risk",
@@ -15,19 +16,24 @@ _RECHECK_FLAGS = (
 )
 
 
+def observed_tool_failure(item):
+    return (item.get("state") == "failed" and item.get("type") == "tool_failure"
+            and item.get("validation_level") == "tool_observed")
+
+
 class AntigravityWorkRefresh:
-    def __init__(self, runtime, project, conversation, boundary):
+    def __init__(self, runtime, project, conversation, boundary, *, verified_boundary=None):
         self.runtime, self.project, self.conversation = runtime, project, conversation
         self.boundary = boundary
+        self.verified_boundary = verified_boundary
         self.full_cards = {}
 
     def shorten(self, scope, item, card):
         from .runtime import digest, encode
 
-        # A verified historical tool failure can use the same bounded lookup
-        # cache as ordinary reported history. Live recovery bypasses this lane.
-        observed_failure = (item.get("state") == "failed" and item.get("type") == "tool_failure"
-                            and item.get("validation_level") == "tool_observed" and bool(card.get("summary")))
+        # Live recovery bypasses this lane. A verified user step can omit an
+        # exact old failure that already had a completed delivery in that step.
+        observed_failure = observed_tool_failure(item) and bool(card.get("summary"))
         coverage = item.get("coverage") or {}
         if ((item.get("state") not in {"reported", "model_reported"} and not observed_failure)
                 or item.get("completion", "complete") != "complete"
@@ -36,25 +42,32 @@ class AntigravityWorkRefresh:
                 or not isinstance(coverage, dict) or (coverage.get("truncated") and not observed_failure)
                 or any(item.get(key) for key in _RECHECK_FLAGS)):
             return card
-        title = " ".join((item.get("title") or card["title"]).split())
-        short = dict(card, title=title[:32].rstrip() + ("…" if len(title) > 32 else ""))
-        short.pop("summary", None)
-        if observed_failure and coverage.get("truncated"):
-            short.setdefault("source_coverage", "partial")
         original = encode(card)
-        if len(encode(short)) >= len(original):
-            return card
-        lookup_scope = digest([scope, self.boundary])
-        key = _KEY_PREFIX + digest([item["source_version"], card])
-        now = time.time()
+        verified_failure = observed_failure and self.verified_boundary is not None
+        if verified_failure:
+            lookup_scope = digest([scope, self.boundary, self.verified_boundary])
+            key_prefix = _VERIFIED_KEY_PREFIX
+        else:
+            title = " ".join((item.get("title") or card["title"]).split())
+            short = dict(card, title=title[:32].rstrip() + ("…" if len(title) > 32 else ""))
+            short.pop("summary", None)
+            if len(encode(short)) >= len(original):
+                return card
+            lookup_scope = digest([scope, self.boundary])
+            key_prefix = _KEY_PREFIX
+        key = key_prefix + digest([item["source_version"], card])
         try:
             prior = self.runtime.db.execute(
-                "SELECT created FROM work_notice_delivery WHERE project=? AND scope=? AND path_key=?",
-                (self.project, lookup_scope, key)).fetchone()
+                "SELECT created FROM work_notice_delivery WHERE project=? AND scope=? AND path_key=? "
+                "AND conversation=? AND agent=''",
+                (self.project, lookup_scope, key, self.conversation)).fetchone()
         except sqlite3.Error:
             return card  # An unavailable optional cache cannot suppress history.
-        if prior and isinstance(prior[0], (int, float)) and 0 <= now - prior[0] < REFRESH_SECONDS:
-            return short
+        if prior and isinstance(prior[0], (int, float)):
+            if verified_failure:
+                return None
+            if 0 <= time.time() - prior[0] < REFRESH_SECONDS:
+                return short
         self.full_cards[(lookup_scope, key)] = "[工作历史] " + original
         return card
 
@@ -75,10 +88,11 @@ class AntigravityWorkRefresh:
                            ((self.project, self.conversation, scope, key, now) for scope, key in recorded))
             owner = (self.project, self.conversation, len(_KEY_PREFIX), _KEY_PREFIX)
             db.execute("DELETE FROM work_notice_delivery WHERE project=? AND conversation=? AND agent='' "
-                       "AND substr(path_key,1,?)=? AND (created<? OR rowid NOT IN ("
+                       "AND substr(path_key,1,?)=? AND ((created<? AND substr(path_key,1,?)<>?) OR rowid NOT IN ("
                        "SELECT rowid FROM work_notice_delivery WHERE project=? AND conversation=? AND agent='' "
                        "AND substr(path_key,1,?)=? ORDER BY created DESC,rowid DESC LIMIT ?))",
-                       (*owner, now - REFRESH_SECONDS, *owner, _MAX_RECEIPTS))
+                       (*owner, now - REFRESH_SECONDS, len(_VERIFIED_KEY_PREFIX), _VERIFIED_KEY_PREFIX,
+                        *owner, _MAX_RECEIPTS))
         except sqlite3.Error:
             db.execute("ROLLBACK TO ag_work_refresh")
         finally:

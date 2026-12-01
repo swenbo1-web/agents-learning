@@ -47,8 +47,8 @@ class AntigravityDeliveryRecoveryTests(unittest.TestCase):
         self.rows.append(row)
         self.write()
 
-    def invoke(self, number=0):
-        self.pre = {"invocationNum": number, "initialNumSteps": len(self.rows)}
+    def invoke(self, number=0, **extra):
+        self.pre = {"invocationNum": number, "initialNumSteps": len(self.rows), **extra}
         return self.adapter.handle("PreInvocation", self.raw(**self.pre))
 
     def post(self):
@@ -133,6 +133,31 @@ class AntigravityDeliveryRecoveryTests(unittest.TestCase):
         self.stop()
         self.assertEqual(len(self.events("Stop")), 1)
         self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0], 1)
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
+
+    def test_wrapped_native_prompt_after_non_idle_stop_seals_exact_delivery(self):
+        self.pair()
+        self.adapter.handle("Stop", self.raw(executionNum=0, fullyIdle=False, terminationReason="model_stop"))
+        self.assertEqual(self.events("Stop"), [])
+
+        configure(self.r, self.p, {"mode": "phase", "every_phases": 1}, 0)
+        request = "Verify the current delivery"
+        self.r.task_update(self.p, self.c, request, new_task=True)
+        self.r.task_update(self.p, self.c, request, status="delivered")
+        self.add("USER_INPUT", f"<USER_REQUEST>\n{request}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
+                               "The current local time is: 2026-12-01T23:32:42+08:00.\n</ADDITIONAL_METADATA>")
+        self.invoke(1, lastUserInput=request)
+        self.add("TOOL_RESULT", "excluded fixture output")
+        self.invoke(2)
+        self.add("PLANNER_RESPONSE", "The exact delivery is ready for review.")
+        self.post()
+        self.stop(1)
+        self.assertEqual(self.reason(), "stop_public_output_recovered")
+        public_stop, = self.events("Stop")
+        with self.r.transaction():
+            recover(self.r, self.p, force=True)
+        phase, = self.r.db.execute("SELECT state,event_id,delivery_version FROM review_phases").fetchall()
+        self.assertEqual(tuple(phase), ("sealed", public_stop["id"], public_stop["task_write_version"]))
         self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
 
     def test_unknown_or_tool_tail_prevents_terminal_recovery(self):

@@ -1,12 +1,14 @@
 """Missing native input is not an empty, action-only continuation."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from agent_learning.antigravity import AntigravityAdapter
 from agent_learning.runtime import ContractError, Runtime
 
 
@@ -119,6 +121,84 @@ class ContextQueryAvailabilityTests(unittest.TestCase):
         self.assertIn("E_ORBIT", search.call_args.args[1])
         self.assertEqual(r.db.execute("SELECT value FROM metrics WHERE project=? AND name='failure_retrievals'",
                                      (p,)).fetchone()[0], 1)
+
+    def test_verified_antigravity_step_compares_only_its_new_faults(self):
+        r, p, c, _ = self.runtime()
+        original = "orbitguard"
+        task = r.task_update(p, c, original, {"mode": "analysis"})
+        old_memory = self.record(r, p)
+        epoch = r.session_epoch()
+        with r.transaction():
+            r._queue_fault(p, c, None, task, epoch,
+                {"tool_name": "older", "tool_response": "archive checksum E_OLD_STEP"})
+        artifact = self.root / "brain" / "reader"
+        transcript = artifact / ".system_generated" / "logs" / "transcript_full.jsonl"
+        transcript.parent.mkdir(parents=True)
+        adapter = AntigravityAdapter(r, self.workspace)
+        native = {"conversationId": "reader", "workspacePaths": [str(self.workspace)],
+                  "artifactDirectoryPath": str(artifact), "transcriptPath": str(transcript)}
+
+        def add(step, kind, source, content):
+            with transcript.open("a", encoding="utf-8", newline="\n") as stream:
+                stream.write(json.dumps({"step_index": step, "type": kind, "source": source,
+                                         "status": "DONE", "content": content}) + "\n")
+
+        def invoke(invocation, steps, request):
+            return adapter.handle("PreInvocation", {**native, "invocationNum": invocation,
+                                  "initialNumSteps": steps, "lastUserInput": request})
+
+        def request(text):
+            return (f"<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
+                    "The current local time is: 2026-12-02T00:20:00+08:00.\n</ADDITIONAL_METADATA>")
+
+        add(0, "USER_INPUT", "USER_EXPLICIT", request(original))
+        self.assertIn(old_memory, str(invoke(0, 1, original)))
+        add(1, "TOOL_RESULT", "MODEL", "local fixture error")
+        adapter.handle("PostToolUse", {**native, "stepIdx": 1,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "localfixture ledger seam"}},
+            "error": "ledger seam E_CURRENT_STEP checksum mismatch"})
+        with patch.object(r, "search", wraps=r.search) as search:
+            output = invoke(1, 2, original)
+            self.assertIn("E_CURRENT_STEP", search.call_args.args[1])
+        self.assertNotIn(old_memory, str(output))
+
+        add(2, "TOOL_RESULT", "MODEL", "new fixture error")
+        adapter.handle("PostToolUse", {**native, "stepIdx": 2,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "localfixture spool"}},
+            "error": "spool E_ABANDONED_STEP writer contention"})
+        add(3, "USER_INPUT", "USER_EXPLICIT", request("check dependency inventory"))
+        with patch.object(r, "search", wraps=r.search) as search:
+            invoke(2, 4, "check dependency inventory")
+            self.assertEqual(search.call_args.args[1], "check dependency inventory")
+        add(4, "USER_INPUT", "USER_EXPLICIT", request(original))
+        self.assertIn(old_memory, str(invoke(3, 5, original)))
+        with patch.object(r, "search", wraps=r.search) as search:
+            invoke(4, 5, original)
+            for call in search.call_args_list:
+                self.assertEqual(call.args[1], original)
+        states = {row["tool"]: row["state"] for row in r.db.execute(
+            "SELECT tool,state FROM context_faults WHERE project=? AND conversation=? AND state='pending'", (p, c))}
+        self.assertEqual(states, {"older": "pending", "run_command": "pending"})
+
+    def test_completed_faults_free_slots_while_pending_queue_stays_bounded(self):
+        r, p, c, handle = self.runtime()
+        task = r.task_update(p, c, "orbitguard investigation", {"mode": "analysis"})
+        epoch = r.session_epoch()
+
+        def queue(label):
+            with r.transaction():
+                r._queue_fault(p, c, None, task, epoch,
+                    {"tool_name": label, "tool_response": {"error": "unique ledger error"}})
+
+        for label in ("one", "two", "three", "four"):
+            queue(label)
+        self.assertEqual(r.db.execute("SELECT COUNT(*) FROM context_faults").fetchone()[0], 3)
+        for _ in range(3):
+            self.context(r, p, c, handle, _query_available=False)
+        queue("one")  # Retain signature-based deduplication after processing.
+        queue("four")
+        states = dict(r.db.execute("SELECT tool,state FROM context_faults"))
+        self.assertEqual(states, {"one": "done", "two": "done", "three": "done", "four": "pending"})
 
     def test_missing_query_retains_file_notices_and_explicit_file_context(self):
         r, p, c, handle = self.runtime()

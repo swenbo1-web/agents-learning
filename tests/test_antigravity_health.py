@@ -50,6 +50,21 @@ class AntigravityHealthTests(unittest.TestCase):
         self.stop(finalModelOutput="  \n ")
         self.assertEqual(capture_status(self.r, self.p)["public_delivery"], "unavailable")
 
+    def test_native_error_is_distinct_from_missing_or_partial_delivery(self):
+        self.stop(terminationReason="error")
+        view = capture_status(self.r, self.p)
+        self.assertEqual(view["public_delivery"], "unavailable")
+        self.assertEqual(view["reason"], "native_error")
+
+        self.stop(1, error="private-error-detail", finalModelOutput="private-partial-report")
+        changes = self.r.db.total_changes
+        view = capture_status(self.r, self.p)
+        self.assertEqual(view["state"], "observed")
+        self.assertEqual(view["public_delivery"], "partial")
+        self.assertEqual(view["reason"], "native_error")
+        self.assertNotIn("private-", json.dumps(view))
+        self.assertEqual(self.r.db.total_changes, changes)
+
     def test_complete_output_reports_only_coverage_not_text_or_approval(self):
         self.stop(finalModelOutput="private-fixture-public-statement")
         view = capture_status(self.r, self.p)
@@ -387,6 +402,10 @@ for(const language of ['en','zh-CN']){
   const text=local();assert(text.includes(label));assert(text.includes(language==='en'?'Public input was recorded':'公开输入已记录'));assert(text.includes(language==='en'?'stage completion remains unverified':'不表示阶段完成'));assert(!text.includes(language==='en'?'Public delivery text was unavailable':'未取得公开交付文本'));assert(!text.includes(language==='en'?'Complete public text captured':'完整公开文本已采集'));
  }
  context.show({...base,host_capture:{version:1,host_scope:base.host_scope,scope:'project_recent_capture',state:'pending',public_response:'available',public_delivery:'complete'}});assert(!local().includes(language==='en'?'Complete public text captured':'完整公开文本已采集'));
+ for(const availability of ['unavailable','partial']){
+  context.show({...base,host_capture:{version:1,host_scope:base.host_scope,scope:'project_recent_capture',state:'observed',reason:'native_error',public_response:'available',public_delivery:availability}});
+  const text=local();assert(text.includes(language==='en'?'reported an execution error':'报告执行异常'));assert(!text.includes(language==='en'?'Public delivery text was unavailable':'未取得公开交付文本'));
+ }
  for(const [publicInput,label] of [['available',language==='en'?'Public input was recorded':'公开输入已记录'],['partial',language==='en'?'Only part of the public input':'仅保留部分公开输入'],['unavailable',language==='en'?'Public input was unavailable':'未取得公开输入']]){
   context.show({...base,host_capture:{version:1,host_scope:base.host_scope,scope:'project_recent_capture',state:'observed',public_delivery:'unknown',input_window:{state:'observed',public_input:publicInput,available:false,reason:'private-untrusted-reason',path:'private-path'}}});
   const text=local();assert(text.includes(label));assert(text.includes(language==='en'?'response window remains unverified':'回复归属窗口尚未核对'));assert(!text.includes('private'));assert(!text.includes(language==='en'?'Complete public text captured':'完整公开文本已采集'));

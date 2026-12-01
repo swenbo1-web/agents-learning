@@ -62,7 +62,7 @@ def _event(runtime, project, row, response, *, input_event=False):
         "SELECT created,json_extract(payload,'$.capture_coverage') AS coverage,"
         "json_extract(payload,'$.fullyIdle') AS idle,"
         "json_extract(payload,'$.terminationReason') AS termination,"
-        "json_extract(payload,'$.error') AS error,"
+        "length(json_extract(payload,'$.error'))>0 AS has_error,"
         "json_extract(payload,'$.public_window') AS input_window,"
         "json_extract(payload,'$.host_epoch') AS host_epoch,"
         "json_extract(payload,'$.generation') AS generation,"
@@ -97,15 +97,19 @@ def _observation(runtime, project, row, response):
     if (coverage.get("workspace_association") != "installed_workspace"
             or coverage.get("trajectory_identity") != "current"):
         return {**view, "value": "unavailable", "reason": "boundary_unverified"}
+    termination = event["termination"]
+    native_error = not response and (event["has_error"] or (
+        isinstance(termination, str) and termination.upper() == "ERROR"))
     if field.get("available") is not True:
-        return {**view, "value": "unavailable", "reason": "public_output_missing"}
+        return {**view, "value": "unavailable", "reason": "native_error" if native_error else "public_output_missing"}
     full = field.get("truncated") is False and field.get("full_original_available") is True
     if response:
         # An invocation response is searchable history, never stage completion.
         return {**view, "value": "available" if full else "partial",
                 "reason": "execution_completion_unverified"}
-    complete = (full and event["idle"] == 1
-                and event["termination"] in {"model_stop", "NO_TOOL_CALL"} and not event["error"])
+    if native_error:
+        return {**view, "value": "partial", "reason": "native_error"}
+    complete = full and event["idle"] == 1 and termination in {"model_stop", "NO_TOOL_CALL"}
     return {**view, "value": "complete" if complete else "partial",
             "reason": None if complete else "public_output_partial"}
 

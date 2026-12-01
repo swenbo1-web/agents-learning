@@ -41,7 +41,7 @@ def _failure(reason):
     return {"available": False, "reason": reason, "source": "antigravity_transcript"}
 
 
-def _regular_path(raw):
+def _declared_path(raw):
     native, value, artifact = (raw.get(key) for key in
                                ("conversationId", "transcriptPath", "artifactDirectoryPath"))
     if not all(isinstance(item, str) and item and "\0" not in item for item in (native, value, artifact)):
@@ -61,6 +61,22 @@ def _regular_path(raw):
         expected = {os.path.normcase(str(logs / name)) for name in _TRANSCRIPT_FILENAMES}
         if os.path.normcase(str(path)) not in expected:
             return None, "transcript_path_invalid"
+        return path, None
+    except (OSError, ValueError, RuntimeError):
+        return None, "transcript_unavailable"
+
+
+def declared_path_digest(raw):
+    """Identify the host-declared location before a delayed file exists."""
+    path, _ = _declared_path(raw)
+    return _hash(os.path.normcase(str(path))) if path is not None else None
+
+
+def _regular_path(raw):
+    path, reason = _declared_path(raw)
+    if path is None:
+        return None, reason
+    try:
         # Reject reparse points before resolving: a matching spelling must not
         # redirect a public-file read to another conversation or arbitrary file.
         for part in (path, *path.parents):
