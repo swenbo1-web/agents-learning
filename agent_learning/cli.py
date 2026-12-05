@@ -233,6 +233,11 @@ def parser():
     rollback.add_argument("--request-id")
     rollback.add_argument("--reason", default="explicit release rollback")
     sub.add_parser("doctor", help="按需检查存储和索引一致性，不更改知识")
+    storage = sub.add_parser("storage-status", help="只读查看指定项目的 SQLite 占用和工具参数重复样本")
+    storage.add_argument("--days", type=int, default=7, help="近期事件统计天数（1–90）")
+    storage.add_argument("--tool-sample", type=int, default=800, help="最近工具结束事件抽样上限（0–2000，0为关闭）")
+    clean_plan = sub.add_parser("storage-cleanup-plan", help="只读预览指定项目过期文件诊断记录的清理范围")
+    clean_plan.add_argument("--retain-days", type=int, default=30, help="保留最近诊断的天数（1–3650）")
     sub.add_parser("rebuild-index", help="从当前有效知识原子重建可派生索引")
     sub.add_parser("backup", help="使用SQLite在线备份，目标必须不存在").add_argument("destination")
     search = sub.add_parser("search")
@@ -488,6 +493,18 @@ def main(argv=None):
                 raise ContractError("workspace commands require an explicit absolute --workspace")
             if args.command != "workspace-list" and not args.confirm:
                 raise ContractError("workspace link changes require --confirm")
+        if args.command in {"storage-status", "storage-cleanup-plan"}:
+            if not args.workspace or not Path(args.workspace).is_absolute():
+                raise ContractError(f"{args.command} requires an explicit absolute --workspace")
+            from .storage_inspection import inspect_storage
+            if args.command == "storage-status":
+                result = inspect_storage(args.home, args.workspace, host=args.host, host_instance=args.host_instance,
+                                         days=args.days, tool_sample=args.tool_sample)
+            else:
+                result = inspect_storage(args.home, args.workspace, host=args.host, host_instance=args.host_instance,
+                                         cleanup_days=args.retain_days, tool_sample=0)
+            print(encode(result))
+            return 0
         args.workspace = args.workspace or str(Path.cwd())
         if args.command in {"update-check", "update-status", "update-notice", "update-choice"}:
             from .software_updates import (load_config, check_updates, update_status,

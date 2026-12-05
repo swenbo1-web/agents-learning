@@ -1392,6 +1392,18 @@ These commands maintain the default data directory used in the quick install. If
 
 `doctor` checks the database and publication/source/index relationships and reports anomaly counts. `backup` uses SQLite online backup and requires a new destination file. `rebuild-index` reconstructs the projection from active content and clears the cache within a write transaction. The index can be rebuilt; content, history, receipts and sources are authoritative data, and index rebuilding cannot repair missing original evidence. Before opening an old database, use its original runtime for an online backup if needed. The plugin does not automatically overwrite databases or restore backups.
 
+Use an absolute workspace path to inspect a registered project. Retain the installation's `--home` or `ALP_HOME` value for a custom data directory.
+
+```powershell
+$learningProject = "D:\Projects\your-project"
+python -B scripts/learning.py --workspace "$learningProject" storage-status --days 7 --tool-sample 800
+python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-plan --retain-days 30
+```
+
+`--host` selects the workspace binding rules. The report covers the selected project's records across hosts and shows shared file sizes for the whole database. `storage-status` reports logical bytes for the project and the event payload retained from the selected time window. The duplicate-input sample counts bytes that could be reused across paired events in the same project, conversation, and operation. Use `--tool-sample 0` to skip it.
+
+`storage-cleanup-plan` previews file diagnostic observations outside the retention period and the recent windows used by diagnostic views. Each view keeps its latest 101 observations and ties at that boundary. Events pending repair are protected. The counts and reason text bytes describe candidates. Filesystem space savings require separate verification. Both commands read an existing database. A limited query gives a `partial` report with the affected metric marked `unavailable`. Cloud export and recovery are later phases.
+
 If published knowledge produces a counterexample, link `knowledge_id` in `case_feedback` to create a review problem. Feedback alone does not revoke knowledge.
 
 For a genuinely new task in the same conversation, use `task --new-task` or `task_update(new_task=true)`. MCP updates to an existing task must pass `expected_task_id` and `expected_write_version`. Comparing only `expected_revision` cannot protect state updates or a reused revision in a new task, so the older single-field update is no longer accepted. Explicit local CLI operations may omit concurrency conditions, but conditions, when supplied, must be paired. Only goal or scope changes advance `revision`; each actual status, goal or execution boundary change advances `write_version`. Receipts are read in the same transaction.
@@ -1674,6 +1686,7 @@ Use `python scripts/learning.py --help` for actual arguments. Global `--home` an
 | `knowledge-release-prepare`, `knowledge-release-commit`, `knowledge-daily-release` | Prepare, recheck and commit knowledge batches; skip unchanged state |
 | `knowledge-releases`, `knowledge-release`, `knowledge-release-rollback` | Query knowledge manifests, differences and safe rollback |
 | `doctor`, `backup`, `rebuild-index` | On-demand storage checks, online backup and derived index rebuilding |
+| `storage-status`, `storage-cleanup-plan` | Read-only project storage report, duplicate-input sample and file diagnostic cleanup preview |
 | `semantic-status`, `semantic-refresh` | Inspect vector coverage and explicitly refresh or rebuild |
 | `browser` | Read-only by default; `--review` enables candidate approval, `--admin-control` enables administrator settings, and `--language zh-CN\|en` chooses the UI language (main) |
 | `evaluation-protocol`, `evaluation-run`, `evaluation-report` | Freeze paired experiments, run explicit adapters, import and summarize observations |

@@ -1311,6 +1311,18 @@ python -B scripts/learning.py rebuild-index
 
 `doctor` 检查数据库与发布/来源/索引关系，返回异常计数；`backup` 使用 SQLite 在线备份，目标必须是新文件；`rebuild-index` 在写事务内从有效正文重建投影并清缓存。索引可重建，正文、历史、回执和来源属于权威数据，重建索引不能修复缺失的原始证据。打开旧数据库前可先用原运行端做在线备份；本插件不自动覆盖数据库或执行备份还原。
 
+查看已登记项目的存储报告和清理预览时，传入工作区绝对路径。自定义知识目录沿用安装时的 `--home` 或 `ALP_HOME`。
+
+```powershell
+$learningProject = "D:\Projects\your-project"
+python -B scripts/learning.py --workspace "$learningProject" storage-status --days 7 --tool-sample 800
+python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-plan --retain-days 30
+```
+
+`--host` 选择工作区绑定规则，报告汇总指定项目在各宿主的记录，共享数据库文件大小按整库显示。`storage-status` 报告项目记录的逻辑字节，以及时间窗口内新增且仍保留的事件载荷。工具参数重复量来自同项目、同会话、同操作的已配对事件样本，表示可能复用的参数字节。`--tool-sample 0` 可跳过抽样。
+
+`storage-cleanup-plan` 预览超过保留期、且超出诊断视图所需近期窗口的文件诊断记录。各视图保留最近 101 条及边界同时间戳的记录，待修复事件也受保护。候选数和原因文本字节仅供预览，文件系统可回收量待验证。两项命令均只读取现有数据库。受限查询标记为 `partial`，对应指标标记为 `unavailable`。云端导出与恢复留待后续阶段。
+
 使用正式知识后发现反例，可在 `case_feedback` 中关联 `knowledge_id`，形成待审问题；反馈本身不直接撤销知识。
 
 任务登记应早于首次写入、执行和委派；可先读取项目规则和连接状态。无活动任务时，父会话收到一次条件式提醒，不自动创建任务或回填旧证据。该提醒是协作指导，不能保证 Agent 遵守，也不会猜测活动任务中是否出现新目标；真正换任务仍需 Agent 明确登记。
@@ -1627,6 +1639,7 @@ python scripts/learning.py --workspace "D:\Projects\my-project" scheduler-run --
 | `knowledge-release-prepare`、`knowledge-release-commit`、`knowledge-daily-release` | 准备、复查及提交知识批次，无变更跳过 |
 | `knowledge-releases`、`knowledge-release`、`knowledge-release-rollback` | 查询知识清单、差异与安全回退 |
 | `doctor`、`backup`、`rebuild-index` | 按需存储检查、在线备份和派生索引重建 |
+| `storage-status`、`storage-cleanup-plan` | 指定项目的只读占用报告、参数重复抽样和文件诊断清理预览 |
 | `semantic-status`、`semantic-refresh` | 查看向量完整度、显式增量刷新或重建 |
 | `browser` | 默认只读；`--review` 开启候选审批，`--admin-control` 开启管理员设置，`--language zh-CN\|en` 选择界面语言（main） |
 | `codex-action`、`codex-panel` | 显式登记项目顶部 Actions，或从已绑定项目直接运行本机控制台；不发送技能消息 |

@@ -1,0 +1,92 @@
+"""Exercise the public storage commands on an isolated SQLite database."""
+from contextlib import closing, redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from agent_learning.cli import main
+from agent_learning.runtime import Runtime
+
+
+class StorageCliTests(unittest.TestCase):
+    def setUp(self):
+        area = Path(__file__).resolve().parents[1] / "build" / "local"
+        area.mkdir(parents=True, exist_ok=True)
+        directory = TemporaryDirectory(prefix="storage-cli-", dir=area)
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        self.home = root / "home"
+        self.workspace = root / "project-a"
+        self.other = root / "project-b"
+        self.workspace.mkdir()
+        self.other.mkdir()
+        config = root / "config.json"
+        config.write_text("{}", encoding="utf-8")
+        isolated = patch.dict(os.environ, {"ALP_CONFIG": str(config), "ALP_HOME": str(self.home)})
+        isolated.start()
+        self.addCleanup(isolated.stop)
+
+    def cli(self, command, *args, workspace=None):
+        output, error = StringIO(), StringIO()
+        options = ["--workspace", str(workspace)] if workspace is not None else []
+        with patch.object(Runtime, "__init__", side_effect=AssertionError("storage initialized Runtime")), \
+                redirect_stdout(output), redirect_stderr(error):
+            code = main([*options, command, *args])
+        return code, json.loads(output.getvalue() or error.getvalue())
+
+    def test_both_commands_require_an_explicit_absolute_workspace(self):
+        for command in ("storage-status", "storage-cleanup-plan"):
+            for workspace in (None, Path("relative")):
+                with self.subTest(command=command, workspace=workspace):
+                    code, report = self.cli(command, workspace=workspace)
+                    self.assertEqual(code, 1)
+                    self.assertIn("--workspace", report["reason"])
+        self.assertFalse(self.home.exists())
+
+    def test_unregistered_workspace_is_not_added_to_an_existing_database(self):
+        with closing(Runtime(self.home, config={})) as runtime:
+            runtime.project(self.workspace)
+        database = self.home / "runtime.sqlite3"
+        before = database.read_bytes()
+
+        code, report = self.cli("storage-cleanup-plan", workspace=self.other)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "error")
+        self.assertEqual(database.read_bytes(), before)
+
+    def test_both_commands_resolve_only_the_selected_project(self):
+        with closing(Runtime(self.home, config={})) as runtime:
+            first = runtime.project(self.workspace)
+            second = runtime.project(self.other)
+        self.assertNotEqual(first, second)
+        database = self.home / "runtime.sqlite3"
+        before = database.read_bytes()
+
+        for command, options in (("storage-status", ("--days", "14", "--tool-sample", "0")),
+                                 ("storage-cleanup-plan", ("--retain-days", "45"))):
+            with self.subTest(command=command):
+                code, report = self.cli(command, *options, workspace=self.workspace)
+                self.assertEqual(code, 0, report)
+                self.assertEqual(report["project_id"], first)
+                self.assertNotIn(second, json.dumps(report))
+        self.assertEqual(database.read_bytes(), before)
+
+    def test_invalid_bounds_create_no_data_directory(self):
+        for command, option, value in (("storage-status", "--days", "0"),
+                                       ("storage-status", "--days", "91"),
+                                       ("storage-status", "--tool-sample", "2001"),
+                                       ("storage-cleanup-plan", "--retain-days", "3651")):
+            with self.subTest(option=option, value=value):
+                code, report = self.cli(command, option, value, workspace=self.workspace)
+                self.assertEqual(code, 1)
+                self.assertIn(option, report["reason"])
+        self.assertFalse(self.home.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
