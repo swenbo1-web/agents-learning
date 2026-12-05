@@ -238,8 +238,41 @@ def parser():
     storage.add_argument("--tool-sample", type=int, default=800, help="最近工具结束事件抽样上限（0–2000，0为关闭）")
     clean_plan = sub.add_parser("storage-cleanup-plan", help="只读预览指定项目过期文件诊断记录的清理范围")
     clean_plan.add_argument("--retain-days", type=int, default=30, help="保留最近诊断的天数（1–3650）")
+    clean_apply = sub.add_parser("storage-cleanup-apply", help="归档后清理明确批准的单批文件诊断记录")
+    clean_apply.add_argument("archive", help="新归档文件")
+    clean_apply.add_argument("--retain-days", type=int, required=True, help="预览返回的 retain_days")
+    clean_apply.add_argument("--cutoff", type=float, required=True, help="预览返回的 cutoff")
+    clean_apply.add_argument("--plan-id", required=True, help="预览返回的 plan_id")
+    clean_apply.add_argument("--confirm", action="store_true")
+    clean_restore = sub.add_parser("storage-cleanup-restore", help="用已登记归档恢复文件诊断记录")
+    clean_restore.add_argument("archive")
+    clean_restore.add_argument("--confirm", action="store_true")
+    project_export = sub.add_parser("storage-project-export", help="将指定项目导出为离线 SQLite 证据归档")
+    project_export.add_argument("destination", help="新压缩归档文件")
+    sub.add_parser("storage-project-verify", help="校验项目证据归档").add_argument("source")
+    project_restore = sub.add_parser("storage-project-restore", help="将项目归档恢复到新的离线 SQLite 文件")
+    project_restore.add_argument("source")
+    project_restore.add_argument("destination")
+    for command, description in (("storage-project-seal", "加密项目归档"),
+                                 ("storage-project-upload", "加密项目归档并显式上传到私有存储")):
+        seal = sub.add_parser(command, help=description)
+        seal.add_argument("source")
+        seal.add_argument("destination", help="新加密文件")
+        seal.add_argument("--recipient", required=True, help="age 公钥")
+        if command == "storage-project-upload":
+            seal.add_argument("--confirm", action="store_true", help="使用 ALP_STORAGE_UPLOAD_URL 进行一次 HTTPS PUT")
+    unseal = sub.add_parser("storage-project-unseal", help="解密并校验已取回的项目归档")
+    unseal.add_argument("source")
+    unseal.add_argument("destination")
+    unseal.add_argument("--identity", required=True, help="本机 age 私钥文件")
+    unpack = sub.add_parser("storage-backup-unpack", help="将压缩整库备份恢复到新的离线文件")
+    unpack.add_argument("source")
+    unpack.add_argument("destination")
+    unpack.add_argument("--sha256", help="backup 返回的原始数据库 SHA-256")
     sub.add_parser("rebuild-index", help="从当前有效知识原子重建可派生索引")
-    sub.add_parser("backup", help="使用SQLite在线备份，目标必须不存在").add_argument("destination")
+    backup = sub.add_parser("backup", help="使用SQLite在线备份，目标必须不存在")
+    backup.add_argument("destination")
+    backup.add_argument("--compressed", action="store_true", help="以 .gz 保存经校验的整库备份")
     search = sub.add_parser("search")
     search.add_argument("query")
     search.add_argument("--filters", help="分类、知识用途、工具、版本、错误码、环境、验证方式的精确筛选JSON对象")
@@ -375,6 +408,60 @@ def parser():
     return p
 
 
+def _storage_report_or_maintenance(args):
+    command = args.command
+    workspace_commands = {"storage-status", "storage-cleanup-plan", "storage-cleanup-apply",
+                          "storage-cleanup-restore", "storage-project-export"}
+    if command in workspace_commands and (not args.workspace or not Path(args.workspace).is_absolute()):
+        raise ContractError(f"{command} requires an explicit absolute --workspace")
+    host = {"host": args.host, "host_instance": args.host_instance}
+    if command in {"storage-status", "storage-cleanup-plan"}:
+        from .storage_inspection import inspect_storage
+        if command == "storage-status":
+            return inspect_storage(args.home, args.workspace, days=args.days, tool_sample=args.tool_sample, **host)
+        return inspect_storage(args.home, args.workspace, cleanup_days=args.retain_days, tool_sample=0, **host)
+    if command in {"storage-cleanup-apply", "storage-cleanup-restore"}:
+        from .storage_cleanup_apply import cleanup_diagnostics, restore_diagnostics
+        if command == "storage-cleanup-apply":
+            return cleanup_diagnostics(args.home, args.workspace, args.archive, retain_days=args.retain_days,
+                cutoff=args.cutoff, expected_plan_id=args.plan_id, confirm=args.confirm, **host)
+        return restore_diagnostics(args.home, args.workspace, args.archive, confirm=args.confirm, **host)
+    if command == "backup" or command == "storage-backup-unpack":
+        from .storage_snapshot import backup_compressed, unpack_compressed_backup
+        if command == "backup":
+            return backup_compressed(args.home, args.destination, **host)
+        return unpack_compressed_backup(args.source, args.destination, expected_sha256=args.sha256)
+
+    from .storage_project_archive import export_project_archive, restore_project_archive, verify_project_archive
+    if command == "storage-project-export":
+        return export_project_archive(args.home, args.workspace, args.destination, **host)
+    if command == "storage-project-restore":
+        return restore_project_archive(args.source, args.destination)
+    if command == "storage-project-verify":
+        return verify_project_archive(args.source)
+
+    from .storage_cloud import seal_archive, unseal_archive, upload_archive
+    if command == "storage-project-unseal":
+        return unseal_archive(args.source, args.destination, args.identity, verify=verify_project_archive)
+    if command == "storage-project-seal":
+        return seal_archive(args.source, args.destination, args.recipient, verify=verify_project_archive)
+    if command != "storage-project-upload":
+        raise ContractError("unsupported storage command")
+    if not args.confirm:
+        raise ContractError("storage-project-upload requires --confirm")
+    url = os.environ.get("ALP_STORAGE_UPLOAD_URL")
+    if not url:
+        raise ContractError("ALP_STORAGE_UPLOAD_URL must contain the authorized HTTPS upload URL")
+    verified = {}
+
+    def verify_source(path):
+        verified.update(verify_project_archive(path))
+
+    sealed = seal_archive(args.source, args.destination, args.recipient, verify=verify_source)
+    uploaded = upload_archive(args.destination, url, confirm=True, expected_sha256=sealed["sha256"])
+    return {**uploaded, "sealed_path": sealed.get("path", args.destination), "project_id": verified["project_id"]}
+
+
 def main(argv=None):
     # console入口也输出UTF-8 JSON，不依赖源码脚本的初始化。
     for stream in (sys.stdout, sys.stderr):
@@ -493,18 +580,10 @@ def main(argv=None):
                 raise ContractError("workspace commands require an explicit absolute --workspace")
             if args.command != "workspace-list" and not args.confirm:
                 raise ContractError("workspace link changes require --confirm")
-        if args.command in {"storage-status", "storage-cleanup-plan"}:
-            if not args.workspace or not Path(args.workspace).is_absolute():
-                raise ContractError(f"{args.command} requires an explicit absolute --workspace")
-            from .storage_inspection import inspect_storage
-            if args.command == "storage-status":
-                result = inspect_storage(args.home, args.workspace, host=args.host, host_instance=args.host_instance,
-                                         days=args.days, tool_sample=args.tool_sample)
-            else:
-                result = inspect_storage(args.home, args.workspace, host=args.host, host_instance=args.host_instance,
-                                         cleanup_days=args.retain_days, tool_sample=0)
+        if args.command.startswith("storage-") or (args.command == "backup" and args.compressed):
+            result = _storage_report_or_maintenance(args)
             print(encode(result))
-            return 0
+            return 1 if result["status"] in {"not_uploaded", "unknown"} else 0
         args.workspace = args.workspace or str(Path.cwd())
         if args.command in {"update-check", "update-status", "update-notice", "update-choice"}:
             from .software_updates import (load_config, check_updates, update_status,

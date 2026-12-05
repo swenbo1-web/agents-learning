@@ -1402,7 +1402,25 @@ python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-pla
 
 `--host` selects the workspace binding rules. The report covers the selected project's records across hosts and shows shared file sizes for the whole database. `storage-status` reports logical bytes for the project and the event payload retained from the selected time window. The duplicate-input sample counts bytes that could be reused across paired events in the same project, conversation, and operation. Use `--tool-sample 0` to skip it.
 
-`storage-cleanup-plan` previews file diagnostic observations outside the retention period and the recent windows used by diagnostic views. Each view keeps its latest 101 observations and ties at that boundary. Events pending repair are protected. The counts and reason text bytes describe candidates. Filesystem space savings require separate verification. Both commands read an existing database. A limited query gives a `partial` report with the affected metric marked `unavailable`. Cloud export and recovery are later phases.
+`storage-cleanup-plan` previews file diagnostic observations outside the retention period and the recent windows used by diagnostic views. Each view keeps its latest 101 observations and ties at that boundary. Events pending repair are protected. The counts and reason text bytes describe candidates. Filesystem space savings require separate verification. Both commands read an existing database. A limited query gives a `partial` report with the affected metric marked `unavailable`.
+
+**Archive before cleanup.** Pass the preview's `retain_days`, `cutoff`, and `diagnostics.work_file_observations.plan_id` to approve the exact batch. Cleanup verifies the compressed archive, checks the plan again, then removes that batch of diagnostic observations. `storage-cleanup-restore` recovers the batch from its original archive. Preview again before approving a subsequent batch. Archived observations retain their identity during old hook replays.
+
+```powershell
+$plan = python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-plan --retain-days 30 | ConvertFrom-Json
+$batch = $plan.diagnostics.work_file_observations
+python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-apply "D:\backups\project-diagnostics.json.gz" --retain-days $plan.retain_days --cutoff $plan.cutoff --plan-id $batch.plan_id --confirm
+python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-restore "D:\backups\project-diagnostics.json.gz" --confirm
+```
+
+**Shared snapshots and project evidence archives.** `backup --compressed` creates a new gzip file from a shared SQLite backup and returns the SHA-256 of the original database. `storage-backup-unpack` can verify that hash and recover to a new offline `.sqlite3`. `storage-project-export` exports evidence for the selected project with a project identity, row counts, original event ordering, and verification metadata. Use `storage-project-verify` for verification and `storage-project-restore` for a standalone evidence database. Host authorization, session credentials, and runtime leases are established separately.
+
+```powershell
+python -B scripts/learning.py --workspace "$learningProject" storage-project-export "D:\backups\project-evidence.gz"
+python -B scripts/learning.py storage-project-restore "D:\backups\project-evidence.gz" "D:\backups\project-evidence.sqlite3"
+```
+
+**Optional cloud backup.** Use a locally installed `age` and the recipient's public key with `storage-project-seal`. Store the encrypted result in private storage. For a single transfer, set `ALP_STORAGE_UPLOAD_URL` to an authorized HTTPS PUT URL, then run `storage-project-upload SOURCE DEST --recipient PUBLIC_KEY --confirm`. If the upload outcome is unknown, the encrypted local file is available for reconciliation. After retrieving it, `storage-project-unseal SOURCE DEST --identity KEY_FILE` verifies the decrypted project archive before restoration.
 
 If published knowledge produces a counterexample, link `knowledge_id` in `case_feedback` to create a review problem. Feedback alone does not revoke knowledge.
 
@@ -1687,6 +1705,8 @@ Use `python scripts/learning.py --help` for actual arguments. Global `--home` an
 | `knowledge-releases`, `knowledge-release`, `knowledge-release-rollback` | Query knowledge manifests, differences and safe rollback |
 | `doctor`, `backup`, `rebuild-index` | On-demand storage checks, online backup and derived index rebuilding |
 | `storage-status`, `storage-cleanup-plan` | Read-only project storage report, duplicate-input sample and file diagnostic cleanup preview |
+| `storage-cleanup-apply`, `storage-cleanup-restore` | Archive and remove a previewed batch of file diagnostics, or restore its original rows |
+| `storage-project-*`, `storage-backup-unpack` | Verify and recover project evidence or shared snapshots, and explicitly encrypt and upload a project archive |
 | `semantic-status`, `semantic-refresh` | Inspect vector coverage and explicitly refresh or rebuild |
 | `browser` | Read-only by default; `--review` enables candidate approval, `--admin-control` enables administrator settings, and `--language zh-CN\|en` chooses the UI language (main) |
 | `evaluation-protocol`, `evaluation-run`, `evaluation-report` | Freeze paired experiments, run explicit adapters, import and summarize observations |

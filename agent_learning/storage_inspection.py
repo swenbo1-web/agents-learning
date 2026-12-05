@@ -108,7 +108,7 @@ def inspect_storage(home, workspace, *, host="codex", host_instance="default", d
         db.set_progress_handler(lambda: time.monotonic() >= deadline, 2000)
         if cleanup_days is not None:
             from .storage_cleanup_preview import preview_cleanup
-            cutoff = as_of - cleanup_days * _SECONDS_PER_DAY
+            cutoff = int(as_of) - cleanup_days * _SECONDS_PER_DAY
             report.update(retain_days=cleanup_days, cutoff=cutoff, filesystem_reclaim_bytes=None)
             _section(report, "diagnostics", lambda: preview_cleanup(db, project, cutoff))
             return report

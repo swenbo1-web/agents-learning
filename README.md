@@ -1321,7 +1321,25 @@ python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-pla
 
 `--host` 选择工作区绑定规则，报告汇总指定项目在各宿主的记录，共享数据库文件大小按整库显示。`storage-status` 报告项目记录的逻辑字节，以及时间窗口内新增且仍保留的事件载荷。工具参数重复量来自同项目、同会话、同操作的已配对事件样本，表示可能复用的参数字节。`--tool-sample 0` 可跳过抽样。
 
-`storage-cleanup-plan` 预览超过保留期、且超出诊断视图所需近期窗口的文件诊断记录。各视图保留最近 101 条及边界同时间戳的记录，待修复事件也受保护。候选数和原因文本字节仅供预览，文件系统可回收量待验证。两项命令均只读取现有数据库。受限查询标记为 `partial`，对应指标标记为 `unavailable`。云端导出与恢复留待后续阶段。
+`storage-cleanup-plan` 预览超过保留期、且超出诊断视图所需近期窗口的文件诊断记录。各视图保留最近 101 条及边界同时间戳的记录，待修复事件也受保护。候选数和原因文本字节仅供预览，文件系统可回收量待验证。两项命令均只读取现有数据库。受限查询标记为 `partial`，对应指标标记为 `unavailable`。
+
+**归档后清理。** 使用一次预览返回的 `retain_days`、`cutoff` 和 `diagnostics.work_file_observations.plan_id` 批准准确的一批记录。清理先确认压缩归档可读，再复核计划并删除这批诊断。`storage-cleanup-restore` 可从原归档恢复。需要继续时重新预览，旧工具回调重放仍保留已归档记录的身份。
+
+```powershell
+$plan = python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-plan --retain-days 30 | ConvertFrom-Json
+$batch = $plan.diagnostics.work_file_observations
+python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-apply "D:\backups\project-diagnostics.json.gz" --retain-days $plan.retain_days --cutoff $plan.cutoff --plan-id $batch.plan_id --confirm
+python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-restore "D:\backups\project-diagnostics.json.gz" --confirm
+```
+
+**整库快照与项目证据归档。** `backup --compressed` 把共享 SQLite 在线快照压缩到新的 `.gz` 文件，返回原始数据库 SHA-256。`storage-backup-unpack` 可校验并恢复到新的离线 `.sqlite3`。单项目使用 `storage-project-export`，产物附带项目身份、记录数量、原事件顺序和校验信息。`storage-project-verify` 校验归档，`storage-project-restore` 恢复为独立的只读证据用途数据库。任务权限、会话凭据和运行租约由宿主另行建立。
+
+```powershell
+python -B scripts/learning.py --workspace "$learningProject" storage-project-export "D:\backups\project-evidence.gz"
+python -B scripts/learning.py storage-project-restore "D:\backups\project-evidence.gz" "D:\backups\project-evidence.sqlite3"
+```
+
+**可选云备份。** 使用本机 `age` 工具和接收方公钥执行 `storage-project-seal`，把加密文件放入私有存储。也可将授权的 HTTPS PUT 地址放在 `ALP_STORAGE_UPLOAD_URL`，通过 `storage-project-upload SOURCE DEST --recipient PUBLIC_KEY --confirm` 在校验和加密后发送一次。结果未知时保留本地加密文件供对账。取回后用 `storage-project-unseal SOURCE DEST --identity KEY_FILE` 解密并校验，再恢复离线 SQLite。
 
 使用正式知识后发现反例，可在 `case_feedback` 中关联 `knowledge_id`，形成待审问题；反馈本身不直接撤销知识。
 
@@ -1640,6 +1658,8 @@ python scripts/learning.py --workspace "D:\Projects\my-project" scheduler-run --
 | `knowledge-releases`、`knowledge-release`、`knowledge-release-rollback` | 查询知识清单、差异与安全回退 |
 | `doctor`、`backup`、`rebuild-index` | 按需存储检查、在线备份和派生索引重建 |
 | `storage-status`、`storage-cleanup-plan` | 指定项目的只读占用报告、参数重复抽样和文件诊断清理预览 |
+| `storage-cleanup-apply`、`storage-cleanup-restore` | 按预览归档并清理一批文件诊断，或恢复原记录 |
+| `storage-project-*`、`storage-backup-unpack` | 校验、恢复项目证据或压缩整库快照，手动加密和上传项目归档 |
 | `semantic-status`、`semantic-refresh` | 查看向量完整度、显式增量刷新或重建 |
 | `browser` | 默认只读；`--review` 开启候选审批，`--admin-control` 开启管理员设置，`--language zh-CN\|en` 选择界面语言（main） |
 | `codex-action`、`codex-panel` | 显式登记项目顶部 Actions，或从已绑定项目直接运行本机控制台；不发送技能消息 |

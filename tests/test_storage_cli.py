@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -86,6 +87,54 @@ class StorageCliTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn(option, report["reason"])
         self.assertFalse(self.home.exists())
+
+    def test_cleanup_replays_the_exact_cli_preview_and_restores(self):
+        with closing(Runtime(self.home, config={})) as runtime:
+            project = runtime.project(self.workspace)
+            cutoff = time.time() - 31 * 86400
+            runtime.db.executemany("INSERT INTO work_file_observations VALUES(?,?,?,?,?,?,?,?,?)", [
+                (project, "codex", "fixture", f"event-{index}", cutoff + index, 1, 0, 1, "{}")
+                for index in range(103)
+            ])
+        code, plan = self.cli("storage-cleanup-plan", "--retain-days", "30", workspace=self.workspace)
+        self.assertEqual(code, 0, plan)
+        diagnostics = plan["diagnostics"]["work_file_observations"]
+        self.assertEqual(diagnostics["batch_rows"], 2)
+        archive = self.home.parent / "diagnostics.gz"
+        flags = (str(archive), "--retain-days", str(plan["retain_days"]), "--cutoff", str(plan["cutoff"]),
+                 "--plan-id", diagnostics["plan_id"])
+        code, result = self.cli("storage-cleanup-apply", *flags, workspace=self.workspace)
+        self.assertEqual(code, 1, result)
+        self.assertFalse(archive.exists())
+
+        code, result = self.cli("storage-cleanup-apply", *flags, "--confirm", workspace=self.workspace)
+        self.assertEqual((code, result["status"], result["rows"]), (0, "cleaned", 2))
+        code, result = self.cli("storage-cleanup-restore", str(archive), "--confirm", workspace=self.workspace)
+        self.assertEqual((code, result["status"], result["rows"]), (0, "restored", 2))
+
+    def test_archives_use_the_public_cli_without_initializing_runtime(self):
+        with closing(Runtime(self.home, config={})) as runtime:
+            project = runtime.project(self.workspace)
+            runtime.project(self.other)
+
+        def run(command, *args, workspace=None, status):
+            code, result = self.cli(command, *(str(arg) for arg in args), workspace=workspace)
+            self.assertEqual((code, result["status"]), (0, status), result)
+            return result
+
+        area = self.home.parent
+        evidence, snapshot = area / "evidence.gz", area / "shared.gz"
+        exported = run("storage-project-export", evidence, workspace=self.workspace, status="exported")
+        verified = run("storage-project-verify", evidence, status="verified")
+        restored = run("storage-project-restore", evidence, area / "evidence.sqlite3", status="restored")
+        self.assertEqual(exported["project_id"], project)
+        self.assertEqual(exported["sha256"], verified["sha256"])
+        self.assertEqual(exported["sha256"], restored["sha256"])
+
+        backed_up = run("backup", snapshot, "--compressed", status="backed_up")
+        unpacked = run("storage-backup-unpack", snapshot, area / "shared.sqlite3", "--sha256",
+                       backed_up["sha256"].upper(), status="restored")
+        self.assertEqual(backed_up["sha256"], unpacked["sha256"])
 
 
 if __name__ == "__main__":

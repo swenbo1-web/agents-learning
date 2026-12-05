@@ -1,0 +1,383 @@
+"""Project-scoped, compressed SQLite evidence archives for offline recovery."""
+from __future__ import annotations
+
+from contextlib import closing, nullcontext
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import time
+import uuid
+import zlib
+
+from .host_sessions import host_scope_key
+from .runtime import ContractError, clean, encode
+from .workspace_links import open_workspace_link_view, workspace_project
+
+
+FORMAT = "agent-learning-project-archive-v1"
+_APPLICATION_ID = 0x414C5041
+_SOURCE_SCHEMA = 25
+_MAX_HEADER = 32768
+_MAX_DATABASE = 8 * 1024 ** 3
+_CHUNK = 1024 * 1024
+_BATCH = 128
+
+# Explicit columns keep runtime settings, permissions, handles and leases out
+# of the portable format, including future columns added to current tables.
+_TABLE_COLUMNS = {
+    "events": "project id conversation task_id task_revision agent operation type outcome payload created "
+              "task_write_version execution_epoch assignment_id task_status capture_digest tool_input_digest business_digest",
+    "operations": "project id conversation task_id task_revision agent state last_event task_write_version "
+                  "execution_epoch assignment_id decision observation conflict tool_name host_epoch",
+    "tasks": "project id conversation revision goal status updated write_version execution_epoch",
+    "task_snapshots": "project id revision conversation goal status updated",
+    "task_states": "project id revision write_version conversation status execution_epoch updated",
+    "deliveries": "project task_id revision problem_id",
+    "delivery_rounds": "project task_id revision write_version problem_id event_id created",
+    "work_memories": "project id event_id revision body source_hash workspace_key conversation task_id task_revision agent created",
+    "work_memory_sources": "project memory_id event_id source_hash source_version",
+    "work_file_links": "project event_id checkout_key relative_path path_key relation version",
+    "knowledge": "project id revision body created",
+    "active": "project id revision",
+    "knowledge_sources": "project knowledge_id revision candidate_id problem_id problem_revision evidence_refs created",
+    "knowledge_actions": "project request_id input_digest input action knowledge_id revision actor reason evidence_refs "
+                         "before_state after_state response created",
+    "knowledge_feedback": "project knowledge_id revision problem_id kind created disposition disposition_reason disposition_receipt",
+    "candidates": "project id problem problem_revision body status created",
+    "problems": "project id conversation task_id task_revision revision summary category status knowledge_id "
+                "knowledge_revision resolution_status created",
+    "problem_events": "project problem event role",
+    "review_phases": "project id host_scope conversation task_id task_revision delivery_version start_time "
+                     "session_epoch governance_epoch state event_id created omitted_sources",
+    "history_materials": "project id source_key content_hash body created",
+    "history_units": "project id material_id unit_index body problem_id",
+    "candidate_reference_lineage": "project event_id candidate_id reference_version relation created",
+}
+_TABLES = {name: tuple(columns.split()) for name, columns in _TABLE_COLUMNS.items()}
+_META = "CREATE TABLE archive_manifest (metadata TEXT NOT NULL)"
+_JSON_FIELDS = frozenset({"payload", "body", "before_state", "after_state", "input", "response",
+                          "disposition_receipt", "evidence_refs", "omitted_sources"})
+_TEXT_FIELDS = frozenset({"goal", "summary", "reason", "actor", "disposition_reason"})
+_HANDLE = re.compile(
+    r"(?i)(\b(?:parent[_-]?)?context[_-]?handle(?:\s+|\s*[:=]\s*)[\"']?)[a-f0-9]{24,128}\b"
+)
+_PRIVATE_KEYS = frozenset({
+    "contextaccess", "contexthandle", "parentcontexthandle", "trajectorytoken", "capability", "panelcapability",
+    "approvalpolicy", "permissionscoperoots", "executionrules", "executionpolicy", "executionpolicies",
+    "assignmentpermissions", "assignmentscope", "modelsettings", "modelconfig", "providerconfig",
+    "adminsettings", "adminpolicy", "personalconfig", "hostsettings", "executorconfig", "leasedetails",
+})
+_PRIVATE_EVENTS = {
+    "TaskUpdate": ("goal", "status", "write_version", "execution_epoch"),
+    "ExecutionApproval": ("write_version", "execution_epoch"),
+    "ExecutionFence": ("reason", "status", "execution_epoch"),
+}
+_PRIVATE_TOOL = re.compile(r"(?:^|_)" r"(?:task_update|session_context|learning_status|learning_panel(?:_direct)?_action|"
+                           r"learning_panel_open|admin_settings|execution_approval)$")
+_TOOL_RESULT_FIELDS = ("exit_code", "exitCode", "isError", "is_error", "success")
+_HEX = re.compile(r"[a-f0-9]{64}\Z")
+_IDENTITY = re.compile(r"[a-f0-9]{32}\Z")
+
+
+def _archive_ddl(name, columns):
+    definitions = ", ".join("project TEXT NOT NULL" if c == "project" else c for c in columns)
+    return f"CREATE TABLE archive_{name} (archive_sequence INTEGER PRIMARY KEY, redacted INTEGER NOT NULL, {definitions})"
+
+
+def _archive_schema():
+    return {"archive_manifest": _META, **{
+        f"archive_{name}": _archive_ddl(name, columns) for name, columns in _TABLES.items()
+    }}
+
+
+def _new_path(value):
+    path = Path(value).expanduser().absolute()
+    if path.name.casefold().startswith("runtime.sqlite3"):
+        raise ContractError("an evidence archive cannot target a runtime database")
+    parent = path.parent.resolve(strict=True)
+    if not parent.is_dir():
+        raise ContractError("archive destination must have an existing directory")
+    path = parent / path.name
+    if path.exists() or path.is_symlink():
+        raise ContractError("archive destination must be a new file")
+    return path
+
+
+def _source_path(value):
+    path = Path(value).expanduser().resolve(strict=True)
+    if not path.is_file():
+        raise ContractError("archive source must be an existing file")
+    return path
+
+
+def _publish(path, target):
+    # An exclusive hard link is atomic and cannot replace an intervening
+    # destination on either POSIX or Windows.
+    if os.name != "nt":
+        path.chmod(0o600)
+    try:
+        os.link(path, target)
+    except FileExistsError as exc:
+        raise ContractError("archive destination already exists") from exc
+
+
+def _mask_private(value):
+    if isinstance(value, dict):
+        return {key: "[REDACTED]" if re.sub(r"[^a-z]", "", key.casefold()) in _PRIVATE_KEYS else _mask_private(item)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_mask_private(item) for item in value]
+    if isinstance(value, str):
+        return _HANDLE.sub(r"\1[REDACTED]", value)
+    return value
+
+
+def _project_tool_evidence(payload):
+    tool_name = payload.get("tool_name") if isinstance(payload, dict) else None
+    if not isinstance(tool_name, str) or not _PRIVATE_TOOL.search(tool_name.casefold()):
+        return
+    payload.pop("tool_input", None)
+    if "tool_response" in payload:
+        response = payload["tool_response"]
+        payload["tool_response"] = {key: response[key] for key in _TOOL_RESULT_FIELDS
+                                    if isinstance(response, dict) and type(response.get(key)) in (int, bool)}
+
+
+def _archived_value(column, value, event_kind=None):
+    if not isinstance(value, str):
+        return value
+    if column in _JSON_FIELDS:
+        event_fields = _PRIVATE_EVENTS.get(event_kind) if column == "payload" else None
+        try:
+            parsed = json.loads(value)
+        except (ValueError, OverflowError, RecursionError):
+            return "{}" if event_fields else _mask_private(clean(value))
+        projected = _mask_private(clean(parsed))
+        if event_fields:
+            projected = {key: projected[key] for key in event_fields
+                         if isinstance(projected, dict) and type(projected.get(key)) in (str, int, bool)}
+        elif column == "payload" and event_kind:
+            _project_tool_evidence(projected)
+        return value if parsed == projected else encode(projected)
+    return _mask_private(clean(value)) if column in _TEXT_FIELDS else value
+
+
+def _records(db, project, table, columns):
+    fields = ", ".join("source." + column for column in columns)
+    if table == "problem_events":
+        fields = "problem.project, " + ", ".join("source." + c for c in columns if c != "project")
+        return db.execute(
+            "SELECT source.rowid, " + fields + " FROM problem_events source "
+            "JOIN problems problem ON problem.id=source.problem "
+            "JOIN events event ON event.id=source.event AND event.project=problem.project "
+            "WHERE problem.project=?", (project,),
+        )
+    # Join historical bridge rows on both reference and owning project.
+    filters = {
+        "work_memory_sources": " AND EXISTS (SELECT 1 FROM work_memories item "
+                               "WHERE item.project=source.project AND item.id=source.memory_id) "
+                               "AND EXISTS (SELECT 1 FROM events event "
+                               "WHERE event.project=source.project AND event.id=source.event_id)",
+        "history_units": " AND EXISTS (SELECT 1 FROM history_materials item "
+                         "WHERE item.project=source.project AND item.id=source.material_id)",
+        "candidate_reference_lineage": " AND EXISTS (SELECT 1 FROM events event "
+                                       "WHERE event.project=source.project AND event.id=source.event_id) "
+                                       "AND EXISTS (SELECT 1 FROM candidates item "
+                                       "WHERE item.project=source.project AND item.id=source.candidate_id)",
+    }
+    index = " INDEXED BY events_scope" if table == "events" else ""
+    return db.execute(f"SELECT source.rowid, {fields} FROM {table} source{index} "
+                      f"WHERE source.project=?{filters.get(table, '')}", (project,))
+
+
+def _snapshot(home, workspace, path, host, host_instance):
+    if not workspace or not Path(workspace).is_absolute() or not Path(workspace).is_dir():
+        raise ContractError("project archive requires an explicit absolute workspace directory")
+    host_scope_key(host, host_instance)
+    with open_workspace_link_view(home, host=host, host_instance=host_instance) as source:
+        source.db.execute("BEGIN")
+        project = workspace_project(source, workspace)
+        version = source.db.execute("PRAGMA user_version").fetchone()[0]
+        if version != _SOURCE_SCHEMA:
+            raise ContractError("project archive requires database schema 25")
+        metadata = {"format": FORMAT, "archive_id": uuid.uuid4().hex, "project_id": project,
+                    "source_schema": version, "created": time.time(), "read_only_evidence": True,
+                    "counts": {}, "redacted_rows": 0}
+        with closing(sqlite3.connect(path)) as archive:
+            archive.execute(f"PRAGMA application_id={_APPLICATION_ID}")
+            archive.execute("PRAGMA user_version=1")
+            page_size = archive.execute("PRAGMA page_size").fetchone()[0]
+            archive.execute("BEGIN")
+            for statement in _archive_schema().values():
+                archive.execute(statement)
+            for table, columns in _TABLES.items():
+                cursor = _records(source.db, project, table, columns)
+                placeholders = ",".join("?" for _ in range(len(columns) + 2))
+                statement = f"INSERT INTO archive_{table} VALUES({placeholders})"
+                event_index = columns.index("type") if table == "events" else None
+                count = 0
+                while batch := cursor.fetchmany(_BATCH):
+                    converted = []
+                    for sequence, *original in batch:
+                        event_kind = original[event_index] if event_index is not None else None
+                        values = [_archived_value(column, value, event_kind) for column, value in zip(columns, original)]
+                        redacted = values != original
+                        metadata["redacted_rows"] += int(redacted)
+                        converted.append((sequence, int(redacted), *values))
+                    archive.executemany(statement, converted)
+                    count += len(batch)
+                    if archive.execute("PRAGMA page_count").fetchone()[0] * page_size > _MAX_DATABASE:
+                        raise ContractError("project archive exceeded the supported size")
+                metadata["counts"][table] = count
+            archive.execute("INSERT INTO archive_manifest VALUES(?)", (encode(metadata),))
+            archive.commit()
+    return metadata
+
+
+def _metadata_ok(data):
+    return (
+        isinstance(data, dict) and
+        set(data) == {"format", "archive_id", "project_id", "source_schema", "created",
+                      "read_only_evidence", "counts", "redacted_rows"} and
+        data["format"] == FORMAT and data["read_only_evidence"] is True and
+        type(data["source_schema"]) is int and data["source_schema"] == _SOURCE_SCHEMA and
+        isinstance(data["archive_id"], str) and bool(_IDENTITY.fullmatch(data["archive_id"])) and
+        isinstance(data["project_id"], str) and 1 <= len(data["project_id"]) <= 512 and
+        type(data["created"]) in (int, float) and 0 <= data["created"] <= 10 ** 12 and
+        isinstance(data["counts"], dict) and set(data["counts"]) == set(_TABLES) and
+        all(type(count) is int and 0 <= count <= _MAX_DATABASE for count in data["counts"].values()) and
+        type(data["redacted_rows"]) is int and 0 <= data["redacted_rows"] <= sum(data["counts"].values())
+    )
+
+
+def _check_sqlite(path, metadata):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        if (db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID or
+                db.execute("PRAGMA user_version").fetchone()[0] != 1 or
+                dict(db.execute("SELECT name,sql FROM sqlite_schema")) != _archive_schema() or
+                db.execute("SELECT metadata FROM archive_manifest LIMIT 2").fetchall() != [(encode(metadata),)] or
+                db.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]):
+            raise ContractError("project archive SQLite structure did not verify")
+        redacted = 0
+        for table, expected in metadata["counts"].items():
+            count, invalid, masked = db.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(project IS NOT ? OR redacted NOT IN (0,1)),0), "
+                f"COALESCE(SUM(redacted),0) FROM archive_{table}", (metadata["project_id"],),
+            ).fetchone()
+            if count != expected or invalid:
+                raise ContractError("project archive contained invalid scope or counts")
+            redacted += masked
+        if redacted != metadata["redacted_rows"]:
+            raise ContractError("project archive redaction counts did not verify")
+
+
+def _checksum(path):
+    check = hashlib.sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(_CHUNK):
+            check.update(block)
+    return check.hexdigest()
+
+
+def _unpack(source, target=None):
+    try:
+        with gzip.open(source, "rb") as archive:
+            header = archive.readline(_MAX_HEADER + 1)
+            if len(header) > _MAX_HEADER or not header.endswith(b"\n"):
+                raise ContractError("project archive has an invalid manifest")
+            document = json.loads(header)
+            if not isinstance(document, dict) or set(document) != {"metadata", "database_bytes", "sha256"}:
+                raise ContractError("project archive has an invalid manifest")
+            metadata, size, expected = document["metadata"], document["database_bytes"], document["sha256"]
+            if (not _metadata_ok(metadata) or type(size) is not int or not 1 <= size <= _MAX_DATABASE or
+                    not isinstance(expected, str) or not _HEX.fullmatch(expected)):
+                raise ContractError("project archive has an invalid manifest")
+            check = hashlib.sha256()
+            with (target.open("xb") if target is not None else nullcontext()) as out:
+                remaining = size
+                while remaining:
+                    data = archive.read(min(_CHUNK, remaining))
+                    if not data:
+                        raise ContractError("project archive is incomplete")
+                    remaining -= len(data)
+                    check.update(data)
+                    if out is not None:
+                        out.write(data)
+                if archive.read(1) or check.hexdigest() != expected:
+                    raise ContractError("project archive checksum did not verify")
+                if out is not None:
+                    out.flush()
+                    os.fsync(out.fileno())
+        if target is not None:
+            _check_sqlite(target, metadata)
+    except ContractError:
+        raise
+    except (OSError, EOFError, ValueError, sqlite3.Error, zlib.error, RecursionError) as exc:
+        raise ContractError("project archive could not be verified") from exc
+    return {**metadata, "database_bytes": size, "sha256": expected}
+
+
+def export_project_archive(home, workspace, destination, *, host="codex", host_instance="default"):
+    """Export selected evidence without creating or modifying a live Runtime."""
+    target = _new_path(destination)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".alp-project-", dir=target.parent) as directory:
+            staging = Path(directory)
+            database = staging / "evidence.sqlite3"
+            metadata = _snapshot(home, workspace, database, host, host_instance)
+            size = database.stat().st_size
+            if not 1 <= size <= _MAX_DATABASE or not _metadata_ok(metadata):
+                raise ContractError("project archive exceeded the supported format")
+            _check_sqlite(database, metadata)
+            checksum = _checksum(database)
+            header = encode({"metadata": metadata, "database_bytes": size, "sha256": checksum}).encode("utf-8")
+            if len(header) + 1 > _MAX_HEADER:
+                raise ContractError("project archive manifest exceeded the supported size")
+            staged = staging / "archive.gz"
+            with staged.open("xb") as out, database.open("rb") as records:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=out, compresslevel=4, mtime=0) as compressed:
+                    compressed.write(header + b"\n")
+                    while data := records.read(_CHUNK):
+                        compressed.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            verified = _unpack(staged)
+            if verified["sha256"] != checksum or verified["archive_id"] != metadata["archive_id"]:
+                raise ContractError("project archive round-trip identity changed")
+            _publish(staged, target)
+    except ContractError:
+        raise
+    except (OSError, sqlite3.Error, ValueError, RecursionError) as exc:
+        raise ContractError("project archive export failed") from exc
+    return {**metadata, "database_bytes": size, "sha256": checksum, "status": "exported", "path": str(target)}
+
+
+def verify_project_archive(source):
+    """Validate integrity and project scope without recovering a visible file."""
+    source = _source_path(source)
+    with tempfile.TemporaryDirectory(prefix="alp-verify-") as directory:
+        result = _unpack(source, Path(directory) / "verify.sqlite3")
+    return {**result, "status": "verified"}
+
+
+def restore_project_archive(source, destination):
+    """Recover the archive's standalone SQLite file, never a Runtime database."""
+    source = _source_path(source)
+    target = _new_path(destination)
+    try:
+        with tempfile.TemporaryDirectory(prefix=".alp-restore-", dir=target.parent) as directory:
+            staged = Path(directory) / "evidence.sqlite3"
+            result = _unpack(source, staged)
+            _publish(staged, target)
+    except ContractError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise ContractError("project archive recovery failed") from exc
+    return {**result, "status": "restored", "path": str(target)}
