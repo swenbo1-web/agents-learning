@@ -440,11 +440,16 @@ def _storage_report_or_maintenance(args):
     if command == "storage-project-verify":
         return verify_project_archive(args.source)
 
-    from .storage_cloud import seal_archive, unseal_archive, upload_archive
+    from .storage_cloud import seal_archive, unseal_archive, upload_archive, validate_upload_url
     if command == "storage-project-unseal":
         return unseal_archive(args.source, args.destination, args.identity, verify=verify_project_archive)
+    verified = {}
+
+    def verify_source(path):
+        verified.update(verify_project_archive(path, require_private_projection=True))
+
     if command == "storage-project-seal":
-        return seal_archive(args.source, args.destination, args.recipient, verify=verify_project_archive)
+        return seal_archive(args.source, args.destination, args.recipient, verify=verify_source)
     if command != "storage-project-upload":
         raise ContractError("unsupported storage command")
     if not args.confirm:
@@ -452,11 +457,7 @@ def _storage_report_or_maintenance(args):
     url = os.environ.get("ALP_STORAGE_UPLOAD_URL")
     if not url:
         raise ContractError("ALP_STORAGE_UPLOAD_URL must contain the authorized HTTPS upload URL")
-    verified = {}
-
-    def verify_source(path):
-        verified.update(verify_project_archive(path))
-
+    validate_upload_url(url)
     sealed = seal_archive(args.source, args.destination, args.recipient, verify=verify_source)
     uploaded = upload_archive(args.destination, url, confirm=True, expected_sha256=sealed["sha256"])
     return {**uploaded, "sealed_path": sealed.get("path", args.destination), "project_id": verified["project_id"]}

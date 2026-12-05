@@ -1,9 +1,11 @@
 """Validate explicit maintenance, recovery and replay against an isolated store."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import gzip
 import os
 import sqlite3
 import tempfile
+from threading import Barrier
 import time
 import unittest
 from unittest.mock import patch
@@ -137,6 +139,53 @@ class StorageCleanupApplyTests(unittest.TestCase):
             self.apply()
         self.assertEqual(self.archive.read_bytes(), saved)
         self.assertEqual(len(self.observations()), len(self.rows))
+
+    def test_concurrent_publishers_reuse_the_same_archive_and_receipt(self):
+        plan_id = self.plan()["plan_id"]
+        before_foreign = self.observations(self.foreign)
+        link = os.link
+        ready = Barrier(2)
+
+        def publish_at_same_time(source, target):
+            ready.wait(timeout=5)
+            return link(source, target)
+
+        with patch.object(storage_cleanup_apply.os, "link", side_effect=publish_at_same_time) as publish:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                requests = [pool.submit(self.apply, plan_id) for _ in range(2)]
+                results = [request.result(timeout=10) for request in requests]
+        self.assertEqual(publish.call_count, 2)
+        self.assertCountEqual([result["status"] for result in results], ["cleaned", "already_cleaned"])
+        self.assertEqual([result["rows"] for result in results], [4, 4])
+        self.assertEqual(self.observations(), self.rows[4:])
+        self.assertEqual(self.observations(self.foreign), before_foreign)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM storage_file_diagnostic_batches").fetchone()[0], 1)
+        self.assertEqual(list(self.archive.parent.glob(".diagnostics-*")), [])
+        self.assertEqual(self.restore()["status"], "restored")
+        self.assertEqual(self.observations(), self.rows)
+
+    def test_concurrent_publish_of_different_valid_archive_is_rejected(self):
+        plan_id = self.plan()["plan_id"]
+        other_archive = self.archive.with_name("competing-diagnostics.json.gz")
+        other_cutoff = self.rows[3][4]
+        other_plan = preview_cleanup(self.db, self.project, other_cutoff)["work_file_observations"]
+        self.assertEqual(other_plan["batch_rows"], 3)
+        storage_cleanup_apply._publish_archive(other_archive, self.project, other_cutoff,
+                                               other_plan["plan_id"], self.rows[:3])
+        expected = other_archive.read_bytes()
+        link = os.link
+
+        def publish_different_archive_first(source, target):
+            link(other_archive, target)
+            return link(source, target)
+
+        with patch.object(storage_cleanup_apply.os, "link", side_effect=publish_different_archive_first):
+            with self.assertRaisesRegex(ContractError, "existing diagnostic archive does not match"):
+                self.apply(plan_id)
+        self.assertEqual(self.archive.read_bytes(), expected)
+        self.assertTrue(self.archive.samefile(other_archive))
+        self.assertEqual(self.observations(), self.rows)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='storage_file_diagnostic_batches'").fetchone())
 
     def test_capture_repair_queued_during_archive_preparation_blocks_retirement(self):
         publish = storage_cleanup_apply._publish_archive

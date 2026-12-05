@@ -568,8 +568,14 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         exact = next((r for r in known if r["path"] == root_path), None)
         project = alias or ((exact["project"] if exact else digest(root_path)[:24]) if git_root
                             else registered["project"] if registered else digest(root_path)[:24])
-        self.db.execute("INSERT OR IGNORE INTO projects(id) VALUES(?)", (project,))
-        self.db.execute("INSERT OR IGNORE INTO project_paths VALUES(?,?)", (root_path if not alias else path, project))
+        registration_path = path if alias else root_path
+        # In WAL mode a read can coexist with a writer, even though an
+        # INSERT OR IGNORE that changes nothing still needs the writer lock.
+        existing = self.db.execute("SELECT 1 FROM project_paths p JOIN projects q ON q.id=p.project "
+                                   "WHERE p.path=? AND q.id=?", (registration_path, project)).fetchone()
+        if existing is None:
+            self.db.execute("INSERT OR IGNORE INTO projects(id) VALUES(?)", (project,))
+            self.db.execute("INSERT OR IGNORE INTO project_paths VALUES(?,?)", (registration_path, project))
         from .knowledge_health import maybe_advance
         maybe_advance(self, project)
         return project
@@ -694,6 +700,23 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             if _phase_guard:
                 _phase_guard()
             return self._register_context(project, conversation_id, agent_id)
+
+    def registered_context_handle(self, project, conversation_id, agent_id=None, *, expected_epoch=None):
+        """Reuse an exact existing handle from a trusted, explicitly identified native session."""
+        if not self.owns_conversation(conversation_id):
+            raise ContractError("context_mismatch: conversation belongs to another host")
+        if agent_id is not None and (not isinstance(agent_id, str) or not agent_id.strip()):
+            raise ContractError("agent_id must be a nonempty string")
+        epoch = self.assert_session_epoch(expected_epoch)
+        row = self.db.execute("SELECT s.project,a.handle FROM session_projects s LEFT JOIN context_access a "
+                              "ON a.conversation=s.conversation AND a.project=s.project AND a.agent=? "
+                              "AND a.host_epoch=? WHERE s.conversation=?",
+                              (agent_id or "", epoch, conversation_id)).fetchone()
+        if row is None:
+            return None
+        if row["project"] != project:
+            raise ContractError("conversation is already bound to a different workspace")
+        return row["handle"]
 
     def access_context(self, project, context_handle, conversation_id=None, expected_epoch=None):
         epoch = self.assert_session_epoch(expected_epoch)

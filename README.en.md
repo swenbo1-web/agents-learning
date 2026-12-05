@@ -1413,14 +1413,14 @@ python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-app
 python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-restore "D:\backups\project-diagnostics.json.gz" --confirm
 ```
 
-**Shared snapshots and project evidence archives.** `backup --compressed` creates a new gzip file from a shared SQLite backup and returns the SHA-256 of the original database. `storage-backup-unpack` can verify that hash and recover to a new offline `.sqlite3`. `storage-project-export` exports evidence for the selected project with a project identity, row counts, original event ordering, and verification metadata. Use `storage-project-verify` for verification and `storage-project-restore` for a standalone evidence database. Host authorization, session credentials, and runtime leases are established separately.
+**Shared snapshots and project evidence archives.** `backup --compressed` pins a read snapshot while other connections can continue to commit. It creates a new gzip file and returns the SHA-256 of the original database. `storage-backup-unpack` can verify that hash and recover to a new offline `.sqlite3`. `storage-project-export` exports evidence for the selected project with a project identity, row counts, original event ordering, and verification metadata. Use `storage-project-verify` for verification and `storage-project-restore` for a standalone evidence database. Restore to a new path with no SQLite sidecar files (`-wal`, `-shm`, `-journal`). Host authorization, session credentials, and runtime leases are established separately.
 
 ```powershell
 python -B scripts/learning.py --workspace "$learningProject" storage-project-export "D:\backups\project-evidence.gz"
 python -B scripts/learning.py storage-project-restore "D:\backups\project-evidence.gz" "D:\backups\project-evidence.sqlite3"
 ```
 
-**Optional cloud backup.** Use a locally installed `age` and the recipient's public key with `storage-project-seal`. Store the encrypted result in private storage. For a single transfer, set `ALP_STORAGE_UPLOAD_URL` to an authorized HTTPS PUT URL, then run `storage-project-upload SOURCE DEST --recipient PUBLIC_KEY --confirm`. If the upload outcome is unknown, the encrypted local file is available for reconciliation. After retrieving it, `storage-project-unseal SOURCE DEST --identity KEY_FILE` verifies the decrypted project archive before restoration.
+**Optional cloud backup.** Use a locally installed `age` and the recipient's public key with `storage-project-seal`. Store the encrypted result in private storage. For a single transfer, set `ALP_STORAGE_UPLOAD_URL` to an authorized HTTPS PUT URL, then run `storage-project-upload SOURCE DEST --recipient PUBLIC_KEY --confirm`. Sealing checks sensitive tool callbacks for redaction. Re-export older archives that still contain those fields. If the upload outcome is unknown, the encrypted local file is available for reconciliation. After retrieving it, `storage-project-unseal SOURCE DEST --identity KEY_FILE` verifies the decrypted project archive before restoration.
 
 If published knowledge produces a counterexample, link `knowledge_id` in `case_feedback` to create a review problem. Feedback alone does not revoke knowledge.
 

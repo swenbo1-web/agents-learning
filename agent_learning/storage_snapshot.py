@@ -13,6 +13,7 @@ import time
 import zlib
 
 from .runtime import ContractError
+from .storage_paths import require_no_sqlite_companions
 from .workspace_links import open_workspace_link_view
 
 
@@ -20,6 +21,14 @@ _BLOCK = 1024 * 1024
 _SQLITE_HEADER = b"SQLite format 3\0"
 _MAX_RESTORED_BYTES = 16 * 1024 ** 3
 _BACKUP_SECONDS = 300
+_CORE_COLUMNS = {
+    "projects": {"id"},
+    "project_paths": {"path", "project"},
+    "events": {"id", "project", "conversation", "type", "outcome", "payload", "created"},
+    "tasks": {"id", "project", "conversation", "revision", "goal", "scope", "status"},
+    "knowledge": {"id", "project", "revision", "body"},
+    "active": {"id", "project", "revision"},
+}
 
 
 def _target(destination, suffix, *, reserve_runtime=False):
@@ -42,13 +51,15 @@ def _copy(source, destination=None, *, limit=None):
     return size, digest.hexdigest()
 
 
-def _publish(staged, target):
+def _publish(staged, target, *, sqlite_target=False):
     # A hard link publishes a complete owned file atomically without replacing
     # a destination created by another command between validation and commit.
     if os.name != "nt":
         staged.chmod(0o600)
     with staged.open("r+b") as stream:
         os.fsync(stream.fileno())
+    if sqlite_target:
+        require_no_sqlite_companions(target)
     try:
         os.link(staged, target)
     except FileExistsError as exc:
@@ -61,11 +72,18 @@ def _sqlite_snapshot(path):
             raise ContractError("snapshot does not contain a SQLite database")
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)) as db:
         db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        if not 1 <= version <= 25 or not _CORE_COLUMNS.keys() <= tables:
+            raise ContractError("snapshot is not a supported Agent Learning database")
+        for name, required in _CORE_COLUMNS.items():
+            columns = {row[1] for row in db.execute(f"PRAGMA table_info({name})")}
+            if not required <= columns:
+                raise ContractError("snapshot is not a supported Agent Learning database")
         if db.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
             raise ContractError("snapshot failed the SQLite integrity check")
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'").fetchone():
-            raise ContractError("snapshot is not an Agent Learning database")
-        return db.execute("PRAGMA user_version").fetchone()[0]
+        return version
 
 
 def backup_compressed(home, destination, *, host="codex", host_instance="default"):
@@ -82,6 +100,10 @@ def backup_compressed(home, destination, *, host="codex", host_instance="default
 
         with open_workspace_link_view(home, host=host, host_instance=host_instance) as view, \
                 closing(sqlite3.connect(raw)) as backup:
+            # Materialize the WAL read snapshot before the first paged copy.
+            # Between backup steps writers can commit without restarting this copy.
+            view.db.execute("BEGIN")
+            view.db.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
             view.db.backup(backup, pages=256, progress=check_deadline, sleep=0.1)
         schema = _sqlite_snapshot(raw)
         with raw.open("rb") as source, staged.open("xb") as output:
@@ -105,6 +127,7 @@ def unpack_compressed_backup(source, destination, *, expected_sha256=None):
         expected_sha256 = expected_sha256.lower()
     archive = Path(source).expanduser().resolve(strict=True)
     target = _target(destination, ".sqlite3", reserve_runtime=True)
+    require_no_sqlite_companions(target)
     with TemporaryDirectory(prefix=".alp-snapshot-", dir=target.parent) as temporary:
         staged = Path(temporary) / "snapshot.sqlite3"
         try:
@@ -115,6 +138,6 @@ def unpack_compressed_backup(source, destination, *, expected_sha256=None):
         if expected_sha256 is not None and digest != expected_sha256:
             raise ContractError("snapshot SHA-256 does not match")
         schema = _sqlite_snapshot(staged)
-        _publish(staged, target)
+        _publish(staged, target, sqlite_target=True)
     return {"status": "restored", "scope": "offline_shared_snapshot", "path": str(target),
             "schema_version": schema, "database_bytes": size, "sha256": digest}

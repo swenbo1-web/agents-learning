@@ -16,6 +16,7 @@ import zlib
 
 from .host_sessions import host_scope_key
 from .runtime import ContractError, clean, encode
+from .storage_paths import require_no_sqlite_companions
 from .workspace_links import open_workspace_link_view, workspace_project
 
 
@@ -77,8 +78,13 @@ _PRIVATE_EVENTS = {
     "ExecutionApproval": ("write_version", "execution_epoch"),
     "ExecutionFence": ("reason", "status", "execution_epoch"),
 }
-_PRIVATE_TOOL = re.compile(r"(?:^|_)" r"(?:task_update|session_context|learning_status|learning_panel(?:_direct)?_action|"
-                           r"learning_panel_open|admin_settings|execution_approval)$")
+_PRIVATE_TOOL_NAMES = (r"(?:task_update|session_context|learning_status|learning_panel(?:_direct)?_action|"
+                       r"learning_panel_open|admin_settings|execution_approval)")
+_PRIVATE_TOOL = re.compile(r"(?P<namespace>mcp__(?:agent_learning|agent-learning|agent-learning_agent_learning)__|"
+                           r"(?:agent_learning|agent-learning_agent_learning)_)?" + _PRIVATE_TOOL_NAMES)
+_NORMALIZED_PRIVATE_TOOL = re.compile(r"(?:^|_)" + _PRIVATE_TOOL_NAMES + r"\Z")
+_MCP_TOOL_WRAPPERS = frozenset({"call_mcp_tool", "mcpserver/tool/call"})
+_ALP_SERVERS = frozenset({"agent_learning", "agent-learning", "agent-learning_agent_learning"})
 _TOOL_RESULT_FIELDS = ("exit_code", "exitCode", "isError", "is_error", "success")
 _HEX = re.compile(r"[a-f0-9]{64}\Z")
 _IDENTITY = re.compile(r"[a-f0-9]{32}\Z")
@@ -137,11 +143,44 @@ def _mask_private(value):
     return value
 
 
+def _wrapper_field(arguments, keys):
+    return {arguments[key].casefold() if isinstance(arguments[key], str) else None
+            for key in keys if key in arguments}
+
+
+def _private_tool(tool_name, arguments):
+    if not isinstance(tool_name, str):
+        return False
+    name = tool_name.casefold()
+    if _PRIVATE_TOOL.fullmatch(name):
+        return True
+    if name not in _MCP_TOOL_WRAPPERS or not isinstance(arguments, dict):
+        return False
+    names = _wrapper_field(arguments, ("tool_name", "toolName", "tool"))
+    servers = _wrapper_field(arguments, ("server_name", "serverName", "server"))
+    if len(names) != 1 or None in names or len(servers) > 1:
+        return False
+    match = _PRIVATE_TOOL.fullmatch(next(iter(names)))
+    return bool(match and (servers <= _ALP_SERVERS if servers else match.group("namespace")))
+
+
 def _project_tool_evidence(payload):
-    tool_name = payload.get("tool_name") if isinstance(payload, dict) else None
-    if not isinstance(tool_name, str) or not _PRIVATE_TOOL.search(tool_name.casefold()):
+    if not isinstance(payload, dict):
         return
+    native = payload.get("toolCall")
+    native_private = isinstance(native, dict) and _private_tool(native.get("name"), native.get("args"))
+    tool_name = payload.get("tool_name")
+    # Already-normalized history used the suffix matcher before native archive
+    # support. Keep that protection for unknown older host prefixes.
+    normalized_private = isinstance(tool_name, str) and _NORMALIZED_PRIVATE_TOOL.search(tool_name.casefold())
+    if not native_private and not normalized_private and not _private_tool(tool_name, payload.get("tool_input")):
+        return
+    if native_private:
+        payload["toolCall"] = {"name": native["name"]}
     payload.pop("tool_input", None)
+    error = payload.pop("error", None)
+    if isinstance(error, str):
+        payload["isError"] = bool(error)
     if "tool_response" in payload:
         response = payload["tool_response"]
         payload["tool_response"] = {key: response[key] for key in _TOOL_RESULT_FIELDS
@@ -255,7 +294,31 @@ def _metadata_ok(data):
     )
 
 
-def _check_sqlite(path, metadata):
+def _check_private_projection(db):
+    # Audit known structured private event forms without reprocessing the
+    # archive's ordinary work-history and knowledge bodies before sharing.
+    placeholders = ",".join("?" for _ in _PRIVATE_EVENTS)
+    rows = db.execute(f"SELECT type,payload FROM archive_events WHERE type IN ({placeholders}) "
+                      "OR instr(payload, '\"tool_name\"') OR instr(payload, '\"toolCall\"')", tuple(_PRIVATE_EVENTS))
+    for event_kind, payload in rows:
+        if event_kind in _PRIVATE_EVENTS:
+            projected = _archived_value("payload", payload, event_kind) if isinstance(payload, str) else "{}"
+            matches = projected == payload
+        else:
+            try:
+                original = json.loads(payload)
+            except (ValueError, OverflowError, RecursionError, TypeError):
+                continue
+            if not isinstance(original, dict):
+                continue
+            projected = original.copy()
+            _project_tool_evidence(projected)
+            matches = projected == original
+        if not matches:
+            raise ContractError("project archive contains unprojected private tool evidence; export it again before sharing")
+
+
+def _check_sqlite(path, metadata, *, require_private_projection=False):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
@@ -276,6 +339,8 @@ def _check_sqlite(path, metadata):
             redacted += masked
         if redacted != metadata["redacted_rows"]:
             raise ContractError("project archive redaction counts did not verify")
+        if require_private_projection:
+            _check_private_projection(db)
 
 
 def _checksum(path):
@@ -286,7 +351,7 @@ def _checksum(path):
     return check.hexdigest()
 
 
-def _unpack(source, target=None):
+def _unpack(source, target=None, *, require_private_projection=False):
     try:
         with gzip.open(source, "rb") as archive:
             header = archive.readline(_MAX_HEADER + 1)
@@ -316,7 +381,7 @@ def _unpack(source, target=None):
                     out.flush()
                     os.fsync(out.fileno())
         if target is not None:
-            _check_sqlite(target, metadata)
+            _check_sqlite(target, metadata, require_private_projection=require_private_projection)
     except ContractError:
         raise
     except (OSError, EOFError, ValueError, sqlite3.Error, zlib.error, RecursionError) as exc:
@@ -359,11 +424,12 @@ def export_project_archive(home, workspace, destination, *, host="codex", host_i
     return {**metadata, "database_bytes": size, "sha256": checksum, "status": "exported", "path": str(target)}
 
 
-def verify_project_archive(source):
+def verify_project_archive(source, *, require_private_projection=False):
     """Validate integrity and project scope without recovering a visible file."""
     source = _source_path(source)
     with tempfile.TemporaryDirectory(prefix="alp-verify-") as directory:
-        result = _unpack(source, Path(directory) / "verify.sqlite3")
+        result = _unpack(source, Path(directory) / "verify.sqlite3",
+                         require_private_projection=require_private_projection)
     return {**result, "status": "verified"}
 
 
@@ -371,10 +437,12 @@ def restore_project_archive(source, destination):
     """Recover the archive's standalone SQLite file, never a Runtime database."""
     source = _source_path(source)
     target = _new_path(destination)
+    require_no_sqlite_companions(target)
     try:
         with tempfile.TemporaryDirectory(prefix=".alp-restore-", dir=target.parent) as directory:
             staged = Path(directory) / "evidence.sqlite3"
             result = _unpack(source, staged)
+            require_no_sqlite_companions(target)
             _publish(staged, target)
     except ContractError:
         raise

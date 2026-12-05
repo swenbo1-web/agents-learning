@@ -1,15 +1,18 @@
 """Compressed shared snapshots preserve original SQLite evidence ordering."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import gzip
+from hashlib import sha256
 import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from agent_learning.runtime import ContractError, Runtime
 from agent_learning.storage_snapshot import backup_compressed, unpack_compressed_backup
+from agent_learning.workspace_links import open_workspace_link_view
 
 
 class CompressedStorageSnapshotTests(unittest.TestCase):
@@ -83,3 +86,67 @@ class CompressedStorageSnapshotTests(unittest.TestCase):
                 backup_compressed(self.home, self.archive)
         self.assertFalse(self.archive.exists())
         self.assertEqual(backup_compressed(self.home, self.archive)["status"], "backed_up")
+
+    def test_copy_pins_a_wal_snapshot_while_other_connections_commit(self):
+        self.runtime.record_event(self.project, "fixture", "BeforeBackup", {"message": "keep this"})
+        committed = []
+
+        @contextmanager
+        def interleaved_view(*args, **kwargs):
+            with open_workspace_link_view(*args, **kwargs) as view:
+                def backup(target, *, pages, progress, sleep):
+                    def on_step(status, remaining, total):
+                        if remaining:
+                            event = self.runtime.record_event(self.project, "fixture", "DuringBackup",
+                                                              {"commit": len(committed)})
+                            committed.append(event["id"])
+                        progress(status, remaining, total)
+
+                    view.db.backup(target, pages=pages, progress=on_step, sleep=sleep)
+
+                yield SimpleNamespace(db=SimpleNamespace(execute=view.db.execute, backup=backup))
+
+        with patch("agent_learning.storage_snapshot.open_workspace_link_view", interleaved_view), \
+                patch("agent_learning.storage_snapshot._BACKUP_SECONDS", 5):
+            backup = backup_compressed(self.home, self.archive)
+        self.assertGreaterEqual(len(committed), 1)
+        unpack_compressed_backup(self.archive, self.restored, expected_sha256=backup["sha256"])
+        with closing(sqlite3.connect(self.restored.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT type FROM events ORDER BY rowid").fetchall(), [("BeforeBackup",)])
+        self.assertEqual(self.runtime.db.execute("SELECT COUNT(*) FROM events WHERE type='DuringBackup'").fetchone()[0],
+                         len(committed))
+
+    def test_restore_rejects_preexisting_and_late_sqlite_companions(self):
+        backup_compressed(self.home, self.archive)
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                sidecar = self.restored.with_name(self.restored.name + suffix)
+                sidecar.write_bytes(b"owned by another database")
+                with self.assertRaisesRegex(ContractError, "sidecar files"):
+                    unpack_compressed_backup(self.archive, self.restored)
+                self.assertFalse(self.restored.exists())
+                self.assertEqual(sidecar.read_bytes(), b"owned by another database")
+                sidecar.unlink()
+
+        late_sidecar = self.restored.with_name(self.restored.name + "-wal")
+
+        def validate_and_create_sidecar(_path):
+            late_sidecar.write_bytes(b"arrived while validation ran")
+            return 25
+
+        with patch("agent_learning.storage_snapshot._sqlite_snapshot", side_effect=validate_and_create_sidecar):
+            with self.assertRaisesRegex(ContractError, "sidecar files"):
+                unpack_compressed_backup(self.archive, self.restored)
+        self.assertFalse(self.restored.exists())
+        self.assertEqual(late_sidecar.read_bytes(), b"arrived while validation ran")
+
+    def test_foreign_sqlite_with_matching_checksum_and_version_is_rejected(self):
+        foreign = self.area / "foreign.sqlite3"
+        with closing(sqlite3.connect(foreign)) as db:
+            db.execute("CREATE TABLE projects(id INTEGER)")
+            db.execute("PRAGMA user_version=25")
+        raw = foreign.read_bytes()
+        self.archive.write_bytes(gzip.compress(raw))
+        with self.assertRaisesRegex(ContractError, "supported Agent Learning database"):
+            unpack_compressed_backup(self.archive, self.restored, expected_sha256=sha256(raw).hexdigest())
+        self.assertFalse(self.restored.exists())

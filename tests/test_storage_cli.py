@@ -88,6 +88,24 @@ class StorageCliTests(unittest.TestCase):
                 self.assertIn(option, report["reason"])
         self.assertFalse(self.home.exists())
 
+    def test_invalid_cloud_target_has_no_network_or_output_side_effects(self):
+        source = self.home.parent / "source.gz"
+        source.write_bytes(b"archive verification must also wait for URL preflight")
+        sealed = self.home.parent / "sealed.age"
+        synthetic = "fixture-signed-query"
+        with (patch.dict(os.environ, {"ALP_STORAGE_UPLOAD_URL": f"http://objects.example/x?token={synthetic}"}),
+              patch("agent_learning.storage_cloud.seal_archive") as seal,
+              patch("agent_learning.storage_cloud.http.client.HTTPSConnection") as network):
+            code, result = self.cli("storage-project-upload", str(source), str(sealed),
+                                    "--recipient", "fixture", "--confirm")
+        self.assertEqual(code, 1)
+        self.assertIn("signed HTTPS URL", result["reason"])
+        self.assertNotIn(synthetic, result["reason"])
+        self.assertFalse(sealed.exists())
+        self.assertFalse(self.home.exists())
+        seal.assert_not_called()
+        network.assert_not_called()
+
     def test_cleanup_replays_the_exact_cli_preview_and_restores(self):
         with closing(Runtime(self.home, config={})) as runtime:
             project = runtime.project(self.workspace)

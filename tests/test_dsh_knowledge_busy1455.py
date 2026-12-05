@@ -140,7 +140,7 @@ class DSHKnowledgeBusy1455Tests(unittest.TestCase):
             {"ok": False, "error": "release verification failed: synthetic manifest failure"})
         constructor.assert_not_called()
 
-    def test_real_isolated_entrypoint_reports_writer_lock_and_succeeds_after_release(self):
+    def test_read_survives_writer_lock_while_a_first_binding_waits(self):
         with tempfile.TemporaryDirectory(prefix="alp-dsh-knowledge-busy1455-") as directory:
             base = Path(directory)
             for name in ("workspace", "home", "tmp", "runtime-releases", "codex-home"):
@@ -157,10 +157,12 @@ class DSHKnowledgeBusy1455Tests(unittest.TestCase):
                 handle = runtime.register_context(project, runtime.host_conversation("synthetic-dsh-busy"))["context_handle"]
                 payload = {"workspace": str(workspace), "home": str(home), "tool": "knowledge_search",
                     "args": {"query": "missing_synthetic_1455", "context_handle": handle}}
+                first_binding = {**payload, "session_id": "new-synthetic-dsh-busy",
+                                 "args": {"query": payload["args"]["query"]}}
 
-                def invoke():
+                def invoke(request):
                     result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ENTRY)],
-                        input=json.dumps(payload), text=True, encoding="utf-8", capture_output=True,
+                        input=json.dumps(request), text=True, encoding="utf-8", capture_output=True,
                         env=env, cwd=workspace, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     return json.loads(result.stdout)
@@ -168,11 +170,14 @@ class DSHKnowledgeBusy1455Tests(unittest.TestCase):
                 with closing(sqlite3.connect(home / "runtime.sqlite3", timeout=1.5, isolation_level=None)) as writer:
                     writer.execute("BEGIN IMMEDIATE")
                     try:
-                        busy = invoke()
+                        read = invoke(payload)
+                        self.assertTrue(read["ok"], read)
+                        self.assertEqual(read["result"]["items"], [])
+                        busy = invoke(first_binding)
                     finally:
                         writer.execute("ROLLBACK")
                 self.assert_busy(busy, "knowledge_search", busy_error())
-                retry = invoke()
+                retry = invoke(first_binding)
                 self.assertTrue(retry["ok"], retry)
                 self.assertEqual(retry["result"]["items"], [])
                 self.assertEqual(runtime.db.execute("SELECT COUNT(*) FROM context_exposures").fetchone()[0], 0)

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from agent_learning.antigravity import AntigravityAdapter
 from agent_learning.runtime import ContractError, Runtime, encode
 from agent_learning.storage_project_archive import FORMAT, export_project_archive, restore_project_archive, verify_project_archive
 
@@ -117,6 +118,109 @@ class ProjectArchiveTests(unittest.TestCase):
                        "private-tool-scope", "private-mcp-output"):
             self.assertNotIn(secret.encode(), destination.read_bytes())
         self.assertEqual(before, runtime_db.total_changes)
+
+    def test_native_private_calls_keep_receipts_and_ordinary_native_evidence(self):
+        cases = [
+            ("PreToolUse", "mcp__agent-learning_agent_learning__task_update",
+             {"scope": {"opaque": "private-native-scope"}}, ""),
+            ("PreToolUse", "agent-learning_agent_learning_task_update",
+             {"scope": {"opaque": "private-native-registry-id"}}, ""),
+            ("PostToolUse", "call_mcp_tool", {"serverName": "agent-learning_agent_learning", "toolName": "learning_panel_direct_action",
+                                             "arguments": {"opaque": "private-native-panel"}}, "private-native-error"),
+            ("PostToolUse", "call_mcp_tool", {"serverName": "ordinary", "toolName": "task_update",
+                                             "arguments": {"summary": "ordinary evidence"}}, "ordinary error"),
+        ]
+        with closing(Runtime(self.home, config={}, host="antigravity")) as runtime:
+            adapter = AntigravityAdapter(runtime, self.workspace, "enforce")
+            for step, (kind, tool, args, error) in enumerate(cases):
+                raw = {"conversationId": "native-chat", "workspacePaths": [str(self.workspace), str(self.other)],
+                       "stepIdx": step, "toolCall": {"name": tool, "args": args}, "error": error}
+                adapter.handle(kind, raw)
+            source = [tuple(row) for row in runtime.db.execute(
+                "SELECT rowid,id,capture_digest,business_digest FROM events "
+                "WHERE project=? AND type LIKE 'Antigravity%ToolUse' ORDER BY rowid", (self.project,))]
+            self.assertEqual(len(cases), len(source))
+
+        export_project_archive(self.home, self.workspace, self.archive, host="antigravity")
+        verified = verify_project_archive(self.archive, require_private_projection=True)
+        self.assertEqual(3, verified["redacted_rows"])
+        destination = self.root / "native-evidence.sqlite3"
+        restore_project_archive(self.archive, destination)
+        with closing(sqlite3.connect(destination.as_uri() + "?mode=ro", uri=True)) as db:
+            restored = db.execute("SELECT archive_sequence,id,capture_digest,business_digest,redacted,payload FROM archive_events "
+                                  "WHERE type LIKE 'Antigravity%ToolUse' ORDER BY archive_sequence").fetchall()
+        self.assertEqual(source, [row[:4] for row in restored])
+        self.assertEqual([1, 1, 1, 0], [row[4] for row in restored])
+        direct, registry, wrapped, ordinary = [json.loads(row[5]) for row in restored]
+        self.assertEqual("workspace_association_unknown", direct["reason"])
+        self.assertEqual({"name": "mcp__agent-learning_agent_learning__task_update"}, direct["toolCall"])
+        self.assertEqual({"name": "agent-learning_agent_learning_task_update"}, registry["toolCall"])
+        self.assertEqual({"name": "call_mcp_tool"}, wrapped["toolCall"])
+        self.assertIs(wrapped["isError"], True)
+        self.assertEqual("ordinary evidence", ordinary["toolCall"]["args"]["arguments"]["summary"])
+        self.assertEqual("ordinary error", ordinary["error"])
+        for secret in (b"private-native-scope", b"private-native-registry-id", b"private-native-panel", b"private-native-error"):
+            self.assertNotIn(secret, destination.read_bytes())
+
+    def test_normalized_wrappers_require_recognizable_private_tool_identity(self):
+        with self.runtime.transaction():
+            wrapped = self.event(self.project, "PostToolUse", {
+                "tool_name": "mcpServer/tool/call", "tool_input": {"server": "agent_learning", "tool": "session_context",
+                    "arguments": {"opaque": "private input"}},
+                "tool_response": {"isError": False, "text": "private response"},
+            })
+            legacy = self.event(self.project, "PreToolUse", {"tool_name": "legacy_host_wrapper_task_update",
+                                                            "tool_input": {"opaque": "private legacy input"}})
+            for name, args in (("outside_tool", {"opaque": "public evidence"}),
+                               ("call_mcp_tool", {"tool": "task_update", "arguments": {"opaque": "unknown server"}})):
+                self.event(self.project, "PreToolUse", {"tool_name": name, "tool_input": args})
+        self.export()
+        policy = verify_project_archive(self.archive, require_private_projection=True)
+        self.assertEqual(2, policy["redacted_rows"])
+        destination = self.root / "normalized-evidence.sqlite3"
+        restore_project_archive(self.archive, destination)
+        with closing(sqlite3.connect(destination.as_uri() + "?mode=ro", uri=True)) as db:
+            evidence = dict(db.execute("SELECT id,payload FROM archive_events"))
+        self.assertEqual({"tool_name": "mcpServer/tool/call", "tool_response": {"isError": False}}, json.loads(evidence[wrapped["id"]]))
+        self.assertEqual({"tool_name": "legacy_host_wrapper_task_update"}, json.loads(evidence[legacy["id"]]))
+        self.assertTrue(any("public evidence" in payload for payload in evidence.values()))
+        self.assertTrue(any("unknown server" in payload for payload in evidence.values()))
+
+    def test_strict_verification_rejects_legacy_unprojected_private_events(self):
+        with self.runtime.transaction():
+            self.event(self.project, "AntigravityPreToolUse", {"toolCall": {"name": "mcp__agent_learning__task_update",
+                                                                            "args": {"scope": {"opaque": "legacy scope"}}}})
+        self.export()
+        destination = self.root / "legacy.sqlite3"
+        restore_project_archive(self.archive, destination)
+        header, _ = gzip.decompress(self.archive.read_bytes()).split(b"\n", maxsplit=1)
+        manifest = json.loads(header)
+        manifest["metadata"]["redacted_rows"] = 0
+        with closing(sqlite3.connect(destination)) as db, db:
+            db.execute("UPDATE archive_manifest SET metadata=?", (encode(manifest["metadata"]),))
+            db.execute("UPDATE archive_events SET payload=?, redacted=0 WHERE type='AntigravityPreToolUse'", (
+                encode({"toolCall": {"name": "mcp__agent_learning__task_update", "args": {"scope": {"opaque": "legacy scope"}}}}),
+            ))
+        records = destination.read_bytes()
+        manifest.update(database_bytes=len(records), sha256=hashlib.sha256(records).hexdigest())
+        self.archive.write_bytes(gzip.compress(encode(manifest).encode() + b"\n" + records))
+        self.assertEqual("verified", verify_project_archive(self.archive)["status"])
+        self.assertEqual("restored", restore_project_archive(self.archive, self.root / "legacy-recovered.sqlite3")["status"])
+        with self.assertRaisesRegex(ContractError, "export it again before sharing"):
+            verify_project_archive(self.archive, require_private_projection=True)
+
+    def test_restore_rejects_existing_sqlite_companions(self):
+        self.export()
+        destination = self.root / "evidence.sqlite3"
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                companion = destination.with_name(destination.name + suffix)
+                companion.write_bytes(b"keep user data")
+                with self.assertRaises(ContractError):
+                    restore_project_archive(self.archive, destination)
+                self.assertEqual(b"keep user data", companion.read_bytes())
+                self.assertFalse(destination.exists())
+                companion.unlink()
 
     def test_rejects_corruption_and_does_not_publish_partial_restore(self):
         self.export()

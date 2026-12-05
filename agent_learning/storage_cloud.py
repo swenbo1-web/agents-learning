@@ -203,7 +203,8 @@ def unseal_archive(source, destination, identity_file, *, verify=None):
     return _transform(source, destination, identity=_identity_bytes(identity_file), verify=verify)
 
 
-def _signed_target(url):
+def validate_upload_url(url):
+    """Check the authorized upload URL and preserve the signed path/query exactly."""
     if (not isinstance(url, str) or not 0 < len(url) <= 8192 or not url.isascii() or "\\" in url
             or any(ord(character) <= 32 or ord(character) == 127 for character in url)):
         raise ContractError("storage upload requires a signed HTTPS URL")
@@ -278,7 +279,7 @@ def upload_archive(source, url, *, confirm, expected_sha256=None):
     """Stream binary age ciphertext once to an explicitly approved TLS target."""
     if confirm is not True:
         raise ContractError("storage upload requires --confirm")
-    target = _signed_target(url)
+    target = validate_upload_url(url)
     if expected_sha256 is not None and (not isinstance(expected_sha256, str)
                                         or not _SHA256.fullmatch(expected_sha256)):
         raise ContractError("storage upload expected checksum must be SHA-256")

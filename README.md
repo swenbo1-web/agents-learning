@@ -1332,14 +1332,14 @@ python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-app
 python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-restore "D:\backups\project-diagnostics.json.gz" --confirm
 ```
 
-**整库快照与项目证据归档。** `backup --compressed` 把共享 SQLite 在线快照压缩到新的 `.gz` 文件，返回原始数据库 SHA-256。`storage-backup-unpack` 可校验并恢复到新的离线 `.sqlite3`。单项目使用 `storage-project-export`，产物附带项目身份、记录数量、原事件顺序和校验信息。`storage-project-verify` 校验归档，`storage-project-restore` 恢复为独立的只读证据用途数据库。任务权限、会话凭据和运行租约由宿主另行建立。
+**整库快照与项目证据归档。** `backup --compressed` 固定共享 SQLite 的读取快照，允许其他连接继续提交，再将快照压缩到新的 `.gz` 文件并返回原始数据库 SHA-256。`storage-backup-unpack` 可校验并恢复到新的离线 `.sqlite3`。单项目使用 `storage-project-export`，产物附带项目身份、记录数量、原事件顺序和校验信息。`storage-project-verify` 校验归档，`storage-project-restore` 恢复为独立的只读证据用途数据库。恢复目标须使用尚无同名 SQLite 日志（`-wal`、`-shm`、`-journal`）的新路径。任务权限、会话凭据和运行租约由宿主另行建立。
 
 ```powershell
 python -B scripts/learning.py --workspace "$learningProject" storage-project-export "D:\backups\project-evidence.gz"
 python -B scripts/learning.py storage-project-restore "D:\backups\project-evidence.gz" "D:\backups\project-evidence.sqlite3"
 ```
 
-**可选云备份。** 使用本机 `age` 工具和接收方公钥执行 `storage-project-seal`，把加密文件放入私有存储。也可将授权的 HTTPS PUT 地址放在 `ALP_STORAGE_UPLOAD_URL`，通过 `storage-project-upload SOURCE DEST --recipient PUBLIC_KEY --confirm` 在校验和加密后发送一次。结果未知时保留本地加密文件供对账。取回后用 `storage-project-unseal SOURCE DEST --identity KEY_FILE` 解密并校验，再恢复离线 SQLite。
+**可选云备份。** 使用本机 `age` 工具和接收方公钥执行 `storage-project-seal`，把加密文件放入私有存储。也可将授权的 HTTPS PUT 地址放在 `ALP_STORAGE_UPLOAD_URL`，通过 `storage-project-upload SOURCE DEST --recipient PUBLIC_KEY --confirm` 在校验和加密后发送一次。加密前会检查私有工具回调的脱敏结果，仍含这些原始字段的旧归档需要重新导出。结果未知时保留本地加密文件供对账。取回后用 `storage-project-unseal SOURCE DEST --identity KEY_FILE` 解密并校验，再恢复离线 SQLite。
 
 使用正式知识后发现反例，可在 `case_feedback` 中关联 `knowledge_id`，形成待审问题；反馈本身不直接撤销知识。
 

@@ -157,8 +157,8 @@ def _archive_body(project, cutoff, plan_id, rows):
 def _publish_archive(path, project, cutoff, plan_id, rows):
     raw = _archive_body(project, cutoff, plan_id, rows)
     _decode_archive(raw)  # Verify that the current batch really can be restored.
-    if path.exists() or not path.parent.is_dir():
-        raise ContractError("diagnostic archive requires a new file in an existing directory")
+    if not path.parent.is_dir():
+        raise ContractError("diagnostic archive requires an existing directory")
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".diagnostics-", delete=False) as stream:
@@ -172,12 +172,6 @@ def _publish_archive(path, project, cutoff, plan_id, rows):
             raise ContractError("written diagnostic archive failed its checksum")
         # A hard link publishes the flushed file atomically and never overwrites.
         os.link(temporary, path)
-        if hasattr(os, "O_DIRECTORY"):
-            descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
         return verified
     finally:
         if temporary is not None:
@@ -226,12 +220,15 @@ def cleanup_diagnostics(home, workspace, archive, *, retain_days, cutoff, expect
     if not rows:
         return _result("nothing_to_clean", project, expected_plan_id, 0, None)
 
-    # A failed commit can leave the verified archive published. Retrying the
-    # same plan may reuse it, but never overwrite or accept a different batch.
-    if path.exists():
+    # A concurrent publisher or failed commit can leave an exact archive to reuse.
+    expected_checksum = None
+    if not path.exists():
+        try:
+            expected_checksum = _publish_archive(path, project, cutoff, expected_plan_id, rows)
+        except FileExistsError:
+            pass  # Another publisher won creation. Verify its file below.
+    if expected_checksum is None:
         expected_checksum = sha256(_archive_body(project, cutoff, expected_plan_id, rows)).hexdigest()
-    else:
-        expected_checksum = _publish_archive(path, project, cutoff, expected_plan_id, rows)
     identity = _file_identity(path)
     try:
         _, checksum = _read_archive(path)
@@ -239,9 +236,22 @@ def cleanup_diagnostics(home, workspace, archive, *, retain_days, cutoff, expect
         raise ContractError("existing diagnostic archive does not match the cleanup batch") from exc
     if checksum != expected_checksum or _file_identity(path) != identity:
         raise ContractError("existing diagnostic archive does not match the cleanup batch")
+    if hasattr(os, "O_DIRECTORY"):
+        # Each caller can commit once the verified archive's directory entry is durable.
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
     with _write_project(home, workspace, host, host_instance) as (db, current_project):
-        if (current_project != project or cleanup_batch(db, project, cutoff) != rows
-                or _receipt(db, project, expected_plan_id) is not None or _file_identity(path) != identity):
+        if current_project != project or _file_identity(path) != identity:
+            raise ContractError("cleanup preview changed; archive retained and no rows retired")
+        receipt = _receipt(db, project, expected_plan_id)
+        if receipt is not None:
+            if receipt[0] != checksum:
+                raise ContractError("diagnostic archive does not match the cleanup receipt")
+            return _result("already_" + receipt[1], project, expected_plan_id, len(rows), path)
+        if cleanup_batch(db, project, cutoff) != rows:
             raise ContractError("cleanup preview changed; archive retained and no rows retired")
         _install_ledger(db)
         db.execute(f"INSERT INTO {_BATCHES} VALUES(?,?,?,'cleaned')", (project, expected_plan_id, checksum))

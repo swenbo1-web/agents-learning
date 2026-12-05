@@ -393,8 +393,13 @@ def main():
         if (accepts_context and "context_handle" not in tool_args
                 and isinstance(native_session, str) and native_session.strip()):
             conversation = runtime.host_conversation(native_session.strip())
-            access = runtime.register_context(project, conversation, agent_id=agent_id)
-            tool_args = {**tool_args, "context_handle": access["context_handle"]}
+            handle = None
+            if tool_name == "session_context":
+                handle = runtime.registered_context_handle(project, conversation, agent_id, expected_epoch=server.epoch)
+            if handle is None:
+                access = runtime.register_context(project, conversation, agent_id=agent_id, expected_epoch=server.epoch)
+                handle = access["context_handle"]
+            tool_args = {**tool_args, "context_handle": handle}
         result = server.call(tool_name, tool_args)
         _emit({"ok": True, "result": result})
     except Exception as exc:
