@@ -394,7 +394,8 @@ def main():
                 and isinstance(native_session, str) and native_session.strip()):
             conversation = runtime.host_conversation(native_session.strip())
             handle = None
-            if tool_name == "session_context":
+            if tool_name in {"session_context", "knowledge_search", "knowledge_read"}:
+                # Resolve identity without a write; the tool still records any exposure itself.
                 handle = runtime.registered_context_handle(project, conversation, agent_id, expected_epoch=server.epoch)
             if handle is None:
                 access = runtime.register_context(project, conversation, agent_id=agent_id, expected_epoch=server.epoch)

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from agent_learning import candidate_references as references
 from agent_learning.antigravity import AntigravityAdapter
 from agent_learning.runtime import ContractError, Runtime, encode
 from agent_learning.storage_project_archive import FORMAT, export_project_archive, restore_project_archive, verify_project_archive
@@ -50,6 +51,114 @@ class ProjectArchiveTests(unittest.TestCase):
     def event(self, project, kind, payload):
         event, _ = self.runtime._event(project, "sample", kind, payload)
         return event
+
+    def reported_counterexample(self, project, tag):
+        runtime = self.runtime
+        source, reader = tag + "-source", tag + "-reader"
+        source_task = runtime.task_update(project, source, "Record a local calibration observation")
+        event, _ = runtime._event(project, source, "Stop", {"last_assistant_message": "Verify fixture pressure."},
+            task_id=source_task["id"], task_revision=source_task["revision"], outcome="reported")
+        problem = runtime.feedback(project, source, "Observed fixture pressure", "operation", event_refs=[event["id"]])
+        candidate = runtime.submit_candidate(project, problem_id=problem["id"], problem_revision=problem["revision"],
+            title="Fixture pressure " + tag, content="Compare the pressure only after calibration",
+            category="operation", applicability="This fixture only", limitations="Reported observation",
+            evidence_refs=[event["id"]], validation_level="reported")
+        policy = references.policy(runtime, project)
+        if not policy["enabled"]:
+            references.configure(runtime, project, True, policy["version"])
+        task = runtime.task_update(project, reader, "Independently check fixture pressure")
+        handle = runtime.register_context(project, reader)["context_handle"]
+        identity = candidate["candidate_id"]
+        version = references.assess(runtime, project, identity)["reference_version"]
+        references.read(runtime, project, handle, identity, version)
+        result = references.feedback(runtime, project, handle, identity, version,
+            summary="Independent fixture reading contradicts the observation", idempotency_key="archive-test-" + tag,
+            expected_task_id=task["id"], expected_task_revision=task["revision"])
+        self.assertNotEqual(result["problem_id"], problem["id"])
+        self.assertEqual(references.assess(runtime, project, identity)["reason"], "candidate_disputed")
+        return result
+
+    def replace_archive_db(self, manifest, database):
+        raw = database.read_bytes()
+        manifest.update(database_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        self.archive.write_bytes(gzip.compress(encode(manifest).encode() + b"\n" + raw))
+
+    def test_reference_feedback_keeps_exact_versions_states_and_same_project_case_links(self):
+        local = self.reported_counterexample(self.project, "unresolved")
+        resolved = self.reported_counterexample(self.project, "resolved")
+        foreign = self.reported_counterexample(self.other_project, "foreign")
+        feedback_state = references.feedback_state(self.runtime, self.project, resolved["candidate_id"])
+        references.resolve_feedback(self.runtime, self.project, resolved["candidate_id"], feedback_state["version"],
+                                    "Rechecked the separate fixture evidence")
+        # Corrupt bridge rows may point to a real candidate or case in another project.
+        self.runtime.db.executemany("INSERT INTO candidate_reference_feedback VALUES(?,?,?,?,?,?,?)", (
+            (self.project, local["candidate_id"], local["reference_version"], foreign["problem_id"],
+             "unresolved", "foreign case", 0),
+            (self.project, foreign["candidate_id"], foreign["reference_version"], local["problem_id"],
+             "unresolved", "foreign candidate", 0),
+        ))
+        before = self.runtime.db.total_changes
+        exported = self.export()
+        self.assertEqual(exported["counts"]["candidate_reference_feedback"], 2)
+        database = self.root / "candidate-evidence.sqlite3"
+        restore_project_archive(self.archive, database)
+        with closing(sqlite3.connect(database)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT f.candidate_id,f.reference_version,f.problem_id,f.state,c.status "
+                "FROM archive_candidate_reference_feedback f JOIN archive_candidates c "
+                "ON c.project=f.project AND c.id=f.candidate_id JOIN archive_problems p "
+                "ON p.project=f.project AND p.id=f.problem_id ORDER BY f.state").fetchall(), [
+                    (item["candidate_id"], item["reference_version"], item["problem_id"], state, "candidate")
+                    for item, state in ((resolved, "resolved"), (local, "unresolved"))
+                ])
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='archive_candidate_reference_receipts'").fetchone())
+        header, _ = gzip.decompress(self.archive.read_bytes()).split(b"\n", 1)
+        manifest = json.loads(header)
+        verified = database.read_bytes()
+        for column, value in (("problem_id", "missing-case"), ("reference_version", "x" * 64), ("state", "unknown")):
+            with self.subTest(column=column):
+                database.write_bytes(verified)
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute(f"UPDATE archive_candidate_reference_feedback SET {column}=? WHERE state='unresolved'", (value,))
+                self.replace_archive_db(manifest, database)
+                with self.assertRaisesRegex(ContractError, "invalid candidate feedback"):
+                    verify_project_archive(self.archive)
+        database.write_bytes(verified)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE archive_candidate_reference_feedback SET summary=? WHERE state='unresolved'",
+                       (encode({"context_handle": "c" * 32}),))
+        self.replace_archive_db(manifest, database)
+        self.assertEqual(verify_project_archive(self.archive)["status"], "verified")
+        with self.assertRaisesRegex(ContractError, "exposed context handle"):
+            verify_project_archive(self.archive, require_private_projection=True)
+        self.assertEqual(self.runtime.db.total_changes, before)
+
+    def test_previous_archive_format_remains_readable_and_rejects_format_schema_mismatch(self):
+        self.export()
+        header, raw = gzip.decompress(self.archive.read_bytes()).split(b"\n", 1)
+        manifest = json.loads(header)
+        database = self.root / "previous-format.sqlite3"
+        database.write_bytes(raw)
+        manifest["metadata"]["format"] = "agent-learning-project-archive-v1"
+        del manifest["metadata"]["counts"]["candidate_reference_feedback"]
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DROP TABLE archive_candidate_reference_feedback")
+            db.execute("PRAGMA user_version=1")
+            db.execute("UPDATE archive_manifest SET metadata=?", (encode(manifest["metadata"]),))
+        self.replace_archive_db(manifest, database)
+        self.assertEqual(verify_project_archive(self.archive, require_private_projection=True)["format"],
+                         "agent-learning-project-archive-v1")
+        output = self.root / "recovered-v1.sqlite3"
+        self.assertEqual(restore_project_archive(self.archive, output)["status"], "restored")
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("PRAGMA user_version=2")
+        self.replace_archive_db(manifest, database)
+        with self.assertRaisesRegex(ContractError, "SQLite structure"):
+            verify_project_archive(self.archive)
+        manifest["metadata"]["format"] = ["invalid"]
+        self.replace_archive_db(manifest, database)
+        with self.assertRaisesRegex(ContractError, "invalid manifest"):
+            verify_project_archive(self.archive)
 
     def test_round_trip_preserves_provenance_and_excludes_other_projects_and_authority(self):
         runtime_db = self.runtime.db

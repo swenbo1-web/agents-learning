@@ -128,6 +128,14 @@ class DSHKnowledgeBusy1455Tests(unittest.TestCase):
         self.assertEqual(server.call.call_count, 1)
         runtime.close.assert_called_once()
 
+    def test_native_mutation_keeps_the_registration_transaction(self):
+        payload = self.payload("task_update")
+        payload.update(session_id="native-reader", args={"goal": "synthetic"})
+        _, runtime, server, _ = self.run_main(payload)
+        runtime.registered_context_handle.assert_not_called()
+        runtime.register_context.assert_called_once_with(
+            "synthetic-project", runtime.host_conversation.return_value, agent_id=None, expected_epoch=server.epoch)
+
     def test_release_verification_failure_still_stops_before_runtime_creation(self):
         payload = self.payload("knowledge_search")
         output = io.StringIO()
@@ -140,10 +148,10 @@ class DSHKnowledgeBusy1455Tests(unittest.TestCase):
             {"ok": False, "error": "release verification failed: synthetic manifest failure"})
         constructor.assert_not_called()
 
-    def test_read_survives_writer_lock_while_a_first_binding_waits(self):
+    def test_native_knowledge_reuses_verified_context_without_skipping_receipts(self):
         with tempfile.TemporaryDirectory(prefix="alp-dsh-knowledge-busy1455-") as directory:
             base = Path(directory)
-            for name in ("workspace", "home", "tmp", "runtime-releases", "codex-home"):
+            for name in ("workspace", "other", "home", "tmp", "runtime-releases", "codex-home"):
                 (base / name).mkdir()
             home, workspace = base / "home", base / "workspace"
             config = home / "config.json"
@@ -154,11 +162,26 @@ class DSHKnowledgeBusy1455Tests(unittest.TestCase):
             env.update({key: str(base / "tmp") for key in ("TMP", "TEMP", "TMPDIR")})
             with closing(Runtime(home, config={}, host="dsh")) as runtime:
                 project = runtime.project(workspace)
-                handle = runtime.register_context(project, runtime.host_conversation("synthetic-dsh-busy"))["context_handle"]
+                self.assertNotEqual(runtime.project(base / "other"), project)
+                native_session = "synthetic-dsh-busy"
+                conversation = runtime.host_conversation(native_session)
+                first = runtime.register_context(project, conversation)
+                source = runtime.host_conversation("synthetic-source")
+                phrase = "quartz toolchain recovery"
+                problem = runtime.feedback(project, source, phrase, category="project")
+                packet = runtime.review_packet(project, problem["id"])
+                candidate = runtime.submit_candidate(project, problem_id=problem["id"],
+                    problem_revision=packet["problem"]["revision"], title=phrase, content="Verify the toolchain first.",
+                    category="project", knowledge_kind="fact", applicability="This project only.",
+                    limitations="A source report.", evidence_refs=[event["id"] for event in packet["events"]],
+                    validation_level="reported")
+                item = runtime.publish(project, candidate["candidate_id"])
                 payload = {"workspace": str(workspace), "home": str(home), "tool": "knowledge_search",
-                    "args": {"query": "missing_synthetic_1455", "context_handle": handle}}
-                first_binding = {**payload, "session_id": "new-synthetic-dsh-busy",
-                                 "args": {"query": payload["args"]["query"]}}
+                           "session_id": native_session, "args": {"query": "missing_synthetic_1455"}}
+                first_binding = {**payload, "session_id": "new-synthetic-dsh-busy"}
+                hit = {**payload, "args": {"query": phrase}}
+                body = {**payload, "tool": "knowledge_read", "args": {"knowledge_id": item["knowledge_id"]}}
+                stale_page = {**body, "args": {**body["args"], "expected_revision": item["revision"] + 1}}
 
                 def invoke(request):
                     result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ENTRY)],
@@ -170,17 +193,44 @@ class DSHKnowledgeBusy1455Tests(unittest.TestCase):
                 with closing(sqlite3.connect(home / "runtime.sqlite3", timeout=1.5, isolation_level=None)) as writer:
                     writer.execute("BEGIN IMMEDIATE")
                     try:
-                        read = invoke(payload)
-                        self.assertTrue(read["ok"], read)
-                        self.assertEqual(read["result"]["items"], [])
-                        busy = invoke(first_binding)
+                        empty = invoke(payload)
+                        self.assertTrue(empty["ok"], empty)
+                        self.assertEqual(empty["result"]["items"], [])
+                        self.assert_busy(invoke(first_binding), "knowledge_search", busy_error())
+                        foreign = invoke({**payload, "workspace": str(base / "other")})
+                        self.assertFalse(foreign["ok"], foreign)
+                        self.assertIn("bound to a different workspace", foreign["error"])
+                        stale = invoke(stale_page)
+                        self.assertFalse(stale["ok"], stale)
+                        self.assertIn("knowledge revision changed", stale["error"])
+                        self.assert_busy(invoke(hit), "knowledge_search", busy_error())
+                        self.assert_busy(invoke(body), "knowledge_read", busy_error())
+                        self.assertEqual(runtime.db.execute("SELECT COUNT(*) FROM context_exposures").fetchone()[0], 0)
                     finally:
                         writer.execute("ROLLBACK")
-                self.assert_busy(busy, "knowledge_search", busy_error())
-                retry = invoke(first_binding)
-                self.assertTrue(retry["ok"], retry)
-                self.assertEqual(retry["result"]["items"], [])
-                self.assertEqual(runtime.db.execute("SELECT COUNT(*) FROM context_exposures").fetchone()[0], 0)
+
+                    retry = invoke(first_binding)
+                    self.assertTrue(retry["ok"], retry)
+                    self.assertEqual(retry["result"]["items"], [])
+                    self.assertIsNotNone(runtime.registered_context_handle(project,
+                        runtime.host_conversation(first_binding["session_id"])))
+                    self.assertEqual(invoke(hit)["result"]["items"][0]["knowledge_id"], item["knowledge_id"])
+                    self.assertEqual(invoke(body)["result"]["content"], "Verify the toolchain first.")
+                    exposure = runtime.db.execute("SELECT conversation,knowledge_id,revision FROM context_exposures"
+                                                  " WHERE project=?", (project,)).fetchone()
+                    self.assertEqual(tuple(exposure), (conversation, item["knowledge_id"], item["revision"]))
+
+                    runtime.scope_account_changed()
+                    writer.execute("BEGIN IMMEDIATE")
+                    try:
+                        self.assert_busy(invoke(payload), "knowledge_search", busy_error())
+                        old = invoke({**payload, "args": {**payload["args"], "context_handle": first["context_handle"]}})
+                        self.assertFalse(old["ok"], old)
+                        self.assertIn("context handle expired", old["error"])
+                    finally:
+                        writer.execute("ROLLBACK")
+                    self.assertTrue(invoke(payload)["ok"])
+                    self.assertNotEqual(runtime.registered_context_handle(project, conversation), first["context_handle"])
 
 
 if __name__ == "__main__":

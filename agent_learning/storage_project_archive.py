@@ -20,7 +20,8 @@ from .storage_paths import require_no_sqlite_companions
 from .workspace_links import open_workspace_link_view, workspace_project
 
 
-FORMAT = "agent-learning-project-archive-v1"
+FORMAT = "agent-learning-project-archive-v2"
+_ARCHIVE_VERSIONS = {"agent-learning-project-archive-v1": 1, FORMAT: 2}
 _APPLICATION_ID = 0x414C5041
 _SOURCE_SCHEMA = 25
 _MAX_HEADER = 32768
@@ -59,13 +60,16 @@ _TABLE_COLUMNS = {
     "history_units": "project id material_id unit_index body problem_id",
     "candidate_reference_lineage": "project event_id candidate_id reference_version relation created",
 }
-_TABLES = {name: tuple(columns.split()) for name, columns in _TABLE_COLUMNS.items()}
+_V1_TABLES = {name: tuple(columns.split()) for name, columns in _TABLE_COLUMNS.items()}
+_ARCHIVE_TABLES = {1: _V1_TABLES, 2: {**_V1_TABLES, "candidate_reference_feedback": (
+    "project", "candidate_id", "reference_version", "problem_id", "state", "summary", "created")}}
 _META = "CREATE TABLE archive_manifest (metadata TEXT NOT NULL)"
 _JSON_FIELDS = frozenset({"payload", "body", "before_state", "after_state", "input", "response",
                           "disposition_receipt", "evidence_refs", "omitted_sources"})
 _TEXT_FIELDS = frozenset({"goal", "summary", "reason", "actor", "disposition_reason"})
 _HANDLE = re.compile(
-    r"(?i)(\b(?:parent[_-]?)?context[_-]?handle(?:\s+|\s*[:=]\s*)[\"']?)[a-f0-9]{24,128}\b"
+    r"(?i)(\b(?:parent[_-]?)?context[_-]?handle"
+    r"(?:(?:\\{0,8}[\"'])?\s*[:=]\s*|\s+)(?:\\{0,8}[\"'])?)[a-f0-9]{24,128}\b"
 )
 _PRIVATE_KEYS = frozenset({
     "contextaccess", "contexthandle", "parentcontexthandle", "trajectorytoken", "capability", "panelcapability",
@@ -95,9 +99,9 @@ def _archive_ddl(name, columns):
     return f"CREATE TABLE archive_{name} (archive_sequence INTEGER PRIMARY KEY, redacted INTEGER NOT NULL, {definitions})"
 
 
-def _archive_schema():
+def _archive_schema(version):
     return {"archive_manifest": _META, **{
-        f"archive_{name}": _archive_ddl(name, columns) for name, columns in _TABLES.items()
+        f"archive_{name}": _archive_ddl(name, columns) for name, columns in _ARCHIVE_TABLES[version].items()
     }}
 
 
@@ -228,6 +232,10 @@ def _records(db, project, table, columns):
                                        "WHERE event.project=source.project AND event.id=source.event_id) "
                                        "AND EXISTS (SELECT 1 FROM candidates item "
                                        "WHERE item.project=source.project AND item.id=source.candidate_id)",
+        "candidate_reference_feedback": " AND EXISTS (SELECT 1 FROM candidates item "
+                                        "WHERE item.project=source.project AND item.id=source.candidate_id) "
+                                        "AND EXISTS (SELECT 1 FROM problems item "
+                                        "WHERE item.project=source.project AND item.id=source.problem_id)",
     }
     index = " INDEXED BY events_scope" if table == "events" else ""
     return db.execute(f"SELECT source.rowid, {fields} FROM {table} source{index} "
@@ -247,14 +255,15 @@ def _snapshot(home, workspace, path, host, host_instance):
         metadata = {"format": FORMAT, "archive_id": uuid.uuid4().hex, "project_id": project,
                     "source_schema": version, "created": time.time(), "read_only_evidence": True,
                     "counts": {}, "redacted_rows": 0}
+        archive_version = _ARCHIVE_VERSIONS[FORMAT]
         with closing(sqlite3.connect(path)) as archive:
             archive.execute(f"PRAGMA application_id={_APPLICATION_ID}")
-            archive.execute("PRAGMA user_version=1")
+            archive.execute(f"PRAGMA user_version={archive_version}")
             page_size = archive.execute("PRAGMA page_size").fetchone()[0]
             archive.execute("BEGIN")
-            for statement in _archive_schema().values():
+            for statement in _archive_schema(archive_version).values():
                 archive.execute(statement)
-            for table, columns in _TABLES.items():
+            for table, columns in _ARCHIVE_TABLES[archive_version].items():
                 cursor = _records(source.db, project, table, columns)
                 placeholders = ",".join("?" for _ in range(len(columns) + 2))
                 statement = f"INSERT INTO archive_{table} VALUES({placeholders})"
@@ -279,52 +288,74 @@ def _snapshot(home, workspace, path, host, host_instance):
 
 
 def _metadata_ok(data):
+    if not isinstance(data, dict) or not isinstance(data.get("format"), str):
+        return False
+    version = _ARCHIVE_VERSIONS.get(data["format"])
     return (
-        isinstance(data, dict) and
+        version is not None and
         set(data) == {"format", "archive_id", "project_id", "source_schema", "created",
                       "read_only_evidence", "counts", "redacted_rows"} and
-        data["format"] == FORMAT and data["read_only_evidence"] is True and
+        data["read_only_evidence"] is True and
         type(data["source_schema"]) is int and data["source_schema"] == _SOURCE_SCHEMA and
         isinstance(data["archive_id"], str) and bool(_IDENTITY.fullmatch(data["archive_id"])) and
         isinstance(data["project_id"], str) and 1 <= len(data["project_id"]) <= 512 and
         type(data["created"]) in (int, float) and 0 <= data["created"] <= 10 ** 12 and
-        isinstance(data["counts"], dict) and set(data["counts"]) == set(_TABLES) and
+        isinstance(data["counts"], dict) and set(data["counts"]) == _ARCHIVE_TABLES[version].keys() and
         all(type(count) is int and 0 <= count <= _MAX_DATABASE for count in data["counts"].values()) and
         type(data["redacted_rows"]) is int and 0 <= data["redacted_rows"] <= sum(data["counts"].values())
     )
 
 
-def _check_private_projection(db):
-    # Audit known structured private event forms without reprocessing the
-    # archive's ordinary work-history and knowledge bodies before sharing.
+def _check_private_projection(db, version):
+    handle_error = "project archive contains an exposed context handle; export it again before sharing"
+    for table, columns in _ARCHIVE_TABLES[version].items():
+        if table == "events":
+            continue  # The event audit below also checks structured private calls.
+        fields = [column for column in columns if column in _JSON_FIELDS or column in _TEXT_FIELDS]
+        if not fields:
+            continue
+        prefilter = " OR ".join(f"{column} LIKE '%context%handle%'" for column in fields)
+        query = f"SELECT {', '.join(fields)} FROM archive_{table} WHERE {prefilter}"
+        with closing(db.execute(query)) as rows:
+            for row in rows:
+                if any(isinstance(value, str) and _HANDLE.search(value) for value in row):
+                    raise ContractError(handle_error)
+
+    # Audit known structured private event forms and named handles in output.
     placeholders = ",".join("?" for _ in _PRIVATE_EVENTS)
-    rows = db.execute(f"SELECT type,payload FROM archive_events WHERE type IN ({placeholders}) "
-                      "OR instr(payload, '\"tool_name\"') OR instr(payload, '\"toolCall\"')", tuple(_PRIVATE_EVENTS))
-    for event_kind, payload in rows:
-        if event_kind in _PRIVATE_EVENTS:
-            projected = _archived_value("payload", payload, event_kind) if isinstance(payload, str) else "{}"
-            matches = projected == payload
-        else:
-            try:
-                original = json.loads(payload)
-            except (ValueError, OverflowError, RecursionError, TypeError):
-                continue
-            if not isinstance(original, dict):
-                continue
-            projected = original.copy()
-            _project_tool_evidence(projected)
-            matches = projected == original
-        if not matches:
-            raise ContractError("project archive contains unprojected private tool evidence; export it again before sharing")
+    query = (f"SELECT type,payload FROM archive_events WHERE type IN ({placeholders}) "
+             "OR instr(payload, '\"tool_name\"') OR instr(payload, '\"toolCall\"') OR payload LIKE '%context%handle%'")
+    # Finalize the statement even when the first row is rejected. Otherwise
+    # Windows can retain a lock on the temporary SQLite file during cleanup.
+    with closing(db.execute(query, tuple(_PRIVATE_EVENTS))) as rows:
+        for event_kind, payload in rows:
+            if isinstance(payload, str) and _HANDLE.search(payload):
+                raise ContractError(handle_error)
+            if event_kind in _PRIVATE_EVENTS:
+                projected = _archived_value("payload", payload, event_kind) if isinstance(payload, str) else "{}"
+                matches = projected == payload
+            else:
+                try:
+                    original = json.loads(payload)
+                except (ValueError, OverflowError, RecursionError, TypeError):
+                    continue
+                if not isinstance(original, dict):
+                    continue
+                projected = original.copy()
+                _project_tool_evidence(projected)
+                matches = projected == original
+            if not matches:
+                raise ContractError("project archive contains unprojected private tool evidence; export it again before sharing")
 
 
 def _check_sqlite(path, metadata, *, require_private_projection=False):
+    version = _ARCHIVE_VERSIONS[metadata["format"]]
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
         if (db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID or
-                db.execute("PRAGMA user_version").fetchone()[0] != 1 or
-                dict(db.execute("SELECT name,sql FROM sqlite_schema")) != _archive_schema() or
+                db.execute("PRAGMA user_version").fetchone()[0] != version or
+                dict(db.execute("SELECT name,sql FROM sqlite_schema")) != _archive_schema(version) or
                 db.execute("SELECT metadata FROM archive_manifest LIMIT 2").fetchall() != [(encode(metadata),)] or
                 db.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]):
             raise ContractError("project archive SQLite structure did not verify")
@@ -339,8 +370,18 @@ def _check_sqlite(path, metadata, *, require_private_projection=False):
             redacted += masked
         if redacted != metadata["redacted_rows"]:
             raise ContractError("project archive redaction counts did not verify")
+        if metadata["counts"].get("candidate_reference_feedback"):
+            query = ("SELECT 1 FROM archive_candidate_reference_feedback f "
+                     "LEFT JOIN archive_candidates c ON c.project=f.project AND c.id=f.candidate_id "
+                     "LEFT JOIN archive_problems p ON p.project=f.project AND p.id=f.problem_id "
+                     "WHERE c.id IS NULL OR p.id IS NULL OR f.state IS NULL OR f.state NOT IN ('resolved','unresolved') "
+                     "OR typeof(f.reference_version) <> 'text' OR length(f.reference_version) <> 64 "
+                     "OR f.reference_version GLOB '*[^0-9a-f]*' OR typeof(f.summary) <> 'text' LIMIT 1")
+            with closing(db.execute(query)) as invalid_feedback:
+                if invalid_feedback.fetchone():
+                    raise ContractError("project archive contains invalid candidate feedback links, version, or state")
         if require_private_projection:
-            _check_private_projection(db)
+            _check_private_projection(db, version)
 
 
 def _checksum(path):
