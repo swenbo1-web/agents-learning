@@ -115,7 +115,14 @@ class ProjectArchiveTests(unittest.TestCase):
         header, _ = gzip.decompress(self.archive.read_bytes()).split(b"\n", 1)
         manifest = json.loads(header)
         verified = database.read_bytes()
-        for column, value in (("problem_id", "missing-case"), ("reference_version", "x" * 64), ("state", "unknown")):
+        invalid_fields = (
+            ("problem_id", "missing-case"), ("state", "unknown"), ("state", None),
+            ("reference_version", "x" * 64), ("reference_version", "a" * 64 + "\x00suffix"),
+            ("reference_version", "a" * 62 + "\x00b"),
+            ("created", None), ("created", "not a timestamp"), ("created", float("inf")),
+            ("created", -1), ("created", 10 ** 12 + 1),
+        )
+        for column, value in invalid_fields:
             with self.subTest(column=column):
                 database.write_bytes(verified)
                 with closing(sqlite3.connect(database)) as db, db:
@@ -132,6 +139,45 @@ class ProjectArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "exposed context handle"):
             verify_project_archive(self.archive, require_private_projection=True)
         self.assertEqual(self.runtime.db.total_changes, before)
+
+    def test_distinct_cases_at_one_version_verify_but_duplicate_feedback_keys_fail(self):
+        local = self.reported_counterexample(self.project, "shared-version")
+        independent = self.runtime.feedback(self.project, "another-reader", "Independent repeat of the concern")
+        self.runtime.db.execute("INSERT INTO candidate_reference_feedback VALUES(?,?,?,?,?,?,?)", (
+            self.project, local["candidate_id"], local["reference_version"], independent["id"],
+            "unresolved", "Independent same-version case", 1,
+        ))
+        exported = self.export()
+        self.assertEqual(exported["counts"]["candidate_reference_feedback"], 2)
+        self.assertEqual(verify_project_archive(self.archive)["status"], "verified")
+        database = self.root / "same-version-evidence.sqlite3"
+        restore_project_archive(self.archive, database)
+        verified = database.read_bytes()
+        header, _ = gzip.decompress(self.archive.read_bytes()).split(b"\n", 1)
+        with closing(sqlite3.connect(database)) as db:
+            self.assertCountEqual(db.execute("SELECT problem_id FROM archive_candidate_reference_feedback").fetchall(),
+                                  [(local["problem_id"],), (independent["id"],)])
+
+        for state in ("unresolved", "resolved"):
+            with self.subTest(state=state):
+                database.write_bytes(verified)
+                manifest = json.loads(header)
+                manifest["metadata"]["counts"]["candidate_reference_feedback"] = 3
+                table = "archive_candidate_reference_feedback"
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute(f"INSERT INTO {table} (redacted,project,candidate_id,reference_version,problem_id,state,"
+                               f"summary,created) SELECT redacted,project,candidate_id,reference_version,problem_id,?,"
+                               f"summary,created FROM {table} WHERE problem_id=?", (state, local["problem_id"]))
+                    manifest["metadata"]["redacted_rows"] += db.execute(
+                        f"SELECT redacted FROM {table} ORDER BY archive_sequence DESC LIMIT 1").fetchone()[0]
+                    db.execute("UPDATE archive_manifest SET metadata=?", (encode(manifest["metadata"]),))
+                self.replace_archive_db(manifest, database)
+                with self.assertRaisesRegex(ContractError, "duplicate candidate feedback keys"):
+                    verify_project_archive(self.archive)
+                target = self.root / f"duplicate-{state}.sqlite3"
+                with self.assertRaisesRegex(ContractError, "duplicate candidate feedback keys"):
+                    restore_project_archive(self.archive, target)
+                self.assertFalse(target.exists())
 
     def test_previous_archive_format_remains_readable_and_rejects_format_schema_mismatch(self):
         self.export()

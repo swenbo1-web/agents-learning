@@ -14,6 +14,7 @@ import time
 import uuid
 import zlib
 
+from .context_handle_redaction import has_context_handle_text, redact_context_handle_text
 from .host_sessions import host_scope_key
 from .runtime import ContractError, clean, encode
 from .storage_paths import require_no_sqlite_companions
@@ -67,12 +68,11 @@ _META = "CREATE TABLE archive_manifest (metadata TEXT NOT NULL)"
 _JSON_FIELDS = frozenset({"payload", "body", "before_state", "after_state", "input", "response",
                           "disposition_receipt", "evidence_refs", "omitted_sources"})
 _TEXT_FIELDS = frozenset({"goal", "summary", "reason", "actor", "disposition_reason"})
-_HANDLE = re.compile(
-    r"(?i)(\b(?:parent[_-]?)?context[_-]?handle"
-    r"(?:(?:\\{0,8}[\"'])?\s*[:=]\s*|\s+)(?:\\{0,8}[\"'])?)[a-f0-9]{24,128}\b"
-)
+_HANDLE_TOKEN = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
+_CLIP_MARKER = "...[truncated]..."
 _PRIVATE_KEYS = frozenset({
     "contextaccess", "contexthandle", "parentcontexthandle", "trajectorytoken", "capability", "panelcapability",
+    "alpcontexthandle", "alpparentcontexthandle",
     "approvalpolicy", "permissionscoperoots", "executionrules", "executionpolicy", "executionpolicies",
     "assignmentpermissions", "assignmentscope", "modelsettings", "modelconfig", "providerconfig",
     "adminsettings", "adminpolicy", "personalconfig", "hostsettings", "executorconfig", "leasedetails",
@@ -136,14 +136,24 @@ def _publish(path, target):
         raise ContractError("archive destination already exists") from exc
 
 
-def _mask_private(value):
+def _archive_text(text, known_handles=()):
+    text = redact_context_handle_text(text, known_handles=known_handles)
+    if _CLIP_MARKER in text:
+        # Evidence clipping can retain the whole value while losing its label.
+        # Redact complete handle-shaped values only in those partial fragments.
+        return _HANDLE_TOKEN.sub("[REDACTED]", text)
+    return text
+
+
+def _mask_private(value, known_handles=()):
     if isinstance(value, dict):
-        return {key: "[REDACTED]" if re.sub(r"[^a-z]", "", key.casefold()) in _PRIVATE_KEYS else _mask_private(item)
+        return {key: "[REDACTED]" if re.sub(r"[^a-z]", "", key.casefold()) in _PRIVATE_KEYS
+                else _mask_private(item, known_handles)
                 for key, item in value.items()}
     if isinstance(value, list):
-        return [_mask_private(item) for item in value]
+        return [_mask_private(item, known_handles) for item in value]
     if isinstance(value, str):
-        return _HANDLE.sub(r"\1[REDACTED]", value)
+        return _archive_text(value, known_handles)
     return value
 
 
@@ -191,7 +201,7 @@ def _project_tool_evidence(payload):
                                     if isinstance(response, dict) and type(response.get(key)) in (int, bool)}
 
 
-def _archived_value(column, value, event_kind=None):
+def _archived_value(column, value, event_kind=None, *, known_handles=()):
     if not isinstance(value, str):
         return value
     if column in _JSON_FIELDS:
@@ -199,15 +209,15 @@ def _archived_value(column, value, event_kind=None):
         try:
             parsed = json.loads(value)
         except (ValueError, OverflowError, RecursionError):
-            return "{}" if event_fields else _mask_private(clean(value))
-        projected = _mask_private(clean(parsed))
+            return "{}" if event_fields else _mask_private(clean(value), known_handles)
+        projected = _mask_private(clean(parsed), known_handles)
         if event_fields:
             projected = {key: projected[key] for key in event_fields
                          if isinstance(projected, dict) and type(projected.get(key)) in (str, int, bool)}
         elif column == "payload" and event_kind:
             _project_tool_evidence(projected)
         return value if parsed == projected else encode(projected)
-    return _mask_private(clean(value)) if column in _TEXT_FIELDS else value
+    return _mask_private(clean(value), known_handles) if column in _TEXT_FIELDS else value
 
 
 def _records(db, project, table, columns):
@@ -252,6 +262,10 @@ def _snapshot(home, workspace, path, host, host_instance):
         version = source.db.execute("PRAGMA user_version").fetchone()[0]
         if version != _SOURCE_SCHEMA:
             raise ContractError("project archive requires database schema 25")
+        known_handles = {handle.lower() for (handle,) in source.db.execute(
+            "SELECT handle FROM context_access WHERE project=? UNION ALL "
+            "SELECT context_handle FROM assignments WHERE project=?", (project, project))
+            if isinstance(handle, str) and _HANDLE_TOKEN.fullmatch(handle)}
         metadata = {"format": FORMAT, "archive_id": uuid.uuid4().hex, "project_id": project,
                     "source_schema": version, "created": time.time(), "read_only_evidence": True,
                     "counts": {}, "redacted_rows": 0}
@@ -273,7 +287,8 @@ def _snapshot(home, workspace, path, host, host_instance):
                     converted = []
                     for sequence, *original in batch:
                         event_kind = original[event_index] if event_index is not None else None
-                        values = [_archived_value(column, value, event_kind) for column, value in zip(columns, original)]
+                        values = [_archived_value(column, value, event_kind, known_handles=known_handles)
+                                  for column, value in zip(columns, original)]
                         redacted = values != original
                         metadata["redacted_rows"] += int(redacted)
                         converted.append((sequence, int(redacted), *values))
@@ -306,6 +321,21 @@ def _metadata_ok(data):
     )
 
 
+def _exposed_handle(column, value):
+    if not isinstance(value, str):
+        return False
+    if _CLIP_MARKER not in value:
+        return has_context_handle_text(value)
+    if column in _JSON_FIELDS:
+        try:
+            decoded = json.loads(value)
+        except (ValueError, OverflowError, RecursionError):
+            pass
+        else:
+            return _mask_private(decoded) != decoded
+    return _archive_text(value) != value
+
+
 def _check_private_projection(db, version):
     handle_error = "project archive contains an exposed context handle; export it again before sharing"
     for table, columns in _ARCHIVE_TABLES[version].items():
@@ -314,22 +344,24 @@ def _check_private_projection(db, version):
         fields = [column for column in columns if column in _JSON_FIELDS or column in _TEXT_FIELDS]
         if not fields:
             continue
-        prefilter = " OR ".join(f"{column} LIKE '%context%handle%'" for column in fields)
+        # instr checks beyond embedded NULs. LIKE stops at the first NUL.
+        prefilter = " OR ".join(f"instr(lower({column}), 'handle') OR instr({column}, ?)" for column in fields)
         query = f"SELECT {', '.join(fields)} FROM archive_{table} WHERE {prefilter}"
-        with closing(db.execute(query)) as rows:
+        with closing(db.execute(query, (_CLIP_MARKER,) * len(fields))) as rows:
             for row in rows:
-                if any(isinstance(value, str) and _HANDLE.search(value) for value in row):
+                if any(_exposed_handle(column, value) for column, value in zip(fields, row)):
                     raise ContractError(handle_error)
 
     # Audit known structured private event forms and named handles in output.
     placeholders = ",".join("?" for _ in _PRIVATE_EVENTS)
     query = (f"SELECT type,payload FROM archive_events WHERE type IN ({placeholders}) "
-             "OR instr(payload, '\"tool_name\"') OR instr(payload, '\"toolCall\"') OR payload LIKE '%context%handle%'")
+             "OR instr(payload, '\"tool_name\"') OR instr(payload, '\"toolCall\"') "
+             "OR instr(lower(payload), 'handle') OR instr(payload, ?)")
     # Finalize the statement even when the first row is rejected. Otherwise
     # Windows can retain a lock on the temporary SQLite file during cleanup.
-    with closing(db.execute(query, tuple(_PRIVATE_EVENTS))) as rows:
+    with closing(db.execute(query, (*_PRIVATE_EVENTS, _CLIP_MARKER))) as rows:
         for event_kind, payload in rows:
-            if isinstance(payload, str) and _HANDLE.search(payload):
+            if _exposed_handle("payload", payload):
                 raise ContractError(handle_error)
             if event_kind in _PRIVATE_EVENTS:
                 projected = _archived_value("payload", payload, event_kind) if isinstance(payload, str) else "{}"
@@ -376,10 +408,17 @@ def _check_sqlite(path, metadata, *, require_private_projection=False):
                      "LEFT JOIN archive_problems p ON p.project=f.project AND p.id=f.problem_id "
                      "WHERE c.id IS NULL OR p.id IS NULL OR f.state IS NULL OR f.state NOT IN ('resolved','unresolved') "
                      "OR typeof(f.reference_version) <> 'text' OR length(f.reference_version) <> 64 "
-                     "OR f.reference_version GLOB '*[^0-9a-f]*' OR typeof(f.summary) <> 'text' LIMIT 1")
+                     "OR length(CAST(f.reference_version AS BLOB)) <> 64 "
+                     "OR f.reference_version GLOB '*[^0-9a-f]*' OR typeof(f.summary) <> 'text' "
+                     "OR typeof(f.created) NOT IN ('integer','real') OR f.created NOT BETWEEN 0 AND 1e12 LIMIT 1")
             with closing(db.execute(query)) as invalid_feedback:
                 if invalid_feedback.fetchone():
-                    raise ContractError("project archive contains invalid candidate feedback links, version, or state")
+                    raise ContractError("project archive contains invalid candidate feedback links, version, state, or time")
+            duplicate_query = ("SELECT 1 FROM archive_candidate_reference_feedback "
+                               "GROUP BY project,candidate_id,reference_version,problem_id HAVING COUNT(*) > 1 LIMIT 1")
+            with closing(db.execute(duplicate_query)) as duplicate_feedback:
+                if duplicate_feedback.fetchone():
+                    raise ContractError("project archive contains duplicate candidate feedback keys")
         if require_private_projection:
             _check_private_projection(db, version)
 

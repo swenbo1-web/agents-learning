@@ -10,6 +10,7 @@ import sqlite3
 import time
 from .automatic_relevance import has_constraint as _constraint_request
 
+from .context_handle_redaction import context_handle_value_spans
 from .work_files import checkout_key, checkout_root, file_links_from_payload, normalize_file_target, current_file_version
 from .workspace_links import file_workspace_roots
 
@@ -787,19 +788,36 @@ class WorkMemoryMixin:
         visible = text[:maximum]
         total = (len(visible) + size - 1) // size
         visible_digest = digest(visible)
+        # Match the original window before segmentation loses credential labels.
+        # Preserve the old offsets and fingerprints for provenance and replay.
+        spans = context_handle_value_spans(text)
+        span = next(spans, None)
         for index, start in enumerate(range(0, len(visible), size)):
-            payload = {"text": visible[start:start + size], "memory_type": kind,
+            end = min(start + size, len(visible))
+            payload = {"text": visible[start:end], "memory_type": kind,
                        "title": title[:100] + f" [{index + 1}/{total}]", "public_message_id": event["id"],
                        "segment": index, "segments": total, "completion": completion,
                        "capture_coverage": coverage, "message_chars": len(text),
                        "message_truncated": (len(text) > maximum or raw.get("last_assistant_message_truncated") is True
                                              or raw.get("prompt_truncated") is True),
                        "execution_authority": False}
+            parts = []
+            position = start
+            while span is not None and span[0] < end:
+                left, right = span
+                if left >= start:
+                    parts.extend((visible[position:left], "[REDACTED]"))
+                position = min(right, end)
+                if right > end:
+                    break
+                span = next(spans, None)
+            projected_text = "".join(parts) + visible[position:end] if position > start else None
             segment, fresh = self._event(project, event["conversation"], "PublicMessageSegment", payload,
                 event_id=["public-message", event["id"], visible_digest, index], outcome="reported",
                 task_id=event.get("task_id"), task_revision=event.get("task_revision"),
                 task_write_version=event.get("task_write_version"), execution_epoch=event.get("execution_epoch"),
-                agent_id=event.get("agent"), assignment_id=event.get("assignment_id"))
+                agent_id=event.get("agent"), assignment_id=event.get("assignment_id"),
+                _public_segment_text=projected_text)
             if fresh:
                 # A delayed rebuild is not a new user statement or delivery.
                 # Keep the original observation time for ranking and stage windows.

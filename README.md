@@ -1341,6 +1341,8 @@ python -B scripts/learning.py storage-project-restore "D:\backups\project-eviden
 
 新版项目归档保留候选反例的候选 ID、参考版本、关联问题和处置状态。旧版 v1 归档仍可本地校验和恢复。需要这些关联时，从原项目重新导出。
 
+工具输出和工作记录在裁切前遮盖可识别的会话句柄。导出时还会核对原项目已登记的句柄，并遮盖旧裁切片段中形似完整句柄的值。外发旧归档前建议从原项目重新导出，归档校验无法识别无标记且无法追溯来源的任意文本。
+
 **可选云备份。** 使用本机 `age` 工具和接收方公钥执行 `storage-project-seal`，把加密文件放入私有存储。也可将授权的 HTTPS PUT 地址放在 `ALP_STORAGE_UPLOAD_URL`，通过 `storage-project-upload SOURCE DEST --recipient PUBLIC_KEY --confirm` 在校验和加密后发送一次。加密前会核查私有工具回调和归档文本中可识别的会话句柄，仍含这些原始字段的旧归档需要重新导出。结果未知时保留本地加密文件供对账。取回后用 `storage-project-unseal SOURCE DEST --identity KEY_FILE` 解密并校验，再恢复离线 SQLite。
 
 使用正式知识后发现反例，可在 `case_feedback` 中关联 `knowledge_id`，形成待审问题；反馈本身不直接撤销知识。

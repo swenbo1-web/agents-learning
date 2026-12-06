@@ -19,9 +19,7 @@ from agent_learning.storage_project_archive import export_project_archive, resto
 
 class ArchiveHandlePrivacyTests(unittest.TestCase):
     def setUp(self):
-        base = Path(__file__).resolve().parents[1] / "build/local/archive-handle-privacy"
-        base.mkdir(parents=True, exist_ok=True)
-        temporary = tempfile.TemporaryDirectory(dir=base)
+        temporary = tempfile.TemporaryDirectory(prefix="archive-handle-privacy-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.home = self.root / "home"
@@ -59,10 +57,12 @@ class ArchiveHandlePrivacyTests(unittest.TestCase):
         self.record_stdout("ordinary", ordinary_output)
         source = [tuple(row) for row in self.runtime.db.execute(
             "SELECT rowid,capture_digest,business_digest FROM events WHERE type='PostToolUse' ORDER BY rowid")]
+        self.assertTrue(all(self.handle not in payload for (payload,) in self.runtime.db.execute(
+            "SELECT payload FROM events WHERE type='PostToolUse'")))
 
         export_project_archive(self.home, self.workspace, self.bundle)
         verified = verify_project_archive(self.bundle, require_private_projection=True)
-        self.assertEqual(3, verified["redacted_rows"])
+        self.assertEqual(0, verified["redacted_rows"])
         destination = self.root / "restored.sqlite3"
         restore_project_archive(self.bundle, destination)
         with closing(sqlite3.connect(destination.as_uri() + "?mode=ro", uri=True)) as db:
@@ -77,6 +77,32 @@ class ArchiveHandlePrivacyTests(unittest.TestCase):
         self.assertEqual(ordinary_output, outputs["ordinary"])
         self.assertNotIn(self.handle.encode(), destination.read_bytes())
 
+    def test_old_unlabelled_values_are_masked_from_project_and_clipped_evidence(self):
+        obsolete, unrelated = "d" * 32, "e" * 32
+        self.record_stdout("known-only", f"a result containing {self.handle} and {unrelated}")
+        self.record_stdout("clipped-only", f"head\n...[truncated]...\ntail value {obsolete}")
+        project = self.runtime.project(self.workspace)
+        problem = self.runtime.feedback(project, "privacy-test", f"copied legacy value {self.handle}")
+        # Simulate a pre-redaction record whose environment handle has expired.
+        self.runtime.db.execute("UPDATE events SET payload=? WHERE project=? AND type='PostToolUse' "
+            "AND json_extract(payload,'$.tool_response.label')='clipped-only'", (encode({
+                "tool_name": "exec_command", "tool_response": {"label": "clipped-only",
+                    "stdout": f"head\n...[truncated]...\ntail value {obsolete}",
+                    "environment": {"ALP_CONTEXT_HANDLE": obsolete, "result": "keep"}}}), project))
+        export_project_archive(self.home, self.workspace, self.bundle)
+        self.assertEqual("verified", verify_project_archive(self.bundle, require_private_projection=True)["status"])
+        destination = self.root / "clipped.sqlite3"
+        restore_project_archive(self.bundle, destination)
+        with closing(sqlite3.connect(destination)) as db:
+            evidence = [json.loads(text)["tool_response"] for (text,) in db.execute(
+                "SELECT payload FROM archive_events WHERE type='PostToolUse' ORDER BY archive_sequence")]
+            stdout = {item["label"]: item["stdout"] for item in evidence}
+            self.assertEqual(f"a result containing [REDACTED] and {unrelated}", stdout["known-only"])
+            self.assertEqual("head\n...[truncated]...\ntail value [REDACTED]", stdout["clipped-only"])
+            self.assertEqual({"ALP_CONTEXT_HANDLE": "[REDACTED]", "result": "keep"}, evidence[1]["environment"])
+            self.assertEqual(("copied legacy value [REDACTED]",), db.execute(
+                "SELECT summary FROM archive_problems WHERE id=?", (problem["id"],)).fetchone())
+
     def test_old_unredacted_first_row_fails_strict_validation_before_encryption(self):
         self.record_stdout("first", "first output")
         self.record_stdout("later", "keep the cursor open on the first row")
@@ -85,6 +111,12 @@ class ArchiveHandlePrivacyTests(unittest.TestCase):
         leaks = (
             {"tool_name": "exec_command", "tool_response": {"exit_code": 0,
                 "stdout": encode(encode({"context_handle": self.handle}))}},
+            {"tool_name": "exec_command", "tool_response": {"stdout":
+                f'header\n...[truncated]...\nresult {self.handle}'}, "unrelated_id": "f" * 32},
+            {"tool_name": "exec_command", "tool_response": {"stdout":
+                encode({"nested": encode(encode(encode({"ALP_CONTEXT_HANDLE": self.handle})))})}},
+            {"tool_name": "exec_command", "tool_response": {"stdout":
+                r'{\u0022ALP_CONTEXT_HANDLE\u0022: \u0022' + self.handle + r'\u0022}'}},
             {"toolCall": {"name": "mcp__agent_learning__task_update", "args": {"scope": {"opaque": "private scope"}}}},
         )
         for i, payload in enumerate(leaks):
@@ -130,7 +162,7 @@ class ArchiveHandlePrivacyTests(unittest.TestCase):
         quoted = encode({"parent_context_handle": self.handle, "result": "ordinary evidence remains"})
         updates = (
             ("UPDATE archive_work_memories SET body=?", encode({"excerpt": quoted})),
-            ("UPDATE archive_problems SET summary=?", quoted),
+            ("UPDATE archive_problems SET summary=?", "private legacy output\0" + quoted),
             ("UPDATE archive_history_materials SET body=?", encode({"text": encode(quoted)})),
         )
         for i, (statement, payload) in enumerate(updates):

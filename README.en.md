@@ -1422,6 +1422,8 @@ python -B scripts/learning.py storage-project-restore "D:\backups\project-eviden
 
 New project archives preserve candidate counterexamples with their candidate ID, reference version, linked case, and resolution state. Existing v1 archives can still be verified and restored locally. Export the original project again when you need these links.
 
+Tool output and work records mask identifiable session handles before clipping. Export also checks handles registered to the source project and masks values shaped like full handles in old clipped excerpts. Re-export older archives from the source project before sharing when possible, since archive verification cannot identify arbitrary unlabeled text without provenance.
+
 **Optional cloud backup.** Use a locally installed `age` and the recipient's public key with `storage-project-seal`. Store the encrypted result in private storage. For a single transfer, set `ALP_STORAGE_UPLOAD_URL` to an authorized HTTPS PUT URL, then run `storage-project-upload SOURCE DEST --recipient PUBLIC_KEY --confirm`. Sealing checks sensitive tool callbacks and identifiable session handles in archived text for redaction. Re-export older archives that still contain those fields. If the upload outcome is unknown, the encrypted local file is available for reconciliation. After retrieving it, `storage-project-unseal SOURCE DEST --identity KEY_FILE` verifies the decrypted project archive before restoration.
 
 If published knowledge produces a counterexample, link `knowledge_id` in `case_feedback` to create a review problem. Feedback alone does not revoke knowledge.

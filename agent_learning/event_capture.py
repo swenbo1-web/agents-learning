@@ -91,13 +91,22 @@ def _project(value, text_limit):
     return value
 
 
-def prepare_event(payload, budget, *, _clean=None):
+def prepare_event(payload, budget, *, _clean=None, _public_segment_text=None):
     """返回有限 JSON 与完整脱敏内容摘要；完整摘要在独立数据库字段保存。"""
+    from .context_handle_redaction import redact_context_handles
     from .runtime import clean, clip, encode
 
     sanitized = (_clean or clean)(payload)
     original = encode(sanitized)
     capture_digest = hashlib.sha256(original.encode("utf-8")).hexdigest()
+    # Keep evidence identity stable while masking before either end of a clip
+    # can lose the label. An explicit cleaner reconstructs historical views
+    # for comparison with already-persisted bytes, without writing them.
+    if _clean is None:
+        projection = sanitized if _public_segment_text is None else {**sanitized, "text": clean(_public_segment_text)}
+        masked = redact_context_handles(projection)
+        if masked is not sanitized:
+            sanitized, original = masked, encode(masked)
     if len(original) <= budget:
         return original, capture_digest
 

@@ -776,21 +776,28 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
     def _event(self, project, conversation, kind, payload, event_id=None, task_id=None,
                task_revision=None, agent_id=None, operation_id=None, outcome="unknown",
                task_write_version=None, execution_epoch=None, assignment_id=None, task_status=None, capture_digest=None,
-               _capture_original=None):
-        text, payload_digest = prepare_event(payload, self.config["event_max_chars"])
+               _capture_original=None, _public_segment_text=None):
+        text, payload_digest = prepare_event(payload, self.config["event_max_chars"],
+            _public_segment_text=_public_segment_text if kind == "PublicMessageSegment" else None)
         capture_digest = capture_digest or payload_digest
         input_digest = digest(clean(payload["tool_input"])) if "tool_input" in payload else None
         ident = digest([project, event_id]) if event_id else str(uuid.uuid4())
         old = self.db.execute("SELECT * FROM events WHERE id=?", (ident,)).fetchone()
         if old:
-            equivalent = old["payload"] == text and (not old["capture_digest"] or old["capture_digest"] == capture_digest)
-            if not equivalent and old["capture_digest"]:
+            old_digest = old["capture_digest"]
+            equivalent = old["payload"] == text and old_digest == capture_digest
+            if not equivalent and (not old_digest or old_digest == capture_digest):
+                # Use the prior projection for historical rows. An unsigned
+                # row cannot prove replay using only newly masked text.
+                equivalent = old["payload"] == prepare_event(
+                    payload, self.config["event_max_chars"], _clean=clean)[0]
+            if not equivalent and old_digest:
                 from .capture_compat import legacy_clean, legacy_digest
                 # Retain the original row/digest. Equality under the historical
                 # policy verifies the complete supplied observation, including
                 # fields hidden by today's stronger presentation masking.
                 original = payload if _capture_original is None else _capture_original
-                if old["capture_digest"] == legacy_digest(original):
+                if old_digest == legacy_digest(original):
                     equivalent = old["payload"] == prepare_event(
                         payload, self.config["event_max_chars"], _clean=legacy_clean)[0]
             if not equivalent or old["type"] != kind or old["conversation"] != conversation:
