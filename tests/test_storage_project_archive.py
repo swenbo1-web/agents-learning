@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from agent_learning import candidate_references as references
 from agent_learning.antigravity import AntigravityAdapter
+from agent_learning.candidate_review import commit_review, prepare_review
 from agent_learning.runtime import ContractError, Runtime, encode
 from agent_learning.storage_project_archive import FORMAT, export_project_archive, restore_project_archive, verify_project_archive
 
@@ -82,6 +83,89 @@ class ProjectArchiveTests(unittest.TestCase):
         raw = database.read_bytes()
         manifest.update(database_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
         self.archive.write_bytes(gzip.compress(encode(manifest).encode() + b"\n" + raw))
+
+    def test_export_omits_invalidated_content_from_precisely_linked_rows(self):
+        r, project, wrong = self.runtime, self.project, "invalidated-zephyr-claim-v71"
+        with r.transaction():
+            source, _ = r._event(project, "sample", "Stop", {"last_assistant_message": (wrong + " ") * 100},
+                                 outcome="reported")
+            r._work_capture_event(project, source["id"], self.workspace)
+            healthy, _ = r._event(project, "sample", "PostToolUse", {"tool_name": "exec_command",
+                "tool_response": {"exit_code": 1, "stderr": "genuine connection failure"}}, outcome="failed")
+            r._work_capture_event(project, healthy["id"], self.workspace)
+        case = r._problem(project, "sample", wrong, "operation", [source["id"], healthy["id"]])
+        summary = r.record_work_summary(project, "invalid-zephyr-summary", {"title": wrong, "summary": wrong},
+                                       [r.work_source_snapshot(project, source["id"])], "sample")
+
+        def candidate(problem, event, title, content):
+            return r.submit_candidate(project, problem_id=problem["id"], problem_revision=problem["revision"],
+                title=title, content=content, category="operation", applicability="Fixture",
+                limitations="Local record", validation_level="reported", evidence_refs=[event])["candidate_id"]
+
+        origin = candidate(case, source["id"], "Port binding conclusion", wrong)
+        review = prepare_review(r, project, [origin], "approve", wrong + " review note")
+        formal = commit_review(r, project, review, "fixture-approve-origin")["results"][0]
+        detail = self.event(project, "AssistantMessage", {"text": wrong})
+        refs = [{"candidate_id": origin, "reference_version": references.assess(r, project, origin)["reference_version"]}]
+        references.record_lineage(r, project, detail["id"], refs)
+        child_case = r._problem(project, "sample", wrong + " consequence", "operation", [detail["id"]])
+        child = candidate(child_case, detail["id"], "Port binding follow-up", wrong)
+        derived = r.publish(project, child)
+        independent = candidate(case, healthy["id"], "Connection failure note", "Independent HTTP failure evidence")
+        kept = r.publish(project, independent)
+        good_case = r._problem(project, "sample", "Independent connection failure", "operation", [healthy["id"]])
+        with r.transaction():
+            r.db.execute("INSERT INTO history_materials VALUES(?,?,?,?,?,0)",
+                         ("fixture-material", project, "old-doc", "fixture-hash", encode({"content": wrong})))
+            r.db.executemany("INSERT INTO history_units VALUES(?,?,?,?,?,?)", (
+                ("bad-unit", project, "fixture-material", 0, encode({"summary": wrong}), case["id"]),
+                ("good-unit", project, "fixture-material", 1, encode({"parts": 1}), good_case["id"]),
+            ))
+
+        r.invalidate_event(project, source["id"], "wrong workspace observation")
+        changes = r.db.total_changes
+        self.export()
+        self.assertEqual(r.db.total_changes, changes)
+        self.assertEqual(verify_project_archive(self.archive, require_private_projection=True)["status"], "verified")
+        restored = self.root / "redacted-evidence.sqlite3"
+        restore_project_archive(self.archive, restored)
+        self.assertNotIn(wrong.encode(), restored.read_bytes())
+        self.assertEqual(r.db.execute("SELECT summary FROM problems WHERE id=?", (case["id"],)).fetchone()[0], wrong)
+        with closing(sqlite3.connect(restored)) as db:
+            self.assertEqual(db.execute("SELECT payload,outcome FROM archive_events WHERE id=?",
+                                       (source["id"],)).fetchone(), ("{}", "invalidated"))
+            self.assertEqual(db.execute("SELECT payload,outcome FROM archive_events WHERE id=?",
+                                       (detail["id"],)).fetchone(), ('{"source_invalidated":true}', "unknown"))
+            self.assertEqual(db.execute("SELECT body FROM archive_work_memories WHERE id=?", (summary["id"],)).fetchone(),
+                             ('{"source_invalidated":true}',))
+            self.assertEqual(json.loads(db.execute("SELECT payload FROM archive_events WHERE type='CandidateReview'").fetchone()[0]),
+                             {"candidate_refs": [origin], "source_invalidated": True})
+            self.assertEqual(dict(db.execute("SELECT id,body FROM archive_history_units")),
+                             {"bad-unit": '{"source_invalidated":true}', "good-unit": '{"parts":1}'})
+            for result, event in ((formal, source), (derived, detail)):
+                raw = db.execute("SELECT body FROM archive_knowledge WHERE id=?", (result["knowledge_id"],)).fetchone()[0]
+                marker = json.loads(raw)
+                self.assertTrue(marker["source_invalidated"])
+                self.assertEqual(marker["evidence_refs"], [event["id"]])
+            stored = db.execute("SELECT body FROM archive_knowledge WHERE id=?", (kept["knowledge_id"],)).fetchone()[0]
+            self.assertEqual(json.loads(stored)["content"], "Independent HTTP failure evidence")
+            self.assertEqual(db.execute("SELECT outcome FROM archive_events WHERE id=?", (healthy["id"],)).fetchone(), ("failed",))
+
+        manifest_raw, database = gzip.decompress(self.archive.read_bytes()).split(b"\n", 1)
+        manifest = json.loads(manifest_raw)
+        for table, column, identity, fake in (("events", "payload", source["id"], encode({"text": wrong})),
+                ("work_memories", "body", summary["id"], encode({"summary": wrong})),
+                ("problems", "summary", case["id"], wrong),
+                ("knowledge", "body", derived["knowledge_id"], encode({"content": wrong, "evidence_refs": [detail["id"]]}))):
+            with self.subTest(table=table):
+                modified = self.root / f"old-{table}.sqlite3"
+                modified.write_bytes(database)
+                with closing(sqlite3.connect(modified)) as db, db:
+                    db.execute(f"UPDATE archive_{table} SET {column}=? WHERE id=?", (fake, identity))
+                self.replace_archive_db(manifest, modified)
+                self.assertEqual(verify_project_archive(self.archive)["status"], "verified")
+                with self.assertRaisesRegex(ContractError, "invalidated evidence"):
+                    verify_project_archive(self.archive, require_private_projection=True)
 
     def test_reference_feedback_keeps_exact_versions_states_and_same_project_case_links(self):
         local = self.reported_counterexample(self.project, "unresolved")

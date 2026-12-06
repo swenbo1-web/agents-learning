@@ -250,7 +250,7 @@ const STATUS_JSON_OUTPUT = {
 const WORKER_TOOL_SPECS = [
   {
     "name": "knowledge_search",
-    "description": "Find reusable facts, solutions or patterns in this project's published knowledge for a concrete problem. For prior work or file history, use work_memory_search. Returns bounded previews with knowledge_id, revision, applicability, source health and truncation flags. Expand relevant results with knowledge_read and check their conditions. Updates retrieval/cache accounting and records exposures when bound. Empty results are valid. Retry a database_busy error later after the write finishes.",
+    "description": "Find published facts, solutions or patterns for a concrete project problem. For prior work or file history, use work_memory_search. Returns bounded previews with knowledge_id, revision, applicability and source health. A reference_status indicates a historical or recheck-only index. Verify current evidence before relying on it. Use knowledge_read for original text. Updates retrieval/cache accounting and records exposures when bound. Empty results are valid. Retry database_busy later after the write finishes.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -329,7 +329,7 @@ const WORKER_TOOL_SPECS = [
   },
   {
     "name": "knowledge_read",
-    "description": "Expand an active published knowledge revision using a knowledge_id from a search result or formal knowledge card. Check its applicability and limitations before use. Returns section text, revision, health, truncated, next_offset and fields_truncated. Continue the same section with next_offset and expected_revision. For another field or a changed revision, start at offset 0. Bound calls record exposure and file-state observations. Retry a database_busy error for the same page later after the write finishes.",
+    "description": "Read the original text of an active published knowledge revision by knowledge_id. Check applicability, limitations and reference_status. A historical or recheck status requires current evidence before use. Returns section text, revision, health, truncated, next_offset and fields_truncated. Continue the same section with next_offset and expected_revision. For another field or changed revision, start at offset 0. Bound calls record exposure and file-state observations. Retry database_busy for the same page later.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -375,7 +375,7 @@ const WORKER_TOOL_SPECS = [
   },
   {
     "name": "work_memory_search",
-    "description": "Find records of what was tried, changed or reported in past work, optionally linked to a file. For published guidance, use knowledge_search. Returns work-history summaries and file links with memory_id, revision and source state. Use work_memory_read for relevant missing details. Searches recorded indexes and writes exposure receipts when bound. Empty results or disabled history require no retry.",
+    "description": "Find what was tried, changed or reported in past work, optionally linked to a file. For published guidance, use knowledge_search. Returns work-history summaries and file links with memory_id, revision and source state. When reference_status is present, check current evidence before relying on the entry. Use work_memory_read for source details. Searches recorded indexes and writes exposure receipts when bound. Empty results or disabled history require no retry.",
     "parameters": {
       "type": "object",
       "properties": {

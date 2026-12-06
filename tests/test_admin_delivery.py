@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from agent_learning.admin import admin_batch, admin_drain, admin_once
+from agent_learning.admin import _review_window, admin_batch, admin_drain, admin_once
 from agent_learning.admin_control import control_status
 from agent_learning.admin_lifecycle import claim_call, mark_launch_intent, finish_call
 from agent_learning.admin_providers import build_execution, dsh_sdk_launcher, executor_availability, executor_capability, resolve_command
@@ -31,6 +31,53 @@ class AdminDeliveryTests(unittest.TestCase):
         self.addCleanup(self.r.close)
         self.p = self.r.project(self.workspace)
         self.problem = self.r.feedback(self.p, "chat", "An observable project observation")
+
+    def correction_fixture(self):
+        event = self.r.record_event(self.p, "chat", "PostToolUse", {
+            "tool_name": "fixture", "tool_response": {"exit_code": 1, "stderr": "misrecorded observation"},
+        }, outcome="failed")
+        with self.r.transaction():
+            problem = self.r._problem(self.p, "chat", "misrecorded observation", "operation", [event["id"]])
+        operator = Runtime(self.home, config={})
+        self.addCleanup(operator.close)
+        return event, problem, operator
+
+    def test_correction_after_durable_launch_intent_stops_before_spawn(self):
+        event, problem, operator = self.correction_fixture()
+        corrected = []
+
+        def check_deadline(*args):
+            state = operator.db.execute("SELECT state FROM admin_calls WHERE problem=?", (problem["id"],)).fetchone()
+            if state and state[0] == "launch_intent":
+                corrected.append(operator.invalidate_event(self.p, event["id"], "wrong evidence")["status"])
+            return _review_window(*args)
+
+        with (patch("agent_learning.admin._review_window", side_effect=check_deadline),
+              patch("agent_learning.admin.subprocess.Popen") as launch):
+            result = admin_once(self.r, self.p, problem["id"])
+        self.assertEqual(corrected, ["invalidated"])
+        launch.assert_not_called()
+        self.assertEqual(result["status"], "not_started")
+        self.assertEqual(result["usage"]["execution"]["reason_code"], "review_context_changed")
+
+    def test_correction_during_executor_startup_stops_before_sending_input(self):
+        event, problem, operator = self.correction_fixture()
+        proc = Mock(pid=123, returncode=None)
+        proc.poll.return_value = None
+
+        def launch(*args, **kwargs):
+            operator.invalidate_event(self.p, event["id"], "wrong evidence")
+            return proc
+
+        with patch("agent_learning.admin.subprocess.Popen", side_effect=launch) as start:
+            result = admin_once(self.r, self.p, problem["id"])
+        start.assert_called_once()
+        proc.communicate.assert_not_called()
+        proc.kill.assert_called_once()
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["usage"]["execution"]["input_submission_attempted"])
+        self.assertEqual(result["usage"]["execution"]["reason_code"], "review_context_changed")
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0)
 
     def test_reservation_is_not_worker_running_and_is_short(self):
         token = claim_dispatch(self.r, self.p)

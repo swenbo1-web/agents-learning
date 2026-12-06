@@ -276,7 +276,7 @@ class PhaseResultMetadataTests(unittest.TestCase):
                 self.task_update(runtime, project, conversation, scope={"result": "Original result"}, status="delivered")
                 delivered = runtime.task(project, conversation)
                 with patch("agent_learning.phase_review.seal_phase", return_value=False):
-                    send("stop", 2, "ORIGINAL_SEAL_DELIVERY_" + guard)
+                    send("stop", 1, "ORIGINAL_SEAL_DELIVERY_" + guard)
                 before = dict(runtime.db.execute("SELECT * FROM review_phases WHERE project=?", (project,)).fetchone())
                 self.assertEqual(before["state"], "awaiting_stop")
                 request = runtime.db.execute("SELECT * FROM phase_seal_requests WHERE project=?", (project,)).fetchone()
@@ -315,7 +315,7 @@ class PhaseResultMetadataTests(unittest.TestCase):
         self.task_update(runtime, project, conversation, scope=dict(self.scope, result="TERM_RESULT_DIAG observed"),
                          status="delivered")
         self.task_update(runtime, project, conversation, scope=dict(self.scope, result="TERM_RESULT_DIAG confirmed"))
-        send("stop", 2, "TERM_RESULT_DIAG describes the successful diagnostic observation")
+        send("stop", 1, "TERM_RESULT_DIAG describes the successful diagnostic observation")
         phase = runtime.db.execute("SELECT * FROM review_phases WHERE project=?", (project,)).fetchone()
         self.assertEqual(phase["task_revision"], first["revision"])
         packet = json.loads(runtime.db.execute("SELECT packet FROM phase_review_batches WHERE project=?", (project,)).fetchone()[0])

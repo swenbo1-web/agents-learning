@@ -457,9 +457,11 @@ Object.assign(strings,{
  eventCorrectionWarning:['The record stays in the timeline. It will no longer count as evidence.','原记录仍会保留在时间线中，并停止作为有效证据。'],
  eventCorrectionConfirmed:['Confirm event correction','确认标记有误'],
  eventCorrectionDone:['Event marked erroneous.','已将此事件标记为有误。'],
+ eventCorrectionMore:['Event marked erroneous. Refresh to update earlier loaded pages.','已将此事件标记为有误。请刷新以更新较早加载的页面。'],
  eventCorrectionUnknown:['The correction result is unknown. Retry with the same reason or refresh the event.','纠错结果尚未确认。请使用相同原因重试，或刷新事件。'],
  eventCorrectionStale:['This capture has changed. Refresh the timeline before correcting it.','事件采集已变化，请刷新时间线后再纠错。']
 });
+const MAX_CORRECTION_EVENTS=200,eventCardInvalidation=new WeakMap();
 function eventCard(item){
  const id=item.id||item.event_id,card=node('article',undefined,'card');
  const heading=node('strong'),updateHeading=()=>{heading.textContent=(item.type||'')+' · '+label(item.outcome);};
@@ -468,6 +470,9 @@ function eventCard(item){
  if(!id||item.outcome==='invalidated'||!item.can_correct||!canReview()||!state.session.event_correction_enabled)return card;
  const form=node('details'),reason=node('textarea'),reasonLabel=node('label'),confirm=node('button',t('eventCorrectionConfirmed'),'danger-quiet');
  const status=node('p',undefined,'muted');
+ card.dataset.eventId=id;
+ const markInvalidated=()=>{item.outcome='invalidated';updateHeading();form.hidden=true;};
+ eventCardInvalidation.set(card,markInvalidated);
  status.setAttribute('role','status');
  reason.maxLength=500;reason.rows=3;
  reasonLabel.append(node('span',t('eventCorrectionReason')),reason);
@@ -477,18 +482,32 @@ function eventCard(item){
   if(!text){status.textContent=t('eventCorrectionRequired');reason.focus();return;}
   const body={event_id:id,reason:text,confirmed:true};
   if(item.capture_digest)body.expected_capture_digest=item.capture_digest;
+  const timeline=[...(state.detail?.kind==='knowledge'?state.history.events||[]:[]),
+   ...(state.view==='events'?state.listData?.items||[]:[])];
+  const allIds=[...new Set(timeline.map(event=>event.id||event.event_id).filter(Boolean))];
+  const first=Math.max(0,allIds.indexOf(id)-Math.floor(MAX_CORRECTION_EVENTS/2));
+  const visible=allIds.slice(first,first+MAX_CORRECTION_EVENTS);
+  if(visible.length)body.visible_event_ids=visible;
+  let receipt;
   try{
-   const receipt=await api('review/invalidate-event',{},body);
+   receipt=await api('review/invalidate-event',{},body);
    if(receipt.status!=='invalidated'||receipt.event_id!==id||receipt.project!==state.session.project)throw uiFailure('eventCorrectionUnknown');
   }catch(error){
    status.textContent=error.diagnostic?.startsWith('event capture changed;')?t('eventCorrectionStale'):
     ['networkFailed','invalidResponse','eventCorrectionUnknown'].includes(error.uiKey)?t('eventCorrectionUnknown'):errorText(error);
    return;
   }
-  for(const event of [item,...(state.history.events||[]),...(state.view==='events'?state.listData?.items||[]:[])]){
-   if((event.id||event.event_id)===id)event.outcome='invalidated';
+  const confirmed=new Set([id]);
+  if(Array.isArray(receipt.invalidated_event_ids)){
+   const expected=new Set(visible);
+   for(const changed of receipt.invalidated_event_ids)if(expected.has(changed))confirmed.add(changed);
   }
-  updateHeading();form.hidden=true;status.textContent=t('eventCorrectionDone');
+  for(const event of timeline)if(confirmed.has(event.id||event.event_id))event.outcome='invalidated';
+  for(const mounted of document.querySelectorAll('[data-event-id]')){
+   if(confirmed.has(mounted.dataset.eventId))eventCardInvalidation.get(mounted)?.();
+  }
+  markInvalidated();
+  status.textContent=t(allIds.length>visible.length?'eventCorrectionMore':'eventCorrectionDone');
   if(state.detail?.kind==='knowledge')await loadField();
  }));
  card.append(form,status);

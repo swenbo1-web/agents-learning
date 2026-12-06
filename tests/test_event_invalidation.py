@@ -102,6 +102,25 @@ class EventInvalidationTests(unittest.TestCase):
         self.assertIn("incorrect body", row["payload"])
         self.assertEqual(row["outcome"], "invalidated")
 
+    def test_cli_rejects_old_schema_before_opening_runtime_or_fencing_handles(self):
+        from unittest.mock import patch
+        event = self.event(outcome="reported")
+        context = self.runtime.register_context(self.project, "old-connection")
+        self.runtime.db.execute(f"PRAGMA user_version={STORAGE_SCHEMA - 1}")
+        command = ["--home", str(self.home), "--workspace", str(self.workspace), "event-invalidate",
+                   event["id"], "--reason", "incorrect record", "--confirm"]
+        try:
+            with patch("agent_learning.cli.Runtime", side_effect=AssertionError("CLI silently opened writable Runtime")):
+                for event_id in (event["id"], "unregistered-event"):
+                    with self.subTest(event_id=event_id), redirect_stderr(io.StringIO()) as output:
+                        self.assertEqual(main([*command[:5], event_id, *command[6:]]), 1)
+                        self.assertIn("explicitly upgraded", json.loads(output.getvalue())["reason"])
+            self.assertEqual(self.runtime.db.execute("PRAGMA user_version").fetchone()[0], STORAGE_SCHEMA - 1)
+            self.assertEqual(self.runtime.access_context(self.project, context["context_handle"])["project_id"], self.project)
+            self.assertEqual(self.runtime.db.execute("SELECT COUNT(*) FROM event_invalidations").fetchone()[0], 0)
+        finally:
+            self.runtime.db.execute(f"PRAGMA user_version={STORAGE_SCHEMA}")
+
     def test_schema25_upgrade_preserves_evidence_and_fences_sessions(self):
         event = self.event(outcome="failed")
         access = self.runtime.register_context(self.project, "chat")

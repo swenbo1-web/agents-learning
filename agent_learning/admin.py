@@ -50,6 +50,21 @@ def _review_state_guard():
         raise ReviewStateChanged("administrator review context changed before commit") from exc
 
 
+def _assert_review_handoff(runtime, project, reserved):
+    """Recheck the durable call and the evidence before handing input to an executor."""
+    from .review_evidence import assert_available_review_events
+
+    validate_review_call(runtime, reserved)
+    packet = reserved["packet"]
+    assert_available_review_events(runtime, project, packet)
+    if reserved.get("phase_context"):
+        from .phase_review import packet as phase_packet
+        if phase_packet(runtime, project, packet["problem"]["id"]) != packet:
+            raise ContractError("phase review evidence is no longer available")
+    if reserved.get("summary_context"):
+        runtime.work_summary_guard(project, packet["problem"]["id"])
+
+
 def _strict_schema(contract):
     """模型输出要求所有对象字段必填；公开 MCP 仍兼容旧候选。"""
     result = copy.deepcopy(contract)
@@ -971,16 +986,9 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
         with log_path.open("wb") as log:
             with runtime.transaction():
                 with _review_state_guard():
-                    from .review_evidence import assert_available_review_events
-                    assert_available_review_events(runtime, project, reserved["packet"])
-                    if reserved.get("phase_context"):
-                        from .phase_review import packet as phase_packet
-                        if phase_packet(runtime, project, reserved["packet"]["problem"]["id"]) is None:
-                            raise ContractError("phase review evidence is no longer available")
+                    _assert_review_handoff(runtime, project, reserved)
                     runtime.assert_admin_executor_snapshot(project, provider_plan, provider_plan.get("conversation"),
                                                            require_enabled=_history_job_id is None)
-                    if reserved.get("summary_context"):
-                        runtime.work_summary_guard(project, reserved["packet"]["problem"]["id"])
                     if _history_job_id is None and not runtime.admin_effective_config(project)["enabled"]:
                         usage = _finish(runtime, call_id, "not_started", log_path, started_at, provider_plan,
                                         execution=execution_state)
@@ -996,6 +1004,11 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
                 usage = _finish(runtime, call_id, "not_started", log_path, started_at, provider_plan,
                                 execution=execution_state)
                 return {**deferred, "call_id": call_id, "usage": usage, **context}
+            execution_state["phase"] = "launch_preflight"
+            # The intent may have been committed before the operator corrected
+            # a source. Recheck after the deadline check and before spawning.
+            with runtime.transaction(), _review_state_guard():
+                _assert_review_handoff(runtime, project, reserved)
             try:
                 stream_mode = provider_plan["provider"] in {"antigravity", "dsh"}
                 process = subprocess.Popen(args, stdin=subprocess.PIPE,
@@ -1026,6 +1039,13 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
                         raise subprocess.TimeoutExpired(args, timeout)
                     if not output_state["init_safe"] or output_state["error"]:
                         raise ContractError("administrator did not confirm a tool-free initialization")
+                execution_state["phase"] = "input_preflight"
+                # Provider startup can take time. The local process has not
+                # received evidence yet. Authorize submission from a fresh
+                # write boundary without holding a SQLite lock during pipe I/O.
+                with runtime.transaction(), _review_state_guard():
+                    _assert_review_handoff(runtime, project, reserved)
+                if output_thread:
                     output_state["mark_input_sent"]()
                 execution_state.update(phase="execution", input_submission_attempted=True)
                 process.communicate(execution["stdin_data"], timeout=max(0.001, process_deadline - time.monotonic()))
@@ -1085,6 +1105,7 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
     except (OSError, ValueError, TypeError, ContractError) as exc:
         execution_state["reason_code"] = {
             "capability": "executor_capability_failed", "build_execution": "executor_preparation_failed",
+            "launch_preflight": "executor_launch_preflight_failed", "input_preflight": "executor_input_preflight_failed",
             "initialization": "executor_initialization_failed", "execution": "executor_execution_failed",
             "output_collection": "executor_output_failed", "process_exit": "executor_nonzero_exit",
             "response_validation": "executor_response_invalid", "decision_commit": "executor_decision_uncommitted",

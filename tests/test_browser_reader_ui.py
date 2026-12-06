@@ -21,7 +21,7 @@ class Element{
  cancel(){let prevented=false;for(const fn of this.listeners.cancel||[])fn({preventDefault:()=>{prevented=true;}});if(!prevented)this.close();return prevented;}
 }
 const get=id=>{if(!elements.has(id))elements.set(id,new Element(id));return elements.get(id);};
-const queries=selector=>selector==='[data-detail-key]'?all.filter(x=>x.isConnected&&x.dataset.detailKey):selector==='[data-candidate-check]'?all.filter(x=>x.isConnected&&x.dataset.candidateCheck):[];
+const queries=selector=>selector==='[data-detail-key]'?all.filter(x=>x.isConnected&&x.dataset.detailKey):selector==='[data-candidate-check]'?all.filter(x=>x.isConnected&&x.dataset.candidateCheck):selector==='[data-event-id]'?all.filter(x=>x.isConnected&&x.dataset.eventId):[];
 const win={scrollX:0,scrollY:1480,scrollTo:options=>{win.scrollX=options.left;win.scrollY=options.top;}};
 const candidate=()=>({candidate_id:'c1',status:published?'published':'candidate',body:{title:'Review content',content:'Source',metadata:{}},problem:{id:'p1',revision:1,summary:'Observed source'},field:{text:'Content page',offset:0,total_chars:10000,next_offset:8000},evidence:{items:[],total:0,offset:0,next_offset:null},preflight:{publishable:true,issues:[],warnings:[]}});
 const fetch=async(url,options)=>{
@@ -31,7 +31,7 @@ const fetch=async(url,options)=>{
  else if(url.startsWith('/api/candidates?')){if(failRefresh)throw new Error('offline refresh');data={items:[],total:0,offset:20,next_offset:null};}
  else if(url==='/api/stats')data={project_id:'test',knowledge_active:1,workload:{stages:{pending_review:0}}};
  else if(url.startsWith('/api/review/prepare')){const body=JSON.parse(options.body);data={plan_id:'plan',expires_at:Date.now()/1000+3600,plan:{plan_digest:'digest',action:body.action,ready:true,items:body.candidate_ids.map(id=>({candidate_id:id,title:id,status:'candidate',preflight:{publishable:true,issues:[],warnings:[]}}))}};}
- else if(url==='/api/review/invalidate-event')data={status:'invalidated',project:'test',event_id:JSON.parse(options.body).event_id};
+ else if(url==='/api/review/invalidate-event')data={status:'invalidated',project:'test',event_id:JSON.parse(options.body).event_id,invalidated_event_ids:['exact-event','derived-stop','not-displayed']};
  else if(url.startsWith('/api/review/commit')){published=true;data={request_id:JSON.parse(options.body).request_id,action:'approve',status:'committed',results:[{candidate_id:'c1',status:'published',knowledge_id:'knowledge',revision:1}]};}
  else if(url.startsWith('/api/review-receipt'))data={found:false};
  else if(url.startsWith('/api/revisions')||url.startsWith('/api/actions')||url.startsWith('/api/events'))data={items:[],total:0,next_offset:null};
@@ -53,8 +53,11 @@ const opener=get('opener');opener.dataset.detailKey='candidate:c1';
  if(scenario==='event_correction'){
   const event=run("({id:'exact-event',type:'Stop',outcome:'reported',can_correct:true,capture_digest:'a'.repeat(64)})");context.timelineEvent=event;
   assert.equal(run('eventCard(timelineEvent)').children.some(x=>x.tagName==='DETAILS'),false);
-  run("state.session={project:'test',review_enabled:true,event_correction_enabled:true};state.language='zh-CN';");
+  run("state.session={project:'test',review_enabled:true,event_correction_enabled:true};state.language='zh-CN';state.view='events';");
+  run("state.listData={items:[timelineEvent,{id:'derived-stop',type:'Stop',outcome:'reported',can_correct:true},{id:'independent',type:'Stop',outcome:'reported',can_correct:true}]};");
   const card=run('eventCard(timelineEvent)'),details=card.children.find(x=>x.tagName==='DETAILS');
+  const derived=run('eventCard(state.listData.items[1])'),independent=run('eventCard(state.listData.items[2])');
+  get('list').append(card,derived,independent);
   assert.equal(details.children[0].textContent,'标记事件有误');
   const button=details.children.find(x=>x.tagName==='BUTTON'),reason=details.children.find(x=>x.tagName==='LABEL').children.find(x=>x.tagName==='TEXTAREA');
   await button.listeners.click[0]();
@@ -64,9 +67,14 @@ const opener=get('opener');opener.dataset.detailKey='candidate:c1';
   const posts=requests.filter(x=>x.url==='/api/review/invalidate-event');
   assert.equal(posts.length,1);
   assert.equal(posts[0].options.headers['X-Review-Token'],'review');
-  assert.deepEqual(JSON.parse(posts[0].options.body),{event_id:'exact-event',reason:'Incorrect attribution',confirmed:true,expected_capture_digest:'a'.repeat(64)});
+  assert.deepEqual(JSON.parse(posts[0].options.body),{event_id:'exact-event',reason:'Incorrect attribution',confirmed:true,
+    expected_capture_digest:'a'.repeat(64),visible_event_ids:['exact-event','derived-stop','independent']});
   assert.equal(card.children[0].textContent,'Stop · 已标记有误');
   assert.equal(details.hidden,true);
+  assert.equal(derived.children[0].textContent,'Stop · 已标记有误');
+  assert.equal(derived.children.find(x=>x.tagName==='DETAILS').hidden,true);
+  assert.equal(independent.children.find(x=>x.tagName==='DETAILS').hidden,false);
+  assert.equal(win.scrollY,1480);
   assert.equal(run('eventCard(timelineEvent)').children.some(x=>x.tagName==='DETAILS'),false);
  }else if(['history_failure','history_paging','history_cache','history_inflight','history_stale'].includes(scenario)){
   run("state.session={admin_control_enabled:true};state.adminToken='admin';state.adminData={enabled:true,recovery:{history_separate:true,capture:{},blocked_reviews:[]}};");

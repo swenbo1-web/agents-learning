@@ -17,6 +17,7 @@ import zlib
 from .context_handle_redaction import has_context_handle_text, redact_context_handle_text
 from .host_sessions import host_scope_key
 from .runtime import ContractError, clean, encode
+from .storage_archive_corrections import affected_archive_rows, correction_projection
 from .runtime_storage import STORAGE_SCHEMA
 from .storage_paths import require_no_sqlite_companions
 from .workspace_links import open_workspace_link_view, workspace_project
@@ -267,6 +268,7 @@ def _snapshot(home, workspace, path, host, host_instance):
             "SELECT handle FROM context_access WHERE project=? UNION ALL "
             "SELECT context_handle FROM assignments WHERE project=?", (project, project))
             if isinstance(handle, str) and _HANDLE_TOKEN.fullmatch(handle)}
+        corrections = affected_archive_rows(source.db, project)
         metadata = {"format": FORMAT, "archive_id": uuid.uuid4().hex, "project_id": project,
                     "source_schema": version, "created": time.time(), "read_only_evidence": True,
                     "counts": {}, "redacted_rows": 0}
@@ -283,14 +285,13 @@ def _snapshot(home, workspace, path, host, host_instance):
                 placeholders = ",".join("?" for _ in range(len(columns) + 2))
                 statement = f"INSERT INTO archive_{table} VALUES({placeholders})"
                 event_index = columns.index("type") if table == "events" else None
-                outcome_index = columns.index("outcome") if table == "events" else None
                 count = 0
                 while batch := cursor.fetchmany(_BATCH):
                     converted = []
                     for sequence, *original in batch:
                         event_kind = original[event_index] if event_index is not None else None
-                        invalidated = outcome_index is not None and original[outcome_index] == "invalidated"
-                        values = ["{}" if invalidated and column == "payload" else
+                        masked = correction_projection(table, dict(zip(columns, original)), corrections) if corrections else {}
+                        values = [masked[column] if column in masked else
                                   _archived_value(column, value, event_kind, known_handles=known_handles)
                                   for column, value in zip(columns, original)]
                         redacted = values != original
@@ -425,6 +426,26 @@ def _check_sqlite(path, metadata, *, require_private_projection=False):
                     raise ContractError("project archive contains duplicate candidate feedback keys")
         if require_private_projection:
             _check_private_projection(db, version)
+            corrections = affected_archive_rows(db, metadata["project_id"], archive=True)
+            if corrections:
+                _check_correction_projection(db, version, corrections)
+
+
+def _check_correction_projection(db, version, corrections):
+    linked = {
+        "candidate_reference_feedback": ("candidates", "problems"),
+        "knowledge_actions": ("events", "knowledge"), "knowledge_feedback": ("knowledge", "problems"),
+        "work_file_links": ("events",),
+    }
+    for table, columns in _ARCHIVE_TABLES[version].items():
+        if table not in corrections and not any(name in corrections for name in linked.get(table, ())):
+            continue
+        with closing(db.execute(f"SELECT {', '.join(columns)} FROM archive_{table}")) as rows:
+            for values in rows:
+                record = dict(zip(columns, values))
+                expected = correction_projection(table, record, corrections)
+                if any(record[field] != value for field, value in expected.items()):
+                    raise ContractError("project archive contains invalidated evidence; export it again before sharing")
 
 
 def _checksum(path):

@@ -578,22 +578,27 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             now = time.time()
             # Public excerpts and a Stop reconstructed from a public response
             # are projections of their exact source, not independent evidence.
-            derived = self.db.execute("""WITH RECURSIVE affected(id) AS (
-                SELECT ? UNION SELECT child.id FROM events child JOIN affected a ON (
-                    CASE WHEN json_valid(child.payload) THEN CASE child.type
-                        WHEN 'PublicMessageSegment' THEN json_extract(child.payload,'$.public_message_id')
-                        WHEN 'Stop' THEN json_extract(child.payload,'$.proven_public_response_event') END END)=a.id
-                WHERE child.project=? AND child.conversation=? AND child.type IN ('PublicMessageSegment','Stop')
+            # GROUP BY keeps the scoped edges in one intermediate relation.
+            # The recursive step joins it by parent instead of parsing the
+            # conversation's evidence again for each descendant.
+            derived = self.db.execute("""WITH RECURSIVE edges(id,parent_id) AS (
+                SELECT child.id, CASE WHEN json_valid(child.payload) THEN CASE child.type
+                    WHEN 'PublicMessageSegment' THEN json_extract(child.payload,'$.public_message_id')
+                    WHEN 'Stop' THEN json_extract(child.payload,'$.proven_public_response_event') END END
+                FROM events child WHERE child.project=? AND child.conversation=?
+                    AND child.type IN ('PublicMessageSegment','Stop') GROUP BY child.id
+            ), affected(id) AS (
+                SELECT ? UNION SELECT edges.id FROM affected JOIN edges ON edges.parent_id=affected.id
             ) SELECT e.id,e.outcome FROM affected a JOIN events e ON e.id=a.id
-                WHERE e.outcome!='invalidated'""", (event_id, project, event["conversation"])).fetchall()
-            for affected in derived:
-                self.db.execute("INSERT INTO event_invalidations VALUES(?,?,?,?,?,?)",
-                                (project, affected["id"], affected["outcome"], reason, now, event_id))
-                self.db.execute("UPDATE events SET outcome='invalidated' WHERE project=? AND id=?",
-                                (project, affected["id"]))
-                self.db.execute("UPDATE context_faults SET state='done',results='[]' WHERE project=? "
-                                "AND conversation=? AND source_event_id=? AND state IN ('pending','ready')",
-                                (project, event["conversation"], affected["id"]))
+                WHERE e.outcome!='invalidated'""", (project, event["conversation"], event_id)).fetchall()
+            self.db.executemany("INSERT INTO event_invalidations VALUES(?,?,?,?,?,?)",
+                                ((project, row["id"], row["outcome"], reason, now, event_id) for row in derived))
+            affected_ids = encode([row["id"] for row in derived])
+            self.db.execute("UPDATE events SET outcome='invalidated' WHERE project=? "
+                            "AND id IN (SELECT value FROM json_each(?))", (project, affected_ids))
+            self.db.execute("UPDATE context_faults SET state='done',results='[]' WHERE project=? AND conversation=? "
+                            "AND source_event_id IN (SELECT value FROM json_each(?)) AND state IN ('pending','ready')",
+                            (project, event["conversation"], affected_ids))
             self.db.execute("UPDATE projects SET source_epoch=source_epoch+1 WHERE id=?", (project,))
             return {"status": "invalidated", "project": project, "event_id": event_id,
                     "original_outcome": event["outcome"], "reason": reason, "invalidated_at": now, "replayed": False}
@@ -678,7 +683,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         # turn, its original task is fenced, and a later, distinct task stopped.
         stop = self.db.execute(
             "SELECT id,created FROM events WHERE project=? AND conversation=? AND agent IS NULL AND type='Stop' "
-            "AND task_id=? AND task_revision=? AND execution_epoch=? AND task_status=? "
+            "AND task_id=? AND task_revision=? AND execution_epoch=? AND task_status=? AND outcome!='invalidated' "
             "ORDER BY created DESC LIMIT 1",
             (project, conversation, task["id"], task["revision"], task["execution_epoch"], task["status"])).fetchone()
         if stop is None:
@@ -706,7 +711,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             progress = self.db.execute(
                 "SELECT id FROM events WHERE project=? AND conversation=? AND created>? AND created<? "
                 "AND type='PostToolUse' AND agent=? AND assignment_id=? AND operation<>? "
-                "AND outcome NOT IN ('conflict','denied','running','started') "
+                "AND outcome NOT IN ('conflict','denied','running','started','invalidated') "
                 "AND json_extract(payload,'$.turn_id')=? AND json_extract(payload,'$.host_epoch')=? "
                 "ORDER BY created,id LIMIT 1",
                 (project, conversation, operation["created"], stop["created"], operation["agent"],
@@ -841,16 +846,33 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
     def _event(self, project, conversation, kind, payload, event_id=None, task_id=None,
                task_revision=None, agent_id=None, operation_id=None, outcome="unknown",
                task_write_version=None, execution_epoch=None, assignment_id=None, task_status=None, capture_digest=None,
-               _capture_original=None, _public_segment_text=None):
-        text, payload_digest = prepare_event(payload, self.config["event_max_chars"],
+               _capture_original=None, _public_segment_text=None, _native_replay_epoch=None):
+        budget = self.config["event_max_chars"]
+        text, payload_digest = prepare_event(payload, budget,
             _public_segment_text=_public_segment_text if kind == "PublicMessageSegment" else None)
+        ordinary_text = text
+        if _native_replay_epoch is not None and '"truncated":true' in text:
+            body = payload.get("turn_id") if kind == "Stop" else payload.get("tool_response")
+            recorded = json.loads(text)
+            # Leave ordinary Stop projections untouched when their exact turn
+            # already fits. A clipped Post needs a proof of the whole result.
+            if recorded.get("truncated") is True and (kind == "PostToolUse" or recorded.get("turn_id") != body):
+                replay_key = self._native_replay_fingerprint(kind, _native_replay_epoch, body)
+                reserve = len(encode({"_native": replay_key})) - 1
+                compact = json.loads(prepare_event(payload, budget - reserve)[0])
+                # Optional replay proof must not displace the observed result
+                # or the established conflict and tool-identity diagnostics.
+                protected = ("operation_conflict", "legacy_name_conflict", "observed_outcome", "tool_name")
+                if (all(compact.get(key) == recorded.get(key) for key in protected)
+                        and tool_outcome(compact.get("tool_response")) == tool_outcome(recorded.get("tool_response"))):
+                    text = encode({**compact, "_native": replay_key})
         capture_digest = capture_digest or payload_digest
         input_digest = digest(clean(payload["tool_input"])) if "tool_input" in payload else None
         ident = digest([project, event_id]) if event_id else str(uuid.uuid4())
         old = self.db.execute("SELECT * FROM events WHERE id=?", (ident,)).fetchone()
         if old:
             old_digest = old["capture_digest"]
-            equivalent = old["payload"] == text and old_digest == capture_digest
+            equivalent = old["payload"] in (text, ordinary_text) and old_digest == capture_digest
             if not equivalent and (not old_digest or old_digest == capture_digest):
                 # Use the prior projection for historical rows. An unsigned
                 # row cannot prove replay using only newly masked text.
@@ -1117,6 +1139,54 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                     break
         return names
 
+    @staticmethod
+    def _native_replay_fingerprint(kind, epoch, body):
+        from .context_handle_redaction import redact_context_handles
+
+        normalized = body if kind == "Stop" else redact_context_handles(clean(body))
+        return digest([kind, epoch, normalized])[:32]
+
+    def _retired_native_hook(self, project, conversation, agent_id, epoch, kind, operation, turn, capture):
+        if kind == "Stop":
+            # Start from audited corrections so the normal Stop path never
+            # scans the complete chat history looking for a retired turn.
+            rows = self.db.execute("SELECT e.payload FROM event_invalidations i CROSS JOIN events e "
+                                   "WHERE i.project=? AND e.id=i.event_id AND e.project=i.project "
+                                   "AND e.conversation=? AND e.agent IS ? AND e.type='Stop'",
+                                   (project, conversation, agent_id))
+            fingerprint = self._native_replay_fingerprint(kind, epoch, turn)
+            return any(payload.get("_native") == fingerprint
+                       or (payload.get("host_epoch") == epoch and payload.get("turn_id") == turn)
+                       for payload in (json.loads(row["payload"]) for row in rows))
+        from .capture_compat import matches_digest
+        from .context_handle_redaction import redact_context_handles
+
+        rows = self.db.execute("SELECT e.payload,e.capture_digest FROM events e INDEXED BY events_operation "
+                               "JOIN event_invalidations i ON i.project=e.project AND i.event_id=e.id "
+                               "WHERE e.project=? AND e.operation=? AND e.conversation=? AND e.agent IS ? "
+                               "AND e.type='PostToolUse'", (project, operation, conversation, agent_id))
+        response = fingerprint = None
+        for row in rows:
+            payload = json.loads(row["payload"])
+            if payload.get("_native"):
+                if fingerprint is None:
+                    fingerprint = self._native_replay_fingerprint(kind, epoch, capture["tool_response"])
+                if payload["_native"] == fingerprint:
+                    return True
+            if payload.get("host_epoch") != epoch:
+                continue
+            if not projected_evidence(payload) and "tool_response" in payload:
+                if response is None:
+                    response = encode(redact_context_handles(clean(capture["tool_response"])))
+                if response == encode(payload["tool_response"]):
+                    return True
+            # A clipped result may match only when the full capture digest
+            # proves that removing enrichment reproduces the original event.
+            original = {key: value for key, value in capture.items() if key != "tool_input"}
+            if matches_digest(row["capture_digest"], digest(clean(original)), original):
+                return True
+        return False
+
     def handle_hook(self, raw, *, context_delivery=True, expected_epoch=None, _phase_guard=None,
                     _adapter_event_key=None, _adapter_conflict=False, _context_outcome=None,
                     _project_binding=None):
@@ -1181,6 +1251,12 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                     and kind == "UserPromptSubmit" and self.owns_conversation(conversation)):
                 self._rebind_completed_worktree_session(project, conversation, inherited_worktree)
             self.bind_session(project, conversation)
+            native_replay = self.host in {"codex", "dsh"} and (
+                kind == "Stop" and isinstance(turn, str) and bool(turn.strip()) and len(turn) <= 250
+                or kind == "PostToolUse" and bool(operation) and "tool_response" in capture_original)
+            if native_replay and self._retired_native_hook(
+                    project, conversation, agent_id, epoch, kind, operation, turn, capture_original):
+                return retired_replay()
             if kind == "PostToolUse" and event_key:
                 identical_replay = False
                 replay = self.db.execute("SELECT capture_digest,outcome FROM events WHERE id=?",
@@ -1321,7 +1397,8 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                                        task_id=task_id, task_revision=task_revision,
                                        agent_id=agent_id, operation_id=operation, outcome=outcome,
                                        task_write_version=task_write_version, execution_epoch=execution_epoch, assignment_id=assignment_id,
-                                       capture_digest=capture_digest, _capture_original=capture_original)
+                                       capture_digest=capture_digest, _capture_original=capture_original,
+                                       _native_replay_epoch=epoch if native_replay else None)
             if not fresh and event["outcome"] == "invalidated":
                 return retired_replay()
             if fresh and current_prompt and not agent_id and kind == "UserPromptSubmit":

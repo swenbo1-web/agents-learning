@@ -72,6 +72,7 @@ class Module6GovernanceTests(unittest.TestCase):
         with self.r.transaction():
             self.r.db.execute("UPDATE problems SET status='reviewed' WHERE id=?", (problem["id"],))
             self.r.db.execute("DROP TRIGGER governance_feedback_disposition")
+            self.r.db.execute("DROP TRIGGER knowledge_health_pending_feedback_disposition")
             for column in ("disposition", "disposition_reason", "disposition_receipt"):
                 self.r.db.execute("ALTER TABLE knowledge_feedback DROP COLUMN " + column)
         before = self.r.db.execute("SELECT version FROM knowledge_source_versions WHERE project=? AND knowledge_id=? AND revision=?",

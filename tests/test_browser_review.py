@@ -163,6 +163,32 @@ class BrowserReviewTests(unittest.TestCase):
         self.assertEqual(code, 200, receipt)
         self.assertEqual(receipt["status"], "invalidated")
 
+    def test_correction_receipt_updates_only_requested_current_project_cards(self):
+        provider = self.runtime.record_event(self.project, "chat", "AntigravityPublicResponse", {}, outcome="reported")
+        stop = self.runtime.record_event(self.project, "chat", "Stop",
+            {"proven_public_response_event": provider["id"]}, outcome="reported")
+        hidden_segment = self.runtime.record_event(self.project, "chat", "PublicMessageSegment",
+            {"public_message_id": stop["id"]}, outcome="reported")
+        unaffected = self.runtime.record_event(self.project, "chat", "Stop", {}, outcome="reported")
+        foreign = self.runtime.project(self.workspace.parent)
+        external = self.runtime.record_event(foreign, "foreign-chat", "Stop", {}, outcome="reported")
+        self.runtime.invalidate_event(foreign, external["id"], "Independent correction")
+        route = "/api/review/invalidate-event"
+        body = {"event_id": provider["id"], "reason": "Misattributed reply", "confirmed": True,
+                "expected_capture_digest": provider["capture_digest"]}
+        for invalid in ("not an array", [{"id": stop["id"]}], [stop["id"]] * 201):
+            self.assertEqual(self.request(route, {**body, "visible_event_ids": invalid})[0], 400)
+        self.assertEqual(self.runtime.db.execute("SELECT COUNT(*) FROM event_invalidations WHERE project=?",
+                                                  (self.project,)).fetchone()[0], 0)
+        visible = [provider["id"], stop["id"], unaffected["id"], external["id"]]
+        code, receipt = self.request(route, {**body, "visible_event_ids": visible})
+        self.assertEqual(code, 200, receipt)
+        self.assertCountEqual(receipt["invalidated_event_ids"], [provider["id"], stop["id"]])
+        self.assertEqual(self.runtime.db.execute("SELECT outcome FROM events WHERE id=?",
+                                                  (hidden_segment["id"],)).fetchone()[0], "invalidated")
+        self.assertEqual(self.request(route, {**body, "visible_event_ids": visible}),
+                         (200, {**receipt, "replayed": True}))
+
     def test_batch_publication_and_replay_do_not_invoke_models(self):
         identities = [self.candidate("First fact"), self.candidate("Second fact")]
         with patch("agent_learning.admin.subprocess.Popen") as model:

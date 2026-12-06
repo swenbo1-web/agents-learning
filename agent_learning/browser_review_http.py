@@ -13,6 +13,7 @@ from .runtime import ContractError
 MAX_REVIEW_BODY = 32768
 MAX_REVIEW_PLANS = 64
 REVIEW_PLAN_SECONDS = 900
+MAX_CORRECTION_EVENTS = 200
 
 
 def _unique_fields(pairs):
@@ -100,7 +101,8 @@ class ReviewHandlerMixin:
     def _invalidate_review_event(self, body):
         from .runtime_storage import STORAGE_SCHEMA
         required = {"event_id", "reason", "confirmed"}
-        if not required <= set(body) or set(body) - required - {"expected_capture_digest"} or body["confirmed"] is not True:
+        if (not required <= set(body) or set(body) - required - {"expected_capture_digest", "visible_event_ids"}
+                or body["confirmed"] is not True):
             raise ContractError("event correction requires explicit confirmation")
         identity, reason = body["event_id"], body["reason"]
         expected = body.get("expected_capture_digest")
@@ -109,6 +111,11 @@ class ReviewHandlerMixin:
                 or not reason.strip() or len(reason) > 500 or (expected is not None and
                 (not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected)))):
             raise ContractError("invalid event correction identity, reason, or capture digest")
+        visible = body.get("visible_event_ids", [])
+        if (not isinstance(visible, list) or len(visible) > MAX_CORRECTION_EVENTS or any(
+                not isinstance(value, str) or not 1 <= len(value) <= 128 or value.strip() != value
+                or any(ord(char) < 32 for char in value) for value in visible)):
+            raise ContractError("invalid visible event identities for correction")
         if not self.server.event_correction_enabled:
             raise ContractError("event correction requires an explicitly upgraded project database")
         with self.server.snapshot() as db:
@@ -122,7 +129,15 @@ class ReviewHandlerMixin:
                 raise ContractError("event capture changed; refresh the timeline before correcting it")
         runtime = self._review_runtime()
         try:
-            return runtime.invalidate_event(self.server.project, identity, reason, expected_capture_digest=expected)
+            project = self.server.project
+            result = runtime.invalidate_event(project, identity, reason, expected_capture_digest=expected)
+            if visible:
+                # Refresh exact visible cards, including related Stop and excerpt records.
+                placeholders = ",".join("?" for _ in visible)
+                result["invalidated_event_ids"] = [row[0] for row in runtime.db.execute(
+                    f"SELECT id FROM events WHERE project=? AND outcome='invalidated' AND id IN ({placeholders})",
+                    (project, *visible))]
+            return result
         finally:
             runtime.close()
 

@@ -11,6 +11,7 @@ from agent_learning.admin_queue import (REVIEW_ORDER, eligible_query, executor_q
     executor_review_order, install_queue)
 from agent_learning.admin_workload import CASE_VIEW, workload_summary
 from agent_learning.runtime import Runtime
+from agent_learning.runtime_storage import STORAGE_SCHEMA
 
 
 # Keep the previous query independent of the implementation under test.
@@ -236,7 +237,7 @@ class QueueScaling1455Tests(unittest.TestCase):
         self.problem("persisted")
         self.event("persisted-event", "Feedback", "reported", problem="persisted")
         before = self.r.db.execute("PRAGMA user_version").fetchone()[0]
-        self.assertEqual(before, 25)
+        self.assertEqual(before, STORAGE_SCHEMA)
         self.r.db.execute("DROP INDEX events_project_type")
         self.r.db.execute("DROP INDEX candidates_problem_status")
         self.r.close()

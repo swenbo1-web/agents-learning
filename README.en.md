@@ -1380,7 +1380,9 @@ Actual tool failures register follow-up retrieval bound to the task contract and
 
 ## Storage maintenance on demand
 
-**Correct an inaccurate capture.** Expand the event timeline in the local review interface, choose **Mark event as erroneous**, and confirm with a reason. A trusted local terminal can also run `event-invalidate EVENT_ID --reason "reason" --confirm` with an explicit `--workspace`. Invalidation keeps the original record and a correction receipt, and rechecks affected retrieval, context and review sources. Actual failures and recoveries remain evidence. Project evidence archives preserve the invalidation status. The original event payload remains in the local audit and full database backups.
+**Correct an inaccurate capture.** Expand the event timeline in the local review interface, choose **Mark event as erroneous**, and confirm with a reason. The timeline updates related entries on the current page. A trusted local terminal can also run `event-invalidate EVENT_ID --reason "reason" --confirm` with an explicit `--workspace`. Both entry points require the current database schema. Invalidation keeps the local original and a correction receipt and rechecks affected retrieval, context and review sources. Actual failures and recoveries remain evidence. New project evidence archives preserve invalidation status and traceable links while masking affected event and derived text. Full originals remain available in the local audit and full database backups.
+
+Older project archives still verify and restore locally. Re-export from the original project when the sharing check detects material linked to an invalidated event. Repeated text without a source link needs manual review.
 
 Use these commands only for migration, diagnosis or manual maintenance, rather than in every task:
 
