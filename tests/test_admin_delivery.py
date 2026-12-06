@@ -125,10 +125,7 @@ class AdminDeliveryTests(unittest.TestCase):
         class Pipe:
             data = None
 
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
+            def close(self):
                 pass
 
             def write(self, data):
@@ -168,21 +165,71 @@ class AdminDeliveryTests(unittest.TestCase):
                 output, _ = child.communicate(timeout=5)
         self.assertEqual(int(output), 200000)
 
-    def test_blocked_reviewer_pipe_retains_lock_until_the_child_stops(self):
+    def test_blocked_reviewer_pipe_releases_lock_at_input_timeout(self):
         with subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(20)"],
                               stdin=subprocess.PIPE) as child, ExitStack() as handoff:
             try:
                 handoff.enter_context(review_input_lock(self.home, self.p))
                 with self.assertRaises(subprocess.TimeoutExpired):
                     submit_review_input(child, b"x" * 200000, time.monotonic() + 0.2, handoff.pop_all())
-                with self.assertRaisesRegex(ContractError, "being handed off"):
-                    with review_input_lock(self.home, self.p, deadline=time.monotonic()):
-                        self.fail("a timed-out writer still owns the pipe")
+                self.assertIsNone(child.poll())
+                with review_input_lock(self.home, self.p, deadline=time.monotonic()):
+                    pass
             finally:
                 child.kill()
                 child.wait(timeout=5)
             with review_input_lock(self.home, self.p):
                 pass
+
+    def test_timeout_keeps_receipt_and_stops_input_with_inherited_handles(self):
+        from agent_learning import admin_providers
+
+        self.r.config["admin"].update(timeout_seconds=2)
+        started, allow_read, bytes_read = (self.root / name for name in ("started", "read", "bytes"))
+        child_code = (
+            "import pathlib, sys, time\n"
+            "started, allow_read, bytes_read = map(pathlib.Path, sys.argv[1:])\n"
+            "started.touch()\n"
+            "deadline = time.monotonic() + 10\n"
+            "while not allow_read.exists() and time.monotonic() < deadline: time.sleep(.01)\n"
+            "staged = bytes_read.with_suffix('.part')\n"
+            "staged.write_text(str(len(sys.stdin.buffer.read())), encoding='ascii')\n"
+            "staged.replace(bytes_read)\n"
+        )
+        parent_code = (
+            "import subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-B', '-c', *sys.argv[1:]], stdin=sys.stdin.buffer)\n"
+            "time.sleep(15)\n"
+        )
+        launch, build = subprocess.Popen, admin_providers.build_execution
+        payload_size = 262144
+
+        def start(_args, **kwargs):
+            child = launch([sys.executable, "-B", "-c", parent_code, child_code,
+                            str(started), str(allow_read), str(bytes_read)], **kwargs)
+            self.addCleanup(child.wait, timeout=5)
+            return child
+
+        def long_input(*args, **kwargs):
+            return dict(build(*args, **kwargs), stdin_data=b"x" * payload_size)
+
+        try:
+            with (patch.object(admin_providers, "build_execution", side_effect=long_input),
+                  patch("agent_learning.admin.subprocess.Popen", side_effect=start)):
+                result = admin_once(self.r, self.p, self.problem["id"])
+            self.assertTrue(started.is_file())
+            self.assertEqual(result["status"], "timeout_unknown", result)
+            self.assertEqual(result["usage"]["execution"]["reason_code"], "executor_timeout")
+            self.assertEqual(self.r.db.execute("SELECT state,retry_allowed FROM admin_calls").fetchone()[:],
+                             ("timeout_unknown", 0))
+            with review_input_lock(self.home, self.p, deadline=time.monotonic()):
+                self.assertFalse(bytes_read.exists())
+        finally:
+            allow_read.touch()
+            stop = time.monotonic() + 5
+            while not bytes_read.exists() and time.monotonic() < stop:
+                time.sleep(0.01)
+        self.assertLess(int(bytes_read.read_text(encoding="ascii")), payload_size)
 
     def test_reservation_is_not_worker_running_and_is_short(self):
         token = claim_dispatch(self.r, self.p)

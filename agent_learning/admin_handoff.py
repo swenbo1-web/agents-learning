@@ -1,11 +1,11 @@
 """Order a project's evidence corrections and delivery to the local reviewer."""
-from concurrent.futures import Future, TimeoutError
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import errno
+from functools import partial
 from hashlib import sha256
+from io import UnsupportedOperation
 import os
 import subprocess
-from threading import Thread
 import time
 
 
@@ -42,32 +42,73 @@ def review_input_lock(home, project, *, deadline=None):
         yield
 
 
+def _nonblocking_pipe_writer(fd):
+    if os.name != "nt":
+        os.set_blocking(fd, False)
+        return partial(os.write, fd)
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    # Python 3.10/3.11 do not support Windows pipes in os.set_blocking.
+    # WriteFile preserves the exact short-write result on all supported Pythons.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_pipe_mode = kernel.SetNamedPipeHandleState
+    set_pipe_mode.argtypes = (wintypes.HANDLE, wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPDWORD)
+    set_pipe_mode.restype = wintypes.BOOL
+    write_file = kernel.WriteFile
+    write_file.argtypes = (wintypes.HANDLE, ctypes.c_char_p, wintypes.DWORD, wintypes.LPDWORD, ctypes.c_void_p)
+    write_file.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(fd)
+    pipe_nowait = wintypes.DWORD(1)
+    if not set_pipe_mode(handle, ctypes.byref(pipe_nowait), None, None):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def write(data):
+        written = wintypes.DWORD()
+        if not write_file(handle, data, len(data), ctypes.byref(written), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return written.value
+
+    return write
+
+
 def submit_review_input(process, data, deadline, lock):
-    """Transfer the pipe and the lock to a writer until delivery or pipe closure."""
+    """Use deadline-bounded raw writes without leaving work in a background thread."""
     stream = process.stdin
-    completion = Future()
-
-    def deliver():
+    with lock:
         try:
-            with lock, stream:
-                if stream.write(data) != len(data):
-                    raise OSError("administrator input was partially written")
-        except Exception as exc:
-            completion.set_exception(exc)
+            fd = stream.fileno()
+        except (AttributeError, UnsupportedOperation):
+            write = stream.write  # In-memory executor transports have no OS handle.
         else:
-            completion.set_result(None)
+            write = _nonblocking_pipe_writer(fd)
+        offset = 0
+        while offset < len(data):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # The caller stops the direct process before closing stdin.
+                # Bytes already accepted by the pipe cannot be withdrawn.
+                raise subprocess.TimeoutExpired("administrator input", 0)
+            try:
+                written = write(data[offset:offset + 65536])
+            except BlockingIOError:
+                written = 0
+            if written:
+                offset += written
+            else:
+                time.sleep(min(0.01, remaining))
+        stream.close()
+        process.stdin = None
 
-    writer = Thread(target=deliver, name="alp-review-input", daemon=True)
-    try:
-        writer.start()
-    except RuntimeError as exc:
-        lock.close()
-        raise OSError("administrator input writer could not start") from exc
-    # The main thread can kill and reap the executor on timeout. The writer
-    # retains the lock until the pipe closes, even if a child inherited stdin.
-    process.stdin = None
-    remaining = max(0, deadline - time.monotonic())
-    try:
-        completion.result(timeout=remaining)
-    except TimeoutError as exc:
-        raise subprocess.TimeoutExpired("administrator input", remaining) from exc
+
+def stop_review_process(process, *, timed_out=False):
+    """Reap the directly owned child without changing the call's recorded result."""
+    if process is None:
+        return
+    with suppress(OSError, subprocess.TimeoutExpired):
+        if timed_out or process.poll() is None:
+            with suppress(OSError):
+                process.kill()
+            process.wait(timeout=5)

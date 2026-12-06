@@ -50,18 +50,48 @@ def _review_state_guard():
         raise ReviewStateChanged("administrator review context changed before commit") from exc
 
 
+def _assert_review_case(runtime, project, packet, *, check_context=True):
+    problem = packet["problem"]
+    current = runtime.db.execute(
+        "SELECT p.revision, COALESCE(e.revision,0) FROM problems p LEFT JOIN admin_case_epochs e "
+        "ON e.project=p.project AND e.problem=p.id WHERE p.project=? AND p.id=?",
+        (project, problem["id"])).fetchone()
+    if current is None or current[0] != problem["revision"]:
+        raise ContractError("reviewed problem changed")
+    if check_context and current[1] != packet.get("review_context_revision", 0):
+        raise ContractError("review context revision changed")
+
+
 def _assert_review_handoff(runtime, project, reserved):
-    """Recheck the durable call and the evidence before handing input to an executor."""
+    """Recheck the frozen authorization and case before handing off input."""
+    from .admin_control import admission_enabled
     from .review_evidence import assert_available_review_events
 
     validate_review_call(runtime, reserved)
     packet = reserved["packet"]
+    provider = reserved["provider_plan"]
+    phase_context = reserved.get("phase_context")
+    summary_context = reserved.get("summary_context")
+    historical = reserved.get("history_job_id") is not None
+    runtime.assert_admin_executor_snapshot(project, provider, provider.get("conversation"), require_enabled=not historical)
+    if historical:
+        _history_acceptance_guard(runtime, project, reserved)
+    elif not admission_enabled(runtime, project):
+        raise ContractError("administrator admission was disabled")
+    _assert_review_case(runtime, project, packet, check_context=not (phase_context or summary_context))
     assert_available_review_events(runtime, project, packet, source_epoch=reserved.get("source_epoch"))
-    if reserved.get("phase_context"):
+    if phase_context:
         from .phase_review import packet as phase_packet
         if phase_packet(runtime, project, packet["problem"]["id"]) != packet:
             raise ContractError("phase review evidence is no longer available")
-    if reserved.get("summary_context"):
+        for item in packet["items"]:
+            _assert_review_case(runtime, project, item)
+        if runtime.db.execute(
+                "SELECT 1 FROM phase_review_members m LEFT JOIN problems p ON p.project=m.project AND p.id=m.problem_id "
+                "WHERE m.batch_id=? AND m.project=? AND m.state='duplicate_pending' AND m.revision IS NOT p.revision LIMIT 1",
+                (packet["problem"]["id"], project)).fetchone():
+            raise ContractError("duplicate phase review case changed")
+    if summary_context:
         runtime.work_summary_guard(project, packet["problem"]["id"])
 
 
@@ -916,9 +946,10 @@ def _review_window(deadline, timeout):
 
 def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadline=None, _scan_limit=10, _history_job_id=None,
                _history_auto_reference=False):
+    from .admin_control import admission_enabled
     from .history_response_recovery import assert_no_model_work
     assert_no_model_work(runtime)
-    from .admin_handoff import review_input_lock, submit_review_input
+    from .admin_handoff import review_input_lock, stop_review_process, submit_review_input
     from .admin_lifecycle import mark_launch_intent, mark_started
     from .admin_providers import build_execution, collect_antigravity_stream, read_response, resolve_command, launch_error, executor_capability
     from .admin_queue import record_executor_failure, clear_executor_failure, record_dispatch_diagnostic
@@ -955,7 +986,9 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
                             execution=execution_state)
             return {"status": "not_started", "reason": capability["reason"], "call_id": call_id, "usage": usage, **context}
         execution_state["phase"] = "build_execution"
-        temporary = tempfile.TemporaryDirectory(prefix="agent-learning-review-")
+        # Windows descendants can temporarily retain a redirected log handle.
+        # Cleanup must not replace a recorded timeout or skip a history refund.
+        temporary = tempfile.TemporaryDirectory(prefix="agent-learning-review-", ignore_cleanup_errors=True)
         temp = temporary.name
         directory = Path(temp)
         schema_path, output, log_path = directory / "response.schema.json", directory / "result.json", directory / "events.log"
@@ -988,19 +1021,13 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
             env.pop("ALP_DSH_REVIEW_PROFILE", None)
         with log_path.open("wb") as log:
             with runtime.transaction():
+                if _history_job_id is None and not admission_enabled(runtime, project):
+                    usage = _finish(runtime, call_id, "not_started", log_path, started_at, provider_plan,
+                                    execution=execution_state)
+                    return {"status": "disabled", "call_id": call_id, "usage": usage, **context}
                 with _review_state_guard():
                     _assert_review_handoff(runtime, project, reserved)
-                    runtime.assert_admin_executor_snapshot(project, provider_plan, provider_plan.get("conversation"),
-                                                           require_enabled=_history_job_id is None)
-                    if _history_job_id is None and not runtime.admin_effective_config(project)["enabled"]:
-                        usage = _finish(runtime, call_id, "not_started", log_path, started_at, provider_plan,
-                                        execution=execution_state)
-                        return {"status": "disabled", "call_id": call_id, "usage": usage, **context}
                     mark_launch_intent(runtime, call_id, reserved["owner"], reserved["host_epoch"])
-            if _history_job_id is not None:
-                with runtime.transaction():
-                    with _review_state_guard():
-                        runtime.history_guard(project, problem_id, _history_job_id, require_review=True, expected_epoch=epoch)
             deferred = _review_window(_deadline, timeout)
             if deferred:
                 execution_state.update(phase="launch_preflight", reason_code="insufficient_call_window")
@@ -1063,10 +1090,10 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
                         data = None
                 process.communicate(data, timeout=max(0.001, process_deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+                stop_review_process(process, timed_out=True)
                 if output_thread:
-                    output_thread.join(timeout=5)
+                    collector, output_thread = output_thread, None
+                    collector.join(timeout=5)
                 execution_state["reason_code"] = "executor_timeout"
                 if output_state is not None:
                     execution_state["terminal_observed"] = bool(output_state.get("terminal"))
@@ -1081,9 +1108,10 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
                         "call_id": call_id, "usage": usage, **context}
             if output_thread:
                 execution_state["phase"] = "output_collection"
-                output_thread.join(timeout=5)
+                collector, output_thread = output_thread, None
+                collector.join(timeout=5)
                 execution_state["terminal_observed"] = bool(output_state.get("terminal"))
-                if output_thread.is_alive() or output_state["error"]:
+                if collector.is_alive() or output_state["error"]:
                     raise ContractError("administrator output could not be collected completely")
         observed_usage = _observe_usage(log_path, started_at, provider_plan)
         execution_state["phase"] = "process_exit"
@@ -1157,9 +1185,7 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
         state = runtime.db.execute("SELECT state FROM admin_calls WHERE id=?", (call_id,)).fetchone()[0]
         return {"status": state, "error_type": type(exc).__name__, "call_id": call_id, "usage": usage, **context}
     finally:
-        if process is not None and process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
+        stop_review_process(process)
         if output_thread:
             output_thread.join(timeout=5)
         stdin_stream = getattr(process, "stdin", None) if process is not None else None

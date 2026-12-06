@@ -19,20 +19,22 @@ def prepare_feedback(payload, refs, budget):
     return encode({**json.loads(text), **metadata}), digest(clean({**payload, "source_event_refs": refs}))
 
 
+_FEEDBACK_PAYLOAD = "CASE WHEN json_valid(child.payload) THEN child.payload ELSE '{}' END"
+_EXACT_SOURCES = f"json_type({_FEEDBACK_PAYLOAD},'$.source_event_refs') IS 'array'"
+_SAME_SCOPE = ("parent.project=child.project AND parent.conversation=child.conversation "
+               "AND parent.task_id IS child.task_id AND parent.task_revision IS child.task_revision")
+
+
 def feedback_parent_queries(children, *, archive=False, include_child=True, ordered=False):
     """Return two edge queries over a caller-selected `child` event relation."""
     prefix = "archive_" if archive else ""
     sequence = "archive_sequence" if archive else "rowid"
-    raw = "CASE WHEN json_valid(child.payload) THEN child.payload ELSE '{}' END"
-    known = f"json_type({raw},'$.source_event_refs') IS 'array'"
     identity = "child.id," if include_child else ""
     join = "CROSS JOIN" if ordered else "JOIN"
-    same_scope = ("parent.project=child.project AND parent.conversation=child.conversation "
-                  "AND parent.task_id IS child.task_id AND parent.task_revision IS child.task_revision "
-                  f"AND parent.{sequence}<child.{sequence}")
-    exact = (f"SELECT {identity}ref.value FROM {children} {join} json_each({raw},'$.source_event_refs') ref "
+    same_scope = f"{_SAME_SCOPE} AND parent.{sequence}<child.{sequence}"
+    exact = (f"SELECT {identity}ref.value FROM {children} {join} json_each({_FEEDBACK_PAYLOAD},'$.source_event_refs') ref "
              f"{join} {prefix}events parent ON parent.id=ref.value AND {same_scope} "
-             f"WHERE child.type='Feedback' AND {known} AND ref.type='text'")
+             f"WHERE child.type='Feedback' AND {_EXACT_SOURCES} AND ref.type='text'")
     # Older storage contains the case relationship only. A related history
     # link or an observation added after capture cannot establish ancestry.
     legacy = (f"SELECT {identity}parent.id FROM {children} "
@@ -40,10 +42,21 @@ def feedback_parent_queries(children, *, archive=False, include_child=True, orde
               f"{join} {prefix}problem_events source ON source.problem=owner.problem "
               "AND source.role NOT IN ('feedback','history_related') "
               f"{join} {prefix}events parent ON parent.id=source.event AND {same_scope} "
-              f"WHERE child.type='Feedback' AND NOT ({known})")
+              f"WHERE child.type='Feedback' AND NOT ({_EXACT_SOURCES})")
     if archive:
         legacy += " AND owner.project=child.project AND source.project=child.project"
     return exact, legacy
+
+
+def legacy_feedback_descendants():
+    """Expand a correction's affected event IDs through indexed case membership."""
+    return ("SELECT child.id FROM affected "
+            "CROSS JOIN events parent ON parent.id=affected.id "
+            "CROSS JOIN problem_events source ON source.event=affected.id "
+            "AND source.role NOT IN ('feedback','history_related') "
+            "CROSS JOIN problem_events owner ON owner.problem=source.problem AND owner.role='feedback' "
+            f"CROSS JOIN events child ON child.id=owner.event AND {_SAME_SCOPE} AND parent.rowid<child.rowid "
+            f"WHERE child.type='Feedback' AND NOT ({_EXACT_SOURCES})")
 
 
 def feedback_available_sql(event, base_event_available):

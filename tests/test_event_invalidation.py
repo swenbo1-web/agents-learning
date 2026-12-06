@@ -174,6 +174,41 @@ class EventInvalidationTests(unittest.TestCase):
             db.set_progress_handler(None, 0)
         self.assertEqual(count, 201)
 
+    def test_dense_legacy_correction_only_expands_affected_sources(self):
+        earlier = self.event("Feedback")
+        root = self.event(outcome="failed")
+        case = self.runtime._problem(self.project, "chat", "Dense legacy case", "operation", [root["id"]])
+        db = self.runtime.db
+        size = 240
+        attempts = [(f"attempt-{number}", "PostToolUse", "failed", "{}") for number in range(size)]
+        feedback = [(f"legacy-{number}", "Feedback", "reported", "{}") for number in range(size)]
+        independent = self.event("Feedback", payload={"source_event_refs": []})
+        with self.runtime.transaction():
+            db.executemany("INSERT INTO events(id,project,conversation,type,outcome,payload,created) VALUES(?,?,?,?,?,?,0)",
+                           ((identity, self.project, "chat", kind, outcome, payload)
+                            for identity, kind, outcome, payload in attempts + feedback))
+            db.executemany("INSERT INTO problem_events(problem,event,role) VALUES(?,?,?)",
+                           [(case["id"], row[0], "attempt") for row in attempts]
+                           + [(case["id"], identity, "feedback")
+                              for identity in [earlier["id"], independent["id"], *(row[0] for row in feedback)]])
+        remaining = 500
+
+        def step():
+            nonlocal remaining
+            remaining -= 1
+            return int(remaining == 0)
+
+        db.set_progress_handler(step, 1000)
+        try:
+            result = self.runtime.invalidate_event(self.project, root["id"], "confirmed recording error")
+        finally:
+            db.set_progress_handler(None, 0)
+        self.assertEqual(result["status"], "invalidated")
+        self.assertEqual(dict(db.execute("SELECT outcome,COUNT(*) FROM events GROUP BY outcome")),
+                         {"failed": size, "invalidated": size + 1, "reported": 2})
+        self.assertEqual(dict(db.execute("SELECT root_event_id,COUNT(*) FROM event_invalidations GROUP BY root_event_id")),
+                         {root["id"]: size + 1})
+
     def test_schema25_upgrade_preserves_evidence_and_fences_sessions(self):
         event = self.event(outcome="failed")
         access = self.runtime.register_context(self.project, "chat")

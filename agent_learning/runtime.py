@@ -590,11 +590,11 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             now = time.time()
             # Public excerpts and a Stop reconstructed from a public response
             # are projections of their exact source, not independent evidence.
-            # GROUP BY keeps the scoped edges in one intermediate relation.
-            # The recursive step joins it by parent instead of parsing the
-            # conversation's evidence again for each descendant.
-            from .feedback_evidence import feedback_parent_queries
-            exact_feedback, legacy_feedback = feedback_parent_queries("scoped_feedback child")
+            # Direct references are indexed once inside this correction. For
+            # legacy case links, expand only sources reached by the correction
+            # instead of pairing every observation with every old feedback.
+            from .feedback_evidence import feedback_parent_queries, legacy_feedback_descendants
+            exact_feedback, _ = feedback_parent_queries("scoped_feedback child", ordered=True)
             derived = self.db.execute(f"""WITH RECURSIVE scoped_feedback AS (
                 SELECT rowid,* FROM events WHERE project=?1 AND conversation=?2 AND type='Feedback'
             ), relationships(id,parent_id) AS (
@@ -604,13 +604,13 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                 FROM events child WHERE child.project=?1 AND child.conversation=?2
                     AND child.type IN ('PublicMessageSegment','Stop')
                 UNION ALL {exact_feedback}
-                UNION ALL {legacy_feedback}
             ), edges(id,parent_id) AS (
                 SELECT id,parent_id FROM relationships WHERE parent_id IS NOT NULL GROUP BY id,parent_id
             ), affected(id) AS (
                 SELECT ?3 UNION SELECT edges.id FROM affected JOIN edges ON edges.parent_id=affected.id
-            ) SELECT e.id,e.outcome FROM affected a JOIN events e ON e.id=a.id
-                WHERE e.outcome!='invalidated'""", (project, event["conversation"], event_id)).fetchall()
+                UNION {legacy_feedback_descendants()}
+            ) SELECT e.id,e.outcome FROM affected a CROSS JOIN events e ON e.id=a.id
+                WHERE e.project=?1 AND e.outcome!='invalidated'""", (project, event["conversation"], event_id)).fetchall()
             self.db.executemany("INSERT INTO event_invalidations VALUES(?,?,?,?,?,?)",
                                 ((project, row["id"], row["outcome"], reason, now, event_id) for row in derived))
             affected_ids = encode([row["id"] for row in derived])
