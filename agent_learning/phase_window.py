@@ -88,6 +88,7 @@ def activate(runtime, project):
 
 def observe(runtime, project, conversation, task, event):
     if (not task or task["status"] != "active" or not _enabled(runtime, project)
+            or event.get("outcome") == "invalidated"
             or event["type"] not in {"UserPromptSubmit", "SessionStart"}):
         return
     if not _current(runtime, project, conversation, task):
@@ -114,7 +115,7 @@ def task_changed(runtime, project, conversation, previous, task, *, changed_cont
     prompt = runtime.db.execute("SELECT rowid AS source_rowid,* FROM events WHERE project=? AND conversation=? "
         "AND agent IS NULL AND type='UserPromptSubmit' ORDER BY created DESC,rowid DESC LIMIT 1",
         (project, conversation)).fetchone()
-    if not prompt:
+    if not prompt or prompt["outcome"] == "invalidated":
         return
     cfg = runtime.db.execute("SELECT updated FROM phase_review_policies WHERE project=? AND host_scope=?",
                              (project, runtime._session_scope())).fetchone()

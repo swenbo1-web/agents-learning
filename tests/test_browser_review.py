@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from agent_learning.knowledge_browser import make_browser_server
 from agent_learning.runtime import Runtime
+from agent_learning.runtime_storage import STORAGE_SCHEMA
 
 
 class BrowserReviewTests(unittest.TestCase):
@@ -90,6 +91,77 @@ class BrowserReviewTests(unittest.TestCase):
                     {"candidate_ids": [identity], "action": "approve"}, headers=headers)
                 self.assertEqual(status, 403)
         self.assertEqual(self.runtime.db.execute("SELECT COUNT(*) FROM active").fetchone()[0], 0)
+
+    def test_timeline_correction_requires_review_capability_scope_confirmation_and_current_capture(self):
+        event = self.runtime.record_event(self.project, "chat", "Stop", {"last_assistant_message": "Original report"},
+                                          outcome="reported", capture_digest="a" * 64)
+        outside = self.workspace.parent / "outside"
+        outside.mkdir()
+        other = self.runtime.project(outside)
+        foreign = self.runtime.record_event(other, "elsewhere", "Stop", {}, outcome="reported")
+        target = "/api/review/invalidate-event"
+        body = {"event_id": event["id"], "reason": "Incorrect attribution", "confirmed": True,
+                "expected_capture_digest": "a" * 64}
+        code, session = self.request("/api/session")
+        self.assertEqual(code, 200, session)
+        self.assertTrue(session["event_correction_enabled"])
+        code, data = self.request("/api/events")
+        self.assertEqual(code, 200, data)
+        item = next(row for row in data["items"] if row["id"] == event["id"])
+        self.assertEqual((item["can_correct"], item["capture_digest"]), (True, "a" * 64))
+        self.assertFalse(any(row.get("can_correct") for row in data["items"] if row["type"] == "TaskUpdate"))
+
+        for headers in ({"X-Review-Token": None}, {"Origin": None}, {"Origin": "http://outside.example"}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.request(target, body, headers=headers)[0], 403)
+        with patch.object(self.server, "review_enabled", False):
+            self.assertEqual(self.request(target, body)[0], 405)
+        rejected = (
+            ({**body, "confirmed": False}, 400),
+            ({**body, "reason": ""}, 400),
+            ({**body, "project": other}, 400),
+            ({**body, "expected_capture_digest": "b" * 64}, 400),
+            ({key: value for key, value in body.items() if key != "expected_capture_digest"}, 400),
+            ({**body, "event_id": foreign["id"]}, 404),
+        )
+        with patch.object(Runtime, "__init__", side_effect=AssertionError("rejected request started Runtime")):
+            for request_body, status in rejected:
+                with self.subTest(body=request_body):
+                    self.assertEqual(self.request(target, request_body)[0], status)
+        self.assertEqual(self.runtime.db.execute("SELECT COUNT(*) FROM event_invalidations").fetchone()[0], 0)
+        with patch("agent_learning.admin.subprocess.Popen") as model:
+            code, receipt = self.request(target, body)
+            self.assertEqual(code, 200, receipt)
+            self.assertEqual((receipt["event_id"], receipt["project"], receipt["status"], receipt["replayed"]),
+                             (event["id"], self.project, "invalidated", False))
+            self.assertEqual(self.request(target, body), (200, {**receipt, "replayed": True}))
+            model.assert_not_called()
+        code, updated = self.request("/api/events")
+        self.assertEqual(code, 200, updated)
+        invalidated = next(row for row in updated["items"] if row["id"] == event["id"])
+        self.assertEqual(invalidated["outcome"], "invalidated")
+        self.assertNotIn("can_correct", invalidated)
+        self.assertEqual(self.runtime.db.execute("SELECT outcome FROM events WHERE id=?", (foreign["id"],)).fetchone()[0],
+                         "reported")
+
+    def test_timeline_correction_requires_an_upgraded_database_and_supports_legacy_digests(self):
+        event = self.runtime.record_event(self.project, "chat", "Stop", {}, outcome="reported")
+        self.runtime.db.execute("UPDATE events SET capture_digest=NULL WHERE project=? AND id=?",
+                                (self.project, event["id"]))
+        target = "/api/review/invalidate-event"
+        body = {"event_id": event["id"], "reason": "Incorrect observation", "confirmed": True}
+        self.runtime.db.execute(f"PRAGMA user_version={STORAGE_SCHEMA - 1}")
+        try:
+            with patch.object(Runtime, "__init__", side_effect=AssertionError("browser attempted a migration")):
+                code, error = self.request(target, body)
+            self.assertEqual(code, 400, error)
+            self.assertIn("explicitly upgraded", error["error"])
+            self.assertEqual(self.runtime.db.execute("PRAGMA user_version").fetchone()[0], STORAGE_SCHEMA - 1)
+        finally:
+            self.runtime.db.execute(f"PRAGMA user_version={STORAGE_SCHEMA}")
+        code, receipt = self.request(target, body)
+        self.assertEqual(code, 200, receipt)
+        self.assertEqual(receipt["status"], "invalidated")
 
     def test_batch_publication_and_replay_do_not_invoke_models(self):
         identities = [self.candidate("First fact"), self.candidate("Second fact")]

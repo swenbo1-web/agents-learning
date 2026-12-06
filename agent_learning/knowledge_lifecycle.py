@@ -136,6 +136,7 @@ def record_action(runtime, project, request_id, request, action, knowledge_id, r
 
 def validate_restore_support(runtime, project, knowledge_id, revision, reason, refs, validation_level):
     """反例相关恢复必须另有新观察，历史来源和反例自身不能证明已修复。"""
+    from .knowledge_lineage import source_state
     from .runtime import ContractError
 
     feedback = runtime.db.execute("SELECT created FROM knowledge_feedback WHERE project=? AND knowledge_id=? "
@@ -162,7 +163,9 @@ def validate_restore_support(runtime, project, knowledge_id, revision, reason, r
     for ref in refs:
         event = runtime.db.execute("SELECT e.rowid AS event_sequence,e.*,o.conflict,o.decision FROM events e LEFT JOIN operations o "
                                    "ON o.project=e.project AND o.id=e.operation WHERE e.project=? AND e.id=?", (project, ref)).fetchone()
-        if not event or event["conflict"] or event["decision"] == "denied" or event["outcome"] in {"failed", "conflict", "denied"}:
+        if (not event or event["conflict"] or event["decision"] == "denied"
+                or event["outcome"] in {"invalidated", "failed", "conflict", "denied"}
+                or source_state(runtime, project, [ref])["blocked"]):
             raise ContractError("restoration evidence is absent or no longer valid")
         payload = json.loads(event["payload"])
         new_support = ((not feedback or (ref not in old_refs and event["event_sequence"] > watermark))

@@ -23,7 +23,8 @@ from .knowledge_store import KnowledgeStoreMixin
 from .publication_state import PublicationStateMixin
 from .browser_review_http import ReviewHandlerMixin
 from .browser_ui import HTML, CSS, JAVASCRIPT
-from .runtime import CATEGORIES, KNOWLEDGE_KINDS, ContractError, clean
+from .runtime import CATEGORIES, INVALIDATABLE_EVENT_TYPES, KNOWLEDGE_KINDS, ContractError, clean
+from .runtime_storage import STORAGE_SCHEMA
 
 
 MAX_PAGE = 50
@@ -74,8 +75,10 @@ def resolve_browser_project(database, workspace, project_id=None):
 
 
 def _schema(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] not in {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}:
-        raise ContractError("browser requires database schema 11..25; run an explicit upgrade first")
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if not 11 <= version <= STORAGE_SCHEMA:
+        raise ContractError(f"browser requires database schema 11..{STORAGE_SCHEMA}; run an explicit upgrade first")
+    return version
 
 
 class _ReadModel(KnowledgeStoreMixin, CaseStoreMixin, KnowledgeReleaseMixin,
@@ -149,16 +152,16 @@ class BrowserServer(ThreadingHTTPServer):
         from .host_sessions import host_scope_key
         host_scope_key(runtime_host, runtime_instance)
         with contextlib.closing(_connection(self.database)) as db:
-            _schema(db)
-            if review and (db.execute("PRAGMA user_version").fetchone()[0] not in {15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25}
-                           or self.database.name != "runtime.sqlite3"):
-                raise ContractError("review mode requires an existing schema 15..25 runtime database")
-            if admin_control and (db.execute("PRAGMA user_version").fetchone()[0] not in {16, 17, 18, 19, 20, 21, 22, 23, 24, 25} or self.database.name != "runtime.sqlite3"):
-                raise ContractError("administrator control requires an explicitly upgraded schema 16..25 runtime database")
+            version = _schema(db)
+            if review and (version < 15 or self.database.name != "runtime.sqlite3"):
+                raise ContractError(f"review mode requires an existing schema 15..{STORAGE_SCHEMA} runtime database")
+            if admin_control and (version < 16 or self.database.name != "runtime.sqlite3"):
+                raise ContractError(f"administrator control requires an explicitly upgraded schema 16..{STORAGE_SCHEMA} runtime database")
             if not db.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone():
                 raise ContractError("unknown browser project")
         self.project = project
         self.review_enabled = review
+        self.event_correction_enabled = review and version == STORAGE_SCHEMA
         self.admin_control_enabled = admin_control
         self.language = language
         self.runtime_host = runtime_host
@@ -291,6 +294,7 @@ class _Handler(ReviewHandlerMixin, BaseHTTPRequestHandler):
                 if params:
                     raise ContractError("session endpoint takes no query parameters")
                 result = {"project": self.server.project, "review_enabled": self.server.review_enabled,
+                          "event_correction_enabled": self.server.event_correction_enabled,
                           "admin_control_enabled": self.server.admin_control_enabled,
                           "read_only": not (self.server.review_enabled or self.server.admin_control_enabled), "language": self.server.language}
             elif parsed.path in {"/api/admin-control", "/api/admin-control/receipt", "/api/admin-control/publication-preview", "/api/admin-control/history", "/api/admin-control/details"}:
@@ -325,7 +329,8 @@ class _Handler(ReviewHandlerMixin, BaseHTTPRequestHandler):
                         result = control_status(view, self.server.project, include_history=False, details=not params)
             else:
                 with self.server.snapshot() as db:
-                    result = _read_api(db, self.server.project, parsed.path, params)
+                    result = _read_api(db, self.server.project, parsed.path, params,
+                                       event_correction=self.server.event_correction_enabled)
             if parsed.path == "/api/stats":
                 result["read_only"] = not (self.server.review_enabled or self.server.admin_control_enabled)
             payload = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -374,7 +379,7 @@ class _Handler(ReviewHandlerMixin, BaseHTTPRequestHandler):
         self.do_GET()
 
 
-def _read_api(db, project, route, params):
+def _read_api(db, project, route, params, *, event_correction=False):
     contracts = {
         "/api/stats": set(),
         "/api/knowledge-health": {"offset", "limit"},
@@ -520,16 +525,20 @@ def _read_api(db, project, route, params):
                        "WHERE k.project=e.project AND k.id=? AND ref.value=e.id))")
             args.extend((identity, identity))
         total = db.execute("SELECT COUNT(*) " + source, args).fetchone()[0]
-        rows = db.execute("SELECT e.id,e.type,e.outcome,e.created,e.task_id,e.task_revision,e.payload " + source +
+        correction_fields = ",e.capture_digest" if event_correction else ""
+        rows = db.execute("SELECT e.id,e.type,e.outcome,e.created,e.task_id,e.task_revision,e.payload" + correction_fields + " " + source +
                           " ORDER BY e.created DESC,e.id LIMIT ? OFFSET ?", (*args, limit, offset)).fetchall()
         items = []
         for row in rows:
             payload = clean(json.loads(row["payload"]))
             summary = payload.get("summary", payload.get("prompt", payload.get("last_assistant_message",
                                       payload.get("text", payload.get("tool_response", "")))))
-            items.append({**{key: row[key] for key in row.keys() if key != "payload"},
-                          "tool_name": str(payload.get("tool_name", ""))[:200],
-                          "summary": (summary if isinstance(summary, str) else json.dumps(summary, ensure_ascii=False))[:1200]})
+            item = {**{key: row[key] for key in row.keys() if key not in {"payload", "capture_digest"}},
+                    "tool_name": str(payload.get("tool_name", ""))[:200],
+                    "summary": (summary if isinstance(summary, str) else json.dumps(summary, ensure_ascii=False))[:1200]}
+            if event_correction and row["type"] in INVALIDATABLE_EVENT_TYPES and row["outcome"] != "invalidated":
+                item.update(can_correct=True, capture_digest=row["capture_digest"])
+            items.append(item)
         return _page(items, total, offset, limit)
     if route == "/api/admin":
         total = db.execute("SELECT COUNT(*) FROM problems WHERE project=?", (project,)).fetchone()[0]

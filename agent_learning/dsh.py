@@ -652,7 +652,8 @@ class DshAdapter:
         )
         if trajectory is not None:
             result = dict(result, dsh_trajectory=trajectory)
-        if event == "PostToolUse" and normalized["tool_response"].get("isError") is True and not agent_id:
+        if (event == "PostToolUse" and normalized["tool_response"].get("isError") is True and not agent_id
+                and not context_outcome.get("event_invalidated")):
             with r.transaction():
                 self._assert_phase(project, conversation, epoch, generation)
                 operation_id = digest([conversation, normalized["tool_use_id"]])

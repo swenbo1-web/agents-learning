@@ -207,12 +207,23 @@ def restore(runtime, project, event_id, workspace, *, raw=None, reindex=False):
     """Return completed, not_applicable or deferred without confusing a disabled channel with success."""
     from .runtime import ContractError
     from .public_observations import observed_public
+    from .review_evidence import available_event_sql
     if not runtime.db.in_transaction:
         raise ContractError("work restoration requires an existing write transaction")
-    event = runtime.db.execute("SELECT * FROM events WHERE project=? AND id=?", (project, event_id)).fetchone()
+    event = runtime.db.execute(f"SELECT e.*, {available_event_sql('e')} AS source_available FROM events e "
+                               "WHERE project=? AND id=?", (project, event_id)).fetchone()
     if event is None:
         raise ContractError("work recovery source missing")
     event = dict(event)
+    if not event.pop("source_available"):
+        if reindex:
+            memory = "SELECT id FROM work_memories WHERE project=? AND event_id=?"
+            runtime.db.execute(f"DELETE FROM work_memory_fts WHERE project=? AND id IN ({memory})",
+                               (project, project, event_id))
+            runtime.db.execute(f"DELETE FROM work_index_pending WHERE project=? AND memory_id IN ({memory})",
+                               (project, project, event_id))
+        complete(runtime, project, event_id)
+        return {"status": "not_applicable", "reason": "source_invalidated", "indexed": False, "reindexed": False}
     job = runtime.db.execute("SELECT * FROM work_capture_pending WHERE project=? AND event_id=?",
                              (project, event_id)).fetchone()
     capture = {}

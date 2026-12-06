@@ -11,6 +11,7 @@ import time
 from .automatic_relevance import has_constraint as _constraint_request
 
 from .context_handle_redaction import context_handle_value_spans
+from .review_evidence import available_event_sql
 from .work_files import checkout_key, checkout_root, file_links_from_payload, normalize_file_target, current_file_version
 from .workspace_links import file_workspace_roots
 
@@ -39,6 +40,17 @@ def _body_projection(row):
     """Reapply current masking to legacy text without changing source evidence."""
     from .runtime import clean
     return clean(json.loads(row["body"]))
+
+
+def _available_memory_sql(memory):
+    source = available_event_sql("source")
+    classified = (f"json_extract(CASE WHEN json_valid({memory}.body) THEN {memory}.body END,"
+                  "'$.classification_source_event')")
+    return ("NOT EXISTS(SELECT 1 FROM work_memory_sources s JOIN events source "
+            "ON source.project=s.project AND source.id=s.event_id "
+            f"WHERE s.project={memory}.project AND s.memory_id={memory}.id AND NOT {source}) "
+            f"AND NOT EXISTS(SELECT 1 FROM events source WHERE source.project={memory}.project "
+            f"AND source.id IN ({memory}.event_id,{classified}) AND NOT {source})")
 
 
 _THREAD_HEADERS = ("## Referenced chats with Codex:", "## Referenced ChatGPT conversation:")
@@ -634,7 +646,8 @@ class WorkMemoryMixin:
         from .runtime import clean, clip, digest
         if not _config(self)["enabled"]:
             return None
-        event = self.db.execute("SELECT * FROM events WHERE project=? AND id=?", (project, event_id)).fetchone()
+        event = self.db.execute(f"SELECT e.* FROM events e WHERE project=? AND id=? AND {available_event_sql('e')}",
+                                (project, event_id)).fetchone()
         if not event or event["type"] not in {"PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit", "PublicMessageSegment"}:
             return None
         event = dict(event)
@@ -694,6 +707,10 @@ class WorkMemoryMixin:
             elif (classification_source := self._work_verification_source(project, event, payload, raw, stored_name or name)):
                 kind = "verification"
             if not kind:
+                return None
+            if classification_source and not self.db.execute(
+                    f"SELECT 1 FROM events e WHERE project=? AND id=? AND {available_event_sql('e')}",
+                    (project, classification_source)).fetchone():
                 return None
             response = payload.get("tool_response", payload.get("toolResult", payload.get("error", {})))
             response_text = _json(response)
@@ -784,6 +801,9 @@ class WorkMemoryMixin:
     def _work_capture_public_segments(self, project, event, workspace, text, kind, title, completion, coverage, raw):
         """Preserve bounded public message windows as evidence, without reading transcripts."""
         from .runtime import digest
+        if not self.db.execute(f"SELECT 1 FROM events e WHERE project=? AND id=? AND {available_event_sql('e')}",
+                               (project, event["id"])).fetchone():
+            return
         maximum, size = 65536, 1200
         visible = text[:maximum]
         total = (len(visible) + size - 1) // size
@@ -828,11 +848,13 @@ class WorkMemoryMixin:
     def _work_index(self, project, memory_id, body, links):
         from .knowledge_index import terms
         from .runtime import clean
-        body = clean(body)
-        text = " ".join(terms(" ".join([body.get("title", ""), body.get("summary", ""),
-                                        *(item.get("relative_path", "") for item in links)])))
         self.db.execute("DELETE FROM work_memory_fts WHERE project=? AND id=?", (project, memory_id))
-        self.db.execute("INSERT INTO work_memory_fts VALUES(?,?,?)", (project, memory_id, text))
+        if self.db.execute(f"SELECT 1 FROM work_memories m WHERE m.project=? AND m.id=? AND {_available_memory_sql('m')}",
+                           (project, memory_id)).fetchone():
+            body = clean(body)
+            text = " ".join(terms(" ".join([body.get("title", ""), body.get("summary", ""),
+                                            *(item.get("relative_path", "") for item in links)])))
+            self.db.execute("INSERT INTO work_memory_fts VALUES(?,?,?)", (project, memory_id, text))
         self.db.execute("DELETE FROM work_index_pending WHERE project=? AND memory_id=?", (project, memory_id))
 
     def _work_repair_index(self, project, *, limit=16):
@@ -854,10 +876,15 @@ class WorkMemoryMixin:
 
     def work_source_snapshot(self, project, event_id):
         from .runtime import digest
-        event = self.db.execute("SELECT * FROM events WHERE project=? AND id=?", (project, event_id)).fetchone()
+        event = self.db.execute(f"SELECT e.*, {available_event_sql('e')} AS source_available "
+                                "FROM events e WHERE project=? AND id=?", (project, event_id)).fetchone()
         if event is None:
             return {"event_id": event_id, "state": "missing", "source_version": digest([event_id, "missing"])}
         event = dict(event)
+        if not event["source_available"]:
+            return {"event_id": event_id, "state": "invalidated",
+                    "capture_digest": event.get("capture_digest") or digest(json.loads(event["payload"])),
+                    "source_version": digest([event_id, event["payload"], "invalidated"])}
         operation = self.db.execute("SELECT * FROM operations WHERE project=? AND id=?",
             (project, event.get("operation"))).fetchone() if event.get("operation") else None
         current = dict(operation) if operation else {}
@@ -883,6 +910,17 @@ class WorkMemoryMixin:
             if source["event_id"] not in snapshot_cache:
                 snapshot_cache[source["event_id"]] = self.work_source_snapshot(project, source["event_id"])
             snapshots.append(snapshot_cache[source["event_id"]])
+        dependencies = list(snapshots)
+        for reference in (row["event_id"], body.get("classification_source_event")):
+            if isinstance(reference, str):
+                if reference not in snapshot_cache:
+                    snapshot_cache[reference] = self.work_source_snapshot(project, reference)
+                dependencies.append(snapshot_cache[reference])
+        if any(snapshot["state"] == "invalidated" for snapshot in dependencies):
+            return ({"memory_id": row["id"], "revision": row["revision"], "state": "invalidated",
+                     "source_version": digest([row["id"], row["revision"], dependencies]),
+                     "source_changed": True, "automatic_eligible": False, "type": body["type"],
+                     "title": "工作记录来源已失效", "summary": "", "files_count": 0}, [], "source_invalidated")
         mismatch = any(snapshot.get("capture_digest") != source["source_hash"] for source, snapshot in zip(sources, snapshots))
         changed = any(snapshot["source_version"] != source["source_version"] for source, snapshot in zip(sources, snapshots))
         state = ("missing" if any(s["state"] == "missing" for s in snapshots) else "source_changed" if mismatch else
@@ -1020,7 +1058,8 @@ class WorkMemoryMixin:
         result = dict(source_item, files=visible_files, file_state=file_state, file_focus=sorted(focus))
         # The source identity is cached, but a filename-focused index keeps
         # the same title ordering as its visible file relationship preview.
-        result["title"] = _work_display_title(_body_projection(row), files)
+        if result["state"] != "invalidated":
+            result["title"] = _work_display_title(_body_projection(row), files)
         if file_observation is not None:
             result["file_observation"] = file_observation
         if any(item.get("version_unverified") for item in visible_files):
@@ -1039,7 +1078,7 @@ class WorkMemoryMixin:
             raise ContractError(f"work query must be text of at most {query_limit} characters")
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
             raise ContractError("work search limit must be 1..20")
-        clauses, params = ["m.project=?"], [project]
+        clauses, params = ["m.project=?", _available_memory_sql("m")], [project]
         if handoff:
             if not conversation or not workspace or not isinstance(task_state, dict) or not task_state.get("id"):
                 return []
@@ -1244,6 +1283,8 @@ class WorkMemoryMixin:
             if expected_revision is not None and expected_revision != row["revision"]:
                 raise ContractError("work revision changed; search again")
             result = self._work_item(project, row, workspace=workspace)
+            if result["state"] == "invalidated":
+                raise ContractError("work source invalidated; search again")
             if _work_file_risk(result):
                 result["reference_status"] = "file_recheck"
             elif _work_prompt_metadata(result):
@@ -1303,7 +1344,8 @@ class WorkMemoryMixin:
         from .runtime import clean
         evidence = []
         for ref in refs:
-            event = self.db.execute("SELECT id,type,outcome,payload,capture_digest FROM events WHERE project=? AND id=?",
+            event = self.db.execute(f"SELECT id,type,outcome,payload,capture_digest FROM events e WHERE project=? AND id=? "
+                                    f"AND {available_event_sql('e')}",
                                     (project, ref)).fetchone()
             item = dict(event) if event else {"id": ref, "state": "missing"}
             if event:
@@ -1328,6 +1370,11 @@ class WorkMemoryMixin:
         now, count = time.time(), 0
         for item in items[:20]:
             if not isinstance(item, dict) or not all(key in item for key in ("memory_id", "revision", "source_version")):
+                continue
+            if self.db.execute(f"SELECT 1 FROM work_memories m WHERE m.project=? AND m.id=? "
+                               f"AND NOT ({_available_memory_sql('m')})", (project, item["memory_id"])).fetchone():
+                if method == "mcp":
+                    raise ContractError("work source invalidated; search again")
                 continue
             observed_files = item.get("file_state")
             file_state = None
@@ -1478,6 +1525,8 @@ class WorkMemoryMixin:
                                           (project, conversation)).fetchone()
             uncertainty_scope = [_task_key(task), self.session_epoch(), context[0] if context else 0, primary]
             for row in rows:
+                if projections[row["id"]][0]["state"] == "invalidated":
+                    continue
                 source_risk = row["id"] in pending
                 if source_risk and len(risks) >= limit:
                     continue
@@ -1907,6 +1956,8 @@ class WorkMemoryMixin:
                 if not isinstance(snapshot, dict) or not isinstance(snapshot.get("event_id"), str):
                     raise ContractError("invalid work summary source")
                 current = self.work_source_snapshot(project, snapshot["event_id"])
+                if current["state"] == "invalidated":
+                    raise ContractError("work summary source invalidated")
                 if (current.get("capture_digest") != snapshot.get("capture_digest")
                         or snapshot.get("source_version") and current["source_version"] != snapshot["source_version"]):
                     raise ContractError("work summary source changed")
@@ -1968,6 +2019,8 @@ class WorkMemoryMixin:
             if row is not None and row["revision"] == item.get("revision"):
                 current = self._work_item(project, row, workspace=workspace, file_paths=item.get("file_focus"),
                                           preview_query=item.get("_preview_query"), _include_source_risk=True)
+                if current["state"] == "invalidated":
+                    continue
                 if isinstance(item.get("file_observation"), dict):
                     current["file_observation"] = dict(item["file_observation"])
                 if item.get("_uncertainty_token"):

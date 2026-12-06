@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from agent_learning.admin import admin_once
 from agent_learning.admin_lifecycle import claim_call
-from agent_learning.runtime import Runtime
+from agent_learning.runtime import ContractError, Runtime
 from tests.test_module6_queue import fake_reviewer
 
 
@@ -62,6 +62,21 @@ class WorkSummaryWindowTests(unittest.TestCase):
                               (call["call_id"], problem["problem_id"]))
             self.r.db.execute("UPDATE admin_calls SET state=? WHERE id=?", (state, call["call_id"]))
         return call
+
+    def test_invalidated_observation_retires_a_frozen_window_without_a_model_call(self):
+        self.capture("Keep the original scope.", "UserPromptSubmit")
+        delivery = self.capture("Synthetic phase outcome.")
+        pending = self.queue()
+        self.assertEqual(pending["status"], "pending", pending)
+        self.r.db.execute("UPDATE events SET outcome='invalidated' WHERE project=? AND id=?",
+                          (self.p, delivery["id"]))
+        with self.assertRaisesRegex(ContractError, "work_summary_source_changed"):
+            self.r.work_summary_packet(self.p, pending["problem_id"])
+        next_window = self.queue()
+        self.assertEqual(next_window["status"], "insufficient_delta", next_window)
+        self.assertEqual(next_window["source_count"], 1)
+        self.assertEqual(self.link(pending)["state"], "stale")
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
 
     def test_unstarted_window_can_requeue_after_policy_lifecycle_change(self):
         self.sources()

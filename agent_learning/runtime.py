@@ -39,6 +39,13 @@ from .learning_evaluation import LearningEvaluationMixin
 from .semantic_retrieval import SEMANTIC_DEFAULTS, validate_semantic_config
 from .software_updates import DEFAULTS as SOFTWARE_UPDATE_DEFAULTS, validate_config as validate_update_config
 from .redaction import clean_text
+from .runtime_storage import STORAGE_SCHEMA
+
+
+INVALIDATABLE_EVENT_TYPES = frozenset({
+    "PostToolUse", "UserPromptSubmit", "Stop", "PublicMessageSegment", "AssistantMessage",
+    "PublicMessage", "WorkSummary", "HistoryImport", "AntigravityPublicResponse",
+})
 
 CATEGORIES = {"operation", "professional", "project", "mixed", "unknown"}
 TASK_STATUSES = {"active", "delivered", "cancelled", "interrupted", "paused"}
@@ -281,7 +288,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             from .runtime_storage import storage_ready, ensure_host_scope, initialization_guard
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("PRAGMA foreign_keys=ON")
-            if self.db.execute("PRAGMA user_version").fetchone()[0] not in set(range(26)):
+            if not 0 <= self.db.execute("PRAGMA user_version").fetchone()[0] <= STORAGE_SCHEMA:
                 raise ContractError("unsupported runtime database version")
             if storage_ready(self) and self.db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
                 ensure_host_scope(self)
@@ -300,7 +307,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
     def _initialize_storage(self):
         from .runtime_storage import mark_storage_ready
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
-        if version not in set(range(26)):
+        if not 0 <= version <= STORAGE_SCHEMA:
             raise ContractError("unsupported runtime database version")
         self.db.executescript(SCHEMA)
         if version < 2:
@@ -348,9 +355,15 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             install_history_response_recovery(self)
             from .knowledge_health import install as install_knowledge_health
             install_knowledge_health(self)
-            if version and self.db.execute("PRAGMA user_version").fetchone()[0] < 25:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS event_invalidations(
+                project TEXT NOT NULL,event_id TEXT NOT NULL,original_outcome TEXT NOT NULL,
+                reason TEXT NOT NULL,invalidated_at REAL NOT NULL,root_event_id TEXT NOT NULL,
+                PRIMARY KEY(project,event_id))""")
+            if "source_event_id" not in {row[1] for row in self.db.execute("PRAGMA table_info(context_faults)")}:
+                self.db.execute("ALTER TABLE context_faults ADD COLUMN source_event_id TEXT")
+            if 0 < version < STORAGE_SCHEMA:
                 self._fence_runtime_upgrade()
-            self.db.execute("PRAGMA user_version=25")
+            self.db.execute(f"PRAGMA user_version={STORAGE_SCHEMA}")
             mark_storage_ready(self)
 
     def _fence_runtime_upgrade(self):
@@ -532,6 +545,58 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         except BaseException:
             self.db.execute("ROLLBACK")
             raise
+
+    def invalidate_event(self, project, event_id, reason, *, expected_capture_digest=None):
+        """Audit an operator-confirmed recording error and retire its evidence atomically."""
+        from .context_handle_redaction import redact_context_handle_text
+
+        if not isinstance(event_id, str) or not event_id or len(event_id) > 128:
+            raise ContractError("an exact event id is required")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            raise ContractError("an invalidation reason of up to 500 characters is required")
+        if expected_capture_digest is not None and (not isinstance(expected_capture_digest, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", expected_capture_digest)):
+            raise ContractError("invalid expected capture digest")
+        reason = redact_context_handle_text(clean_text(reason.strip()))
+        with self.transaction():
+            event = self.db.execute("SELECT * FROM events WHERE project=? AND id=?", (project, event_id)).fetchone()
+            if not event:
+                raise ContractError("event not found in the current project")
+            if event["type"] not in INVALIDATABLE_EVENT_TYPES:
+                raise ContractError("only eligible evidence observations can be invalidated")
+            if expected_capture_digest is not None and expected_capture_digest != event["capture_digest"]:
+                raise ContractError("event capture changed; refresh the event before invalidating it")
+            previous = self.db.execute("SELECT original_outcome,reason,invalidated_at FROM event_invalidations "
+                                       "WHERE project=? AND event_id=?", (project, event_id)).fetchone()
+            if previous:
+                if previous["reason"] != reason:
+                    raise ContractError("event has already been invalidated")
+                return {"status": "invalidated", "project": project, "event_id": event_id,
+                        **dict(previous), "replayed": True}
+            if event["outcome"] == "invalidated":
+                raise ContractError("event invalidation receipt is missing")
+            now = time.time()
+            # Public excerpts and a Stop reconstructed from a public response
+            # are projections of their exact source, not independent evidence.
+            derived = self.db.execute("""WITH RECURSIVE affected(id) AS (
+                SELECT ? UNION SELECT child.id FROM events child JOIN affected a ON (
+                    CASE WHEN json_valid(child.payload) THEN CASE child.type
+                        WHEN 'PublicMessageSegment' THEN json_extract(child.payload,'$.public_message_id')
+                        WHEN 'Stop' THEN json_extract(child.payload,'$.proven_public_response_event') END END)=a.id
+                WHERE child.project=? AND child.conversation=? AND child.type IN ('PublicMessageSegment','Stop')
+            ) SELECT e.id,e.outcome FROM affected a JOIN events e ON e.id=a.id
+                WHERE e.outcome!='invalidated'""", (event_id, project, event["conversation"])).fetchall()
+            for affected in derived:
+                self.db.execute("INSERT INTO event_invalidations VALUES(?,?,?,?,?,?)",
+                                (project, affected["id"], affected["outcome"], reason, now, event_id))
+                self.db.execute("UPDATE events SET outcome='invalidated' WHERE project=? AND id=?",
+                                (project, affected["id"]))
+                self.db.execute("UPDATE context_faults SET state='done',results='[]' WHERE project=? "
+                                "AND conversation=? AND source_event_id=? AND state IN ('pending','ready')",
+                                (project, event["conversation"], affected["id"]))
+            self.db.execute("UPDATE projects SET source_epoch=source_epoch+1 WHERE id=?", (project,))
+            return {"status": "invalidated", "project": project, "event_id": event_id,
+                    "original_outcome": event["outcome"], "reason": reason, "invalidated_at": now, "replayed": False}
 
     def project(self, cwd):
         binding = self._shared_worktree(cwd)
@@ -898,6 +963,8 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                                     "WHERE e.id=? AND e.project=? AND p.problem=?", (ref, project, problem["id"])).fetchone()
             if not event:
                 raise ContractError("source is absent or outside this problem")
+            if event["outcome"] == "invalidated":
+                raise ContractError("source event explicitly invalidated")
             if event["task_id"] != problem["task_id"] or event["task_revision"] != problem["task_revision"]:
                 raise ContractError("source belongs to another task revision")
             operation = self.db.execute("SELECT conflict,decision FROM operations WHERE project=? AND id=?",
@@ -1053,6 +1120,11 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
     def handle_hook(self, raw, *, context_delivery=True, expected_epoch=None, _phase_guard=None,
                     _adapter_event_key=None, _adapter_conflict=False, _context_outcome=None,
                     _project_binding=None):
+        def retired_replay():
+            if _context_outcome is not None:
+                _context_outcome["event_invalidated"] = True
+            return {}
+
         # 原生身份摘要由适配器核对，不能从 Hook JSON 中注入冲突或更换去重身份。
         if _adapter_event_key is not None or _adapter_conflict:
             if (self.host != "antigravity" or not isinstance(_adapter_event_key, str)
@@ -1111,11 +1183,14 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             self.bind_session(project, conversation)
             if kind == "PostToolUse" and event_key:
                 identical_replay = False
-                replay = self.db.execute("SELECT capture_digest FROM events WHERE id=?", (digest([project, [epoch, event_key]]),)).fetchone()
+                replay = self.db.execute("SELECT capture_digest,outcome FROM events WHERE id=?",
+                                         (digest([project, [epoch, event_key]]),)).fetchone()
                 if replay and replay[0] is not None:
                     from .capture_compat import matches_digest
                     if not matches_digest(replay[0], capture_digest, capture_original):
                         raise ContractError("event id reused with different content")
+                    if replay["outcome"] == "invalidated":
+                        return retired_replay()
                     identical_replay = True
                 if (not identical_replay and tool_id and _adapter_event_key is None
                         and self.db.execute("SELECT 1 FROM events WHERE project=? AND operation=? "
@@ -1123,14 +1198,19 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                     from .capture_compat import legacy_digest
                     old_capture = legacy_digest(capture_original)
                     old_key = [conversation, agent_id, kind, tool_id, old_capture]
-                    old_replay = self.db.execute("SELECT capture_digest FROM events WHERE id=?",
+                    old_replay = self.db.execute("SELECT capture_digest,outcome FROM events WHERE id=?",
                         (digest([project, [epoch, old_key]]),)).fetchone()
                     identical_replay = bool(old_replay and old_replay[0] == old_capture)
-                legacy_replay = (self.db.execute("SELECT capture_digest,payload FROM events WHERE id=?",
+                    if identical_replay and old_replay["outcome"] == "invalidated":
+                        return retired_replay()
+                legacy_replay = (self.db.execute("SELECT capture_digest,payload,outcome FROM events WHERE id=?",
                     (digest([project, [epoch, legacy_event_key]]),)).fetchone() if _adapter_event_key is None else None)
                 if legacy_replay:
                     from .capture_compat import matches_digest
-                    identical_replay |= matches_digest(legacy_replay[0], capture_digest, capture_original)
+                    legacy_matches = matches_digest(legacy_replay[0], capture_digest, capture_original)
+                    if legacy_matches and legacy_replay["outcome"] == "invalidated":
+                        return retired_replay()
+                    identical_replay |= legacy_matches
                 if legacy_replay and legacy_replay[0] is None:
                     legacy_payload = json.loads(legacy_replay["payload"])
                     if not projected_evidence(legacy_payload):
@@ -1140,6 +1220,8 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                         observable["agent_identity_known"] = legacy_payload.get("agent_identity_known", bool(agent_id))
                         from .capture_compat import legacy_digest
                         if legacy_digest(observable) == legacy_digest(capture_original):
+                            if legacy_replay["outcome"] == "invalidated":
+                                return retired_replay()
                             identical_replay = True
                 if identical_replay:
                     previous = self.db.execute("SELECT * FROM operations WHERE project=? AND id=?",
@@ -1240,6 +1322,8 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                                        agent_id=agent_id, operation_id=operation, outcome=outcome,
                                        task_write_version=task_write_version, execution_epoch=execution_epoch, assignment_id=assignment_id,
                                        capture_digest=capture_digest, _capture_original=capture_original)
+            if not fresh and event["outcome"] == "invalidated":
+                return retired_replay()
             if fresh and current_prompt and not agent_id and kind == "UserPromptSubmit":
                 from .phase_turns import observe_prompt
                 observe_prompt(self, project, conversation, event["id"], turn)
@@ -1330,7 +1414,9 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                     self.assert_session_epoch(epoch)
                     if _phase_guard:
                         _phase_guard()
-                    if self.host_epoch() == staged_stop:
+                    if self.host_epoch() == staged_stop and self.db.execute(
+                            "SELECT 1 FROM events WHERE project=? AND id=? AND outcome!='invalidated'",
+                            (project, event["id"])).fetchone():
                         self._capture_delivery(project, conversation, task, event, raw)
                         self._work_capture_safely(project, event["id"], raw["cwd"], raw=raw, summarize=True,
                                                   conversation=conversation, stop_requests_recorded=True)

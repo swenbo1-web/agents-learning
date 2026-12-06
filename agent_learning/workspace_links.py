@@ -308,6 +308,7 @@ def current_file_roots(runtime, project, workspace):
 def open_workspace_link_view(home=None, *, host="codex", host_instance="default"):
     """CLI configuration reads use an existing database; never initialize it."""
     from .runtime import Runtime, DEFAULTS
+    from .runtime_storage import STORAGE_SCHEMA
     default_home = (Path(os.environ["LOCALAPPDATA"]) / "AgentLearning"
                     if os.environ.get("LOCALAPPDATA") else Path.home() / ".local/share/agent-learning")
     selected_home = Path(home or os.environ.get("ALP_HOME") or default_home).absolute()
@@ -318,7 +319,7 @@ def open_workspace_link_view(home=None, *, host="codex", host_instance="default"
     db.row_factory = sqlite3.Row
     try:
         db.execute("PRAGMA query_only=ON")
-        if db.execute("PRAGMA user_version").fetchone()[0] not in set(range(1, 26)):
+        if not 1 <= db.execute("PRAGMA user_version").fetchone()[0] <= STORAGE_SCHEMA:
             _error("workspace commands require an existing supported project database")
         path = Path(os.environ.get("ALP_CONFIG", selected_home / "config.json")).absolute()
         supplied = _read_config(path)

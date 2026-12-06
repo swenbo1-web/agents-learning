@@ -119,7 +119,7 @@ class ReviewPacketMixin:
 
     def _review_packet_snapshot(self, project, problem_id, offset, expected_revision, limit, section):
         from .runtime import ContractError, clean, clip, digest, encode
-        from .review_evidence import raw_packet
+        from .review_evidence import (available_event_sql, invalidated_case_refs, invalidated_case_summary, raw_packet)
 
         problem_row = self.db.execute("SELECT * FROM problems WHERE id=? AND project=?",
                                       (problem_id, project)).fetchone()
@@ -132,12 +132,20 @@ class ReviewPacketMixin:
             raise ContractError("problem changed; restart packet pagination")
         target_required, target = self._review_target(project, problem_id)
         # 内部历史关联仅用于已引用来源的持久追踪，不回流主资料触发重复模型整理。
-        count = self.db.execute("SELECT COUNT(*) FROM problem_events WHERE problem=? AND role!='history_related'", (problem_id,)).fetchone()[0]
+        available = available_event_sql("e")
+        scope = ("FROM problem_events p LEFT JOIN events e ON e.id=p.event AND e.project=? "
+                 "WHERE p.problem=? AND p.role!='history_related' ")
+        count, total = self.db.execute(
+            f"SELECT COALESCE(SUM({available}),0),COUNT(*) " + scope,
+            (project, problem_id)).fetchone()
+        unavailable = invalidated_case_refs(self, project, problem_id) if total != count else []
+        if unavailable:
+            problem["summary"] = invalidated_case_summary(problem["summary"])
         origin = self.db.execute(
             "SELECT e.task_write_version,e.task_status FROM events e JOIN problem_events p ON p.event=e.id "
-            "WHERE p.problem=? AND e.type IN ('Feedback','Stop','PostToolUse') "
+            f"WHERE p.problem=? AND e.project=? AND {available} AND e.type IN ('Feedback','Stop','PostToolUse') "
             # 系统时钟可能给连续事件同一时点；并列时按真实入库顺序取历史起点。
-            "ORDER BY e.created,e.rowid LIMIT 1", (problem_id,)).fetchone()
+            "ORDER BY e.created,e.rowid LIMIT 1", (problem_id, project)).fetchone()
         task = self.task_snapshot(project, problem["task_id"], problem["task_revision"],
                                   origin["task_write_version"] if origin else None) if problem["task_id"] else None
         if task and origin:
@@ -155,10 +163,11 @@ class ReviewPacketMixin:
 
         rows = self.db.execute(
             "SELECT e.*,p.event AS linked_id,p.role,o.conflict AS operation_conflict,o.decision AS operation_decision "
-            "FROM problem_events p LEFT JOIN events e ON e.id=p.event "
+            "FROM problem_events p LEFT JOIN events e ON e.id=p.event AND e.project=? "
             "LEFT JOIN operations o ON o.project=e.project AND o.id=e.operation "
-            "WHERE p.problem=? AND p.role!='history_related' ORDER BY e.created,e.id,p.event LIMIT ? OFFSET ?",
-            (problem_id, _EVENT_WINDOW, offset)).fetchall()
+            f"WHERE p.problem=? AND p.role!='history_related' AND {available} "
+            "ORDER BY e.created,e.id,p.event LIMIT ? OFFSET ?",
+            (project, problem_id, _EVENT_WINDOW, offset)).fetchall()
         window_count = len(rows)
         events = [self._review_event(dict(row)) for row in rows]
         if offset == 0 and count > _EVENT_WINDOW:
@@ -168,10 +177,10 @@ class ReviewPacketMixin:
                                     ("feedback", "DESC"), ("delivery", "DESC"), ("potential_recovery", "DESC")):
                 anchor = self.db.execute(
                     "SELECT e.*,p.event AS linked_id,p.role,o.conflict AS operation_conflict,o.decision AS operation_decision "
-                    "FROM problem_events p LEFT JOIN events e ON e.id=p.event "
+                    "FROM problem_events p LEFT JOIN events e ON e.id=p.event AND e.project=? "
                     "LEFT JOIN operations o ON o.project=e.project AND o.id=e.operation "
-                    "WHERE p.problem=? AND p.role=? ORDER BY e.created " + direction + ",e.id " + direction + " LIMIT 1",
-                    (problem_id, role)).fetchone()
+                    f"WHERE p.problem=? AND p.role=? AND {available} ORDER BY e.created " + direction
+                    + ",e.id " + direction + " LIMIT 1", (project, problem_id, role)).fetchone()
                 if anchor and anchor["linked_id"] not in seen_ids:
                     events.append(self._review_event(dict(anchor)))
                     seen_ids.add(anchor["linked_id"])
@@ -185,6 +194,15 @@ class ReviewPacketMixin:
                   "related_knowledge": [], "related_candidates": [], "offset": offset,
                   "next_offset": offset if count > offset else None, "omitted_count": count,
                   "omission_reasons": [], "missing_refs": []}
+        if unavailable:
+            packet.update(invalidated_source_count=len(unavailable), invalidated_source_signature=digest(unavailable))
+            valid_result = self.db.execute("SELECT 1 " + scope + f"AND {available} AND ("
+                "(e.type='PostToolUse' AND e.outcome IN ('succeeded','failed','call_completed','denied','conflict')) "
+                "OR (e.type IN ('Feedback','Stop','PublicMessageSegment','HistoryImport','WorkSummary',"
+                "'AssistantMessage','PublicMessage') AND e.outcome='reported')) LIMIT 1",
+                (project, problem_id)).fetchone()
+            if not valid_result:
+                packet["invalidated_without_valid_result"] = True
         context_revision = self.db.execute("SELECT revision FROM admin_case_epochs WHERE project=? AND problem=?",
                                             (project, problem_id)).fetchone()
         if context_revision:
@@ -266,7 +284,7 @@ class ReviewPacketMixin:
                 # the real latest Stop or segment is omitted. Never recall from that
                 # stale conclusion merely because it fits the packet budget.
                 latest = self.db.execute("SELECT e.id FROM problem_events p JOIN events e ON e.id=p.event "
-                    "WHERE p.problem=? AND p.role!='history_related' AND e.project=? AND (e.type='Stop' OR "
+                    f"WHERE p.problem=? AND p.role!='history_related' AND e.project=? AND {available} AND (e.type='Stop' OR "
                     "(e.type='PublicMessageSegment' AND json_extract(e.payload,'$.memory_type')='public_summary')) "
                     "ORDER BY e.created DESC,e.id DESC LIMIT 1", (problem_id, project)).fetchone()
                 queries = comparison_queries(problem, task, packet["events"],
@@ -411,7 +429,9 @@ class ReviewPacketMixin:
                             or packet.get("task_snapshot_missing"))
         missing_source = any(event["health"] == "missing" for event in packet["events"])
         target_missing = bool(packet.get("target_required") and packet.get("target_knowledge") is None)
-        packet["incomplete"] = bool(packet["omitted_count"] or offset or task_missing or missing_source or target_missing)
+        no_valid_source = bool(packet.get("invalidated_without_valid_result"))
+        packet["incomplete"] = bool(packet["omitted_count"] or offset or task_missing or missing_source
+                                    or target_missing or no_valid_source)
         packet["evidence_truncated"] = bool(task_missing or missing_source or any(
             isinstance(event["payload"], dict) and event["payload"].get("truncated") for event in packet["events"]))
         first_missing = next((index for index in range(window_count) if index not in selected_set), None)
@@ -424,6 +444,8 @@ class ReviewPacketMixin:
             reasons.append("source_task_snapshot_missing" if packet.get("task_snapshot_missing") else "task_or_problem_projection")
         if missing_source:
             reasons.append("missing_source")
+        if no_valid_source:
+            reasons.append("source_invalidated")
         if target_missing:
             reasons.append("target_knowledge_" + packet.get("target_omitted", "missing"))
         packet["omission_reasons"] = reasons

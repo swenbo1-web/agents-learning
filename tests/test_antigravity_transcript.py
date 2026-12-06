@@ -228,7 +228,7 @@ class AntigravityTranscriptTests(unittest.TestCase):
         self.assertTrue(self.coverage()["available"])
         self.assertEqual(self.coverage()["source"], "antigravity_transcript")
         self.assertTrue(self.r.work_search(self.p, "outbox")["items"])
-        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0], 25)
+        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0], 26)
         self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
 
     def test_native_1_4_7_windows_allow_only_completed_system_ephemeral_steps(self):

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+from .review_evidence import available_event_sql
+
 
 _FIELDS = ("id", "project", "conversation", "task_id", "task_revision", "task_write_version",
            "execution_epoch", "agent", "assignment_id", "type", "outcome", "created")
@@ -26,7 +28,7 @@ def _groups(events):
     groups = {}
     for event in events:
         body = event.get("payload")
-        if (event.get("type") != "PublicMessageSegment" or not isinstance(body, dict)
+        if (event.get("type") != "PublicMessageSegment" or event.get("outcome") == "invalidated" or not isinstance(body, dict)
                 or body.get("memory_type") != "public_summary"):
             continue
         parent = body.get("public_message_id")
@@ -52,7 +54,8 @@ def parent_events(runtime, project, events, *, max_messages=_MAX_MESSAGES):
         rows.extend(runtime.db.execute("SELECT " + fields + ",substr(e.payload,1,?) public_payload,"
             "o.conflict operation_conflict,o.decision operation_decision FROM events e "
             "LEFT JOIN operations o ON o.project=e.project AND o.id=e.operation "
-            "WHERE e.project=? AND e.type='Stop' AND e.id IN (" + ",".join("?" for _ in page) + ")",
+            "WHERE e.project=? AND e.type='Stop' AND e.id IN (" + ",".join("?" for _ in page) + ") AND "
+            + available_event_sql("e"),
             (_MAX_PAYLOAD + 1, project, *page)).fetchall())
     return [_event(row) for row in rows if len(row["public_payload"]) <= _MAX_PAYLOAD]
 

@@ -696,7 +696,9 @@ def _accept_response(runtime, project, reserved, response):
     from .admin_governance import propose_governance
     from .admin_lifecycle import validate_call
     from .admin_queue import remember_check
+    from .review_evidence import assert_available_review_events
     call_id, packet = reserved["call_id"], reserved["packet"]
+    assert_available_review_events(runtime, project, packet)
     history_job_id = reserved.get("history_job_id")
     allowed = {"decision", "reason", "candidate", "missing_evidence", "proposal"}
     if history_job_id or reserved.get("multi_candidate_allowed"):
@@ -969,6 +971,12 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
         with log_path.open("wb") as log:
             with runtime.transaction():
                 with _review_state_guard():
+                    from .review_evidence import assert_available_review_events
+                    assert_available_review_events(runtime, project, reserved["packet"])
+                    if reserved.get("phase_context"):
+                        from .phase_review import packet as phase_packet
+                        if phase_packet(runtime, project, reserved["packet"]["problem"]["id"]) is None:
+                            raise ContractError("phase review evidence is no longer available")
                     runtime.assert_admin_executor_snapshot(project, provider_plan, provider_plan.get("conversation"),
                                                            require_enabled=_history_job_id is None)
                     if reserved.get("summary_context"):

@@ -82,7 +82,7 @@ class FileDiagnosticScaleTests(unittest.TestCase):
             try:
                 self.assertTrue(runtime.db.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
                     "AND name='work_file_observation_conversation'").fetchone())
-                self.assertEqual(runtime.db.execute("PRAGMA user_version").fetchone()[0], 25)
+                self.assertEqual(runtime.db.execute("PRAGMA user_version").fetchone()[0], 26)
                 self.assertEqual(runtime.project(primary), project)
                 self.assertEqual([tuple(row) for row in runtime.db.execute("SELECT * FROM project_paths ORDER BY path")], paths)
                 self.assertEqual(runtime.db.execute("SELECT signature FROM runtime_storage_receipt").fetchone()[0], _signature())

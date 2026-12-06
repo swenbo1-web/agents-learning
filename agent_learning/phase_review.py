@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import time
 
+from .review_evidence import available_event_sql
+
 DEFAULT_POLICY = {"mode": "legacy", "every_phases": 1, "max_wait_seconds": 0, "max_input_tokens": 40000,
                   "max_output_tokens": 4000, "daily_tokens": 1000000}
 PHASE_PREFIX = (
@@ -198,7 +200,7 @@ def arm(runtime, project, conversation, previous, task, *, result_only=False):
             "AND NOT EXISTS(SELECT 1 FROM phase_seal_requests q WHERE q.phase_id=p.id) "
             "AND NOT EXISTS(SELECT 1 FROM events e WHERE e.project=p.project AND e.conversation=p.conversation "
             "AND e.task_id=p.task_id AND e.task_revision=p.task_revision AND e.task_write_version=p.delivery_version "
-            "AND e.type='Stop' AND e.agent IS NULL) "
+            "AND e.type='Stop' AND e.agent IS NULL AND " + available_event_sql("e") + ") "
             "AND NOT EXISTS(SELECT 1 FROM phase_review_batches b,json_each(b.phase_ids) member "
             "WHERE b.project=p.project AND b.host_scope=p.host_scope AND member.value=p.id)",
             (task["write_version"], project, runtime._session_scope(), conversation, task["id"], task["revision"],
@@ -217,8 +219,8 @@ def arm(runtime, project, conversation, previous, task, *, result_only=False):
 def seal(runtime, project, conversation, event_id, *, defer_prepare=False):
     if scope(runtime, project) is None:
         return
-    stop = runtime.db.execute("SELECT task_id,task_revision,task_write_version FROM events WHERE project=? AND id=? "
-        "AND conversation=? AND type='Stop' AND agent IS NULL AND task_status='delivered'",
+    stop = runtime.db.execute("SELECT task_id,task_revision,task_write_version FROM events e WHERE project=? AND id=? "
+        "AND conversation=? AND type='Stop' AND agent IS NULL AND task_status='delivered' AND " + available_event_sql("e"),
         (project, event_id, conversation)).fetchone()
     if not stop:
         return
@@ -252,7 +254,8 @@ def seal_phase(runtime, project, phase, event_id):
             or row["session_epoch"] != runtime.session_epoch() or row["governance_epoch"] != runtime.host_epoch()):
         return False
     task = runtime.task_snapshot(project, row["task_id"], row["task_revision"], row["delivery_version"])
-    stop = runtime.db.execute("SELECT * FROM events WHERE project=? AND id=?", (project, event_id)).fetchone()
+    stop = runtime.db.execute("SELECT * FROM events e WHERE project=? AND id=? AND " + available_event_sql("e"),
+                              (project, event_id)).fetchone()
     if (not task or task["status"] != "delivered" or not stop or stop["type"] != "Stop" or stop["agent"]
             or stop["task_status"] != "delivered"
             or (stop["conversation"], stop["task_id"], stop["task_revision"], stop["task_write_version"])
@@ -277,7 +280,8 @@ def seal_phase(runtime, project, phase, event_id):
         "AND COALESCE(origin.created,e.created)>=? AND COALESCE(origin.created,e.created)<=? "
         "AND COALESCE(origin.rowid,e.rowid)>? AND COALESCE(origin.rowid,e.rowid)<=? "
         "AND e.task_write_version>=? AND e.task_write_version<=? "
-        "AND e.type IN ('UserPromptSubmit','PhaseRequestContext','PublicMessageSegment','Stop') " + _PUBLIC_PREVIEW_FILTER)
+        "AND e.type IN ('UserPromptSubmit','PhaseRequestContext','PublicMessageSegment','Stop') AND "
+        + available_event_sql("e") + " " + _PUBLIC_PREVIEW_FILTER)
     params = (project, row["conversation"], task["id"], task["revision"], row["start_time"], stop["created"],
               first_sequence, stop_sequence, first_write, row["delivery_version"])
     from .phase_delivery_groups import chunk_sources, _FIELDS
@@ -344,9 +348,9 @@ def delivery_registration(runtime, project):
     rows = runtime.db.execute("SELECT id,conversation,task_id,task_revision,task_write_version,task_status,created,"
         "length(payload) AS chars,CASE WHEN json_valid(payload) THEN json_extract(payload,'$.host_epoch') END epoch,"
         "CASE WHEN json_valid(payload) THEN json_type(payload,'$.host_epoch') END epoch_type "
-        "FROM (SELECT id,project,conversation,agent,type,task_id,task_revision,task_write_version,task_status,created,payload "
-        "FROM events ORDER BY rowid DESC LIMIT 128) WHERE project=? AND type='Stop' AND agent IS NULL "
-        "ORDER BY created DESC", (project,)).fetchall()
+        "FROM (SELECT id,project,conversation,agent,type,task_id,task_revision,task_write_version,task_status,created,payload,outcome "
+        "FROM events ORDER BY rowid DESC LIMIT 128) e WHERE project=? AND type='Stop' AND agent IS NULL AND "
+        + available_event_sql("e") + " ORDER BY created DESC", (project,)).fetchall()
     for row in rows:
         if (not runtime.owns_conversation(row["conversation"]) or row["epoch_type"] != "integer"
                 or row["epoch"] != runtime.session_epoch()):
@@ -420,8 +424,9 @@ def status(runtime, project, *, include_health=True):
     local_seal_pending = runtime.db.execute("SELECT COUNT(*) FROM phase_seal_requests q JOIN review_phases p "
         "ON p.id=q.phase_id AND p.project=q.project AND p.host_scope=q.host_scope "
         "AND p.session_epoch=q.session_epoch AND p.governance_epoch=q.governance_epoch "
+        "JOIN events e ON e.project=q.project AND e.id=q.event_id "
         "WHERE q.project=? AND q.host_scope=? AND q.session_epoch=? AND q.governance_epoch=? "
-        "AND p.state='awaiting_stop'", current).fetchone()[0] if exists and seal_table else 0
+        "AND p.state='awaiting_stop' AND " + available_event_sql("e"), current).fetchone()[0] if exists and seal_table else 0
     counts = {r[0]: r[1] for r in rows}
     return {"policy": cfg, "host_scope": runtime._session_scope(), "phases": counts,
             **({"protected_backlog": protected_backlog(runtime, project),
@@ -482,8 +487,11 @@ def source_conversation(runtime, project, problem_id, fallback):
 
 def _case_source(runtime, project, phase):
     from .phase_window import event_bounds
+    stop = runtime.db.execute("SELECT created,rowid FROM events e WHERE project=? AND id=? AND "
+        + available_event_sql("e"), (project, phase["event_id"])).fetchone()
+    if stop is None:
+        return " FROM problems p WHERE 0 ", ()
     first_write, first_sequence = event_bounds(runtime, project, phase)
-    stop = runtime.db.execute("SELECT created,rowid FROM events WHERE id=?", (phase["event_id"],)).fetchone()
     sql = (" FROM problems p WHERE p.project=? AND p.conversation=? AND p.task_id=? AND p.task_revision=? "
         "AND NOT EXISTS(SELECT 1 FROM work_summary_links w WHERE w.problem_id=p.id) "
         "AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.problem_id=p.id) "
@@ -492,9 +500,24 @@ def _case_source(runtime, project, phase):
         "AND origin.id=json_extract(e.payload,'$.public_message_id') WHERE pe.problem=p.id "
         "AND COALESCE(origin.created,e.created)>=? AND COALESCE(origin.created,e.created)<=? "
         "AND COALESCE(origin.rowid,e.rowid)>? AND COALESCE(origin.rowid,e.rowid)<=? "
-        "AND e.task_write_version>=? AND e.task_write_version<=?) ")
+        "AND e.task_write_version>=? AND e.task_write_version<=? AND " + available_event_sql("e") + ") ")
     return sql, (project, phase["conversation"], phase["task_id"], phase["task_revision"], phase["start_time"], stop[0],
                  first_sequence, stop[1], first_write, phase["delivery_version"])
+
+
+def _batch_sources_invalidated(runtime, project, batch, frozen):
+    if runtime.db.execute("SELECT 1 FROM json_each(?) ids JOIN review_phases p ON p.id=ids.value "
+                          "JOIN events e ON e.project=p.project AND e.id=p.event_id "
+                          "WHERE p.project=? AND NOT " + available_event_sql("e") + " LIMIT 1",
+                          (batch["phase_ids"], project)).fetchone():
+        return True
+    from .runtime import encode
+    refs = {source["id"] for item in frozen["items"] for key in ("events", "missing_refs")
+            for source in item.get(key, ()) if isinstance(source, dict) and isinstance(source.get("id"), str)}
+    return bool(refs and runtime.db.execute(
+        "SELECT 1 FROM json_each(?) refs JOIN events e ON e.id=refs.value "
+        "WHERE e.project=? AND NOT " + available_event_sql("e") + " LIMIT 1",
+        (encode(sorted(refs)), project)).fetchone())
 
 
 def _scan_progress(runtime, project, phase, cfg):
@@ -587,6 +610,8 @@ def prepare(runtime, project, *, force=False, _page_budget=3):
             "WHERE m.batch_id=? AND m.revision!=p.revision", (old["problem_id"],)).fetchone()
         if not changed and not active:
             frozen = json.loads(old["packet"])
+            changed = _batch_sources_invalidated(runtime, project, old, frozen)
+        if not changed and not active:
             try:
                 live_cfg = _review_configuration(runtime.admin_effective_config(project),
                     runtime.resolve_admin_executor(project, frozen["executor_conversation"]))
@@ -623,7 +648,8 @@ def prepare(runtime, project, *, force=False, _page_budget=3):
                 ("pending" if ready else "executor_waiting", old["problem_id"]))
     # Retained evidence-wait stages may remain partial indefinitely. Rotate the
     # bounded check window so their first page cannot hide later real updates.
-    phases = runtime.db.execute("SELECT p.*,MAX(p.created,COALESCE(terminal.created,p.created)) ready_since "
+    phases = runtime.db.execute("SELECT p.*,MAX(p.created,COALESCE(terminal.created,p.created)) ready_since,"
+        + available_event_sql("terminal") + " terminal_available "
         "FROM review_phases p LEFT JOIN phase_scan_progress scan ON scan.phase_id=p.id "
         "LEFT JOIN events terminal ON terminal.project=p.project AND terminal.id=p.event_id "
         "WHERE p.project=? AND p.host_scope=? AND p.state IN ('sealed','partial','continuing','routine_deferred') "
@@ -632,6 +658,9 @@ def prepare(runtime, project, *, force=False, _page_budget=3):
         (project, runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch())).fetchall()
     groups, progress, routine_ids = {}, {}, set()
     for phase in phases:
+        if not phase["terminal_available"]:
+            runtime.db.execute("UPDATE review_phases SET state='invalidated' WHERE id=?", (phase["id"],))
+            continue
         scan, dirty = _scan_progress(runtime, project, phase, cfg)
         progress[phase["id"]] = scan
         if not force and is_routine(runtime, project, phase):
@@ -942,7 +971,10 @@ def packet(runtime, project, problem_id, *, _local_recheck=False):
             or row["session_epoch"] != runtime.session_epoch() or row["governance_epoch"] != runtime.host_epoch()
             or row["policy_version"] != cfg["version"] or cfg["mode"] != "phase"):
         raise ContractError("phase review context changed")
-    return json.loads(row["packet"])
+    frozen = json.loads(row["packet"])
+    if _batch_sources_invalidated(runtime, project, row, frozen):
+        raise ContractError("phase review source invalidated")
+    return frozen
 
 
 def accept(runtime, project, reserved, response):

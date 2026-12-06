@@ -149,6 +149,49 @@ class FormalCandidateLineageTests(unittest.TestCase):
         self.assertGreater(after["source_version"], before["source_version"])
         self.assertEqual(after["source_health"], "conflicted")
 
+    def test_invalidated_reported_observation_blocks_pending_and_publication(self):
+        identity, _, _, event, _ = self.origin()
+        plan = prepare_review(self.r, self.p, [identity], "approve")
+        self.assertTrue(plan["ready"])
+        # Exercise consumer behavior on the persisted outcome. The operator
+        # write, idempotency ledger and replay checks have their own tests.
+        self.r.db.execute("UPDATE events SET outcome='invalidated' WHERE project=? AND id=?",
+                          (self.p, event["id"]))
+        self.assertEqual(references.assess(self.r, self.p, identity)["reason"], "source_invalidated")
+        self.assertFalse(prepare_review(self.r, self.p, [identity], "approve")["ready"])
+        with self.assertRaisesRegex(ContractError, "changed"):
+            commit_review(self.r, self.p, plan, "invalidated-approval")
+        with self.assertRaisesRegex(ContractError, "invalidat"):
+            self.r.publish(self.p, identity)
+
+    def test_invalidated_published_source_blocks_transitive_reuse_and_restore(self):
+        origin, _, _, event, _ = self.origin()
+        upstream = self.approve(origin)
+        middle, *_ = self.derived(origin, title="Middle allocator finding", conversation="middle")
+        final, *_ = self.derived(middle)
+        downstream = self.approve(final)
+        independent, *_ = self.candidate(title="Independent benchmark", conversation="benchmark",
+            kind="PostToolUse", outcome="succeeded", validation="tool_success")
+        unrelated = self.approve(independent)
+        before = self.r.read(self.p, downstream["knowledge_id"])
+        unrelated_before = self.r.read(self.p, unrelated["knowledge_id"])
+        self.assertIn("UNVERIFIED_DERIVED_CONCLUSION", self.query())
+
+        self.r.db.execute("UPDATE events SET outcome='invalidated' WHERE project=? AND id=?",
+                          (self.p, event["id"]))
+        original = self.r.read(self.p, upstream["knowledge_id"])
+        self.assertEqual(original["source_health"], "conflicted")
+        self.assertEqual(original["evidence"][0]["source_issue"], "source_invalidated")
+        self.assertEqual(references.assess(self.r, self.p, middle)["reason"], "source_candidate_lineage_blocked")
+        after = self.r.read(self.p, downstream["knowledge_id"])
+        self.assertEqual(after["source_health"], "conflicted")
+        self.assertGreater(after["source_version"], before["source_version"])
+        self.assertEqual(self.r.read(self.p, unrelated["knowledge_id"]), unrelated_before)
+        self.assertNotIn("UNVERIFIED_DERIVED_CONCLUSION", self.query(compact=True))
+        self.r.revoke(self.p, downstream["knowledge_id"], downstream["revision"])
+        with self.assertRaisesRegex(ContractError, "no current valid source"):
+            self.r.restore(self.p, downstream["knowledge_id"], downstream["revision"])
+
     def test_published_upstream_counterexample_and_revocation_propagate(self):
         a, *_ = self.origin()
         upstream = self.r.publish(self.p, a)

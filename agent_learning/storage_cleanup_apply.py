@@ -16,6 +16,7 @@ import zlib
 
 from .host_sessions import host_scope_key
 from .runtime import ContractError
+from .runtime_storage import STORAGE_SCHEMA
 from .storage_cleanup_preview import _BATCH_LIMIT, cleanup_batch, cleanup_plan_id, encode_cleanup
 from .workspace_links import open_workspace_link_view, workspace_project
 
@@ -64,8 +65,8 @@ def _budget(db):
 
 
 def _schema(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] != 25:
-        raise ContractError("diagnostic maintenance requires database schema 25")
+    if db.execute("PRAGMA user_version").fetchone()[0] not in {25, STORAGE_SCHEMA}:
+        raise ContractError("diagnostic maintenance requires database schema 25 or newer supported schema")
 
 
 @contextmanager

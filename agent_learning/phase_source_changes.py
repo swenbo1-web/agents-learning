@@ -7,6 +7,7 @@ from __future__ import annotations
 
 
 def install(runtime):
+    from .review_evidence import available_event_sql
     runtime.db.execute("CREATE TABLE IF NOT EXISTS phase_source_dirty("
         "phase_id TEXT NOT NULL,problem_id TEXT NOT NULL,revision INTEGER NOT NULL,"
         "PRIMARY KEY(phase_id,problem_id))")
@@ -43,7 +44,8 @@ def install(runtime):
                 "LEFT JOIN events origin ON e.type='PublicMessageSegment' AND origin.project=e.project "
                 "AND origin.id=json_extract(e.payload,'$.public_message_id') WHERE pe.problem=c.id "
                 "AND COALESCE(origin.created,e.created)>=p.start_time "
-                "AND COALESCE(origin.created,e.created)<=stop.created)")
+                "AND COALESCE(origin.created,e.created)<=stop.created AND " + available_event_sql("e") + ") AND "
+                + available_event_sql("stop"))
         runtime.db.execute("INSERT INTO phase_source_projection VALUES(1,25)")
 
 

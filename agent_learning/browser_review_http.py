@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import sqlite3
 import time
@@ -65,18 +66,23 @@ class ReviewHandlerMixin:
             if len(types) != 1 or types[0].split(";", 1)[0].strip().lower() != "application/json":
                 raise ContractError("review requests require application/json")
             parsed = urlsplit(self.path)
-            if parsed.query or parsed.path not in {"/api/review/prepare", "/api/review/commit"}:
+            if parsed.query or parsed.path not in {"/api/review/prepare", "/api/review/commit",
+                                                   "/api/review/invalidate-event"}:
                 self._send(404, {"error": "unknown review endpoint"})
                 return
             body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
             if not isinstance(body, dict):
                 raise ContractError("review request must be an object")
-            result = self._prepare_review(body) if parsed.path.endswith("/prepare") else self._commit_review(body)
+            if parsed.path.endswith("/invalidate-event"):
+                result = self._invalidate_review_event(body)
+            else:
+                result = self._prepare_review(body) if parsed.path.endswith("/prepare") else self._commit_review(body)
             self._send(200, result)
         except (ContractError, ValueError, UnicodeError) as exc:
             self._send(400, {"error": str(exc)})
         except LookupError:
-            self._send(404, {"error": "candidate not found in this project"})
+            item = "event" if urlsplit(self.path).path == "/api/review/invalidate-event" else "candidate"
+            self._send(404, {"error": f"{item} not found in this project"})
         except RecursionError:
             self._send(400, {"error": "review request is too deeply nested"})
         except sqlite3.DatabaseError:
@@ -90,6 +96,35 @@ class ReviewHandlerMixin:
         from .runtime import Runtime
         return Runtime(self.server.database.parent, host=self.server.runtime_host,
                        host_instance=self.server.runtime_instance)
+
+    def _invalidate_review_event(self, body):
+        from .runtime_storage import STORAGE_SCHEMA
+        required = {"event_id", "reason", "confirmed"}
+        if not required <= set(body) or set(body) - required - {"expected_capture_digest"} or body["confirmed"] is not True:
+            raise ContractError("event correction requires explicit confirmation")
+        identity, reason = body["event_id"], body["reason"]
+        expected = body.get("expected_capture_digest")
+        if (not isinstance(identity, str) or not 1 <= len(identity) <= 128 or identity.strip() != identity
+                or any(ord(value) < 32 for value in identity) or not isinstance(reason, str)
+                or not reason.strip() or len(reason) > 500 or (expected is not None and
+                (not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected)))):
+            raise ContractError("invalid event correction identity, reason, or capture digest")
+        if not self.server.event_correction_enabled:
+            raise ContractError("event correction requires an explicitly upgraded project database")
+        with self.server.snapshot() as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] != STORAGE_SCHEMA:
+                raise ContractError("event correction requires an explicitly upgraded project database")
+            event = db.execute("SELECT capture_digest FROM events WHERE project=? AND id=?",
+                               (self.server.project, identity)).fetchone()
+            if event is None:
+                raise LookupError
+            if event[0] and expected != event[0]:
+                raise ContractError("event capture changed; refresh the timeline before correcting it")
+        runtime = self._review_runtime()
+        try:
+            return runtime.invalidate_event(self.server.project, identity, reason, expected_capture_digest=expected)
+        finally:
+            runtime.close()
 
     def _prepare_review(self, body):
         from .candidate_review import MAX_BATCH, prepare_review

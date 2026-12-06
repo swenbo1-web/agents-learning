@@ -105,6 +105,27 @@ class HistoryContextTests(unittest.TestCase):
                 self.assertIsNone(raw["task_id"])
         self.assertEqual(packet, self.enriched())
 
+    def test_invalidated_history_is_excluded_and_fences_frozen_references(self):
+        frozen = self.enriched()
+        invalidated = self.related_refs(frozen)[0]
+        self.r.db.execute("UPDATE events SET outcome='invalidated' WHERE project=? AND id=?",
+                          (self.project, invalidated))
+        current = self.enriched()
+        self.assertNotIn(invalidated, self.related_refs(current))
+        self.assertTrue(self.related_refs(current))
+        before = self.role_count()
+        with self.assertRaisesRegex(ContractError, "review evidence was invalidated"):
+            link_history_evidence(self.r, self.project, frozen, self.refs(frozen), self.job)
+        self.assertEqual(self.role_count(), before)
+
+        primary = self.packet["events"][0]["id"]
+        self.r.db.execute("UPDATE events SET outcome='invalidated' WHERE project=? AND id=?",
+                          (self.project, primary))
+        with self.assertRaisesRegex(ContractError, "review evidence was invalidated"):
+            self.enriched()
+        fresh = self.r.review_packet(self.project, self.primary["id"])
+        self.assertNotIn(primary, {event["id"] for event in fresh["events"]})
+
     def test_budget_never_trims_primary_or_cuts_an_event(self):
         base = dict(self.packet, purpose="history_review")
         exact = len(review_instruction(base))

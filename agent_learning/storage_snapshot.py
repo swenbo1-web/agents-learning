@@ -13,6 +13,7 @@ import time
 import zlib
 
 from .runtime import ContractError
+from .runtime_storage import STORAGE_SCHEMA
 from .storage_paths import require_no_sqlite_companions
 from .workspace_links import open_workspace_link_view
 
@@ -75,7 +76,7 @@ def _sqlite_snapshot(path):
         db.execute("PRAGMA trusted_schema=OFF")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         tables = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        if not 1 <= version <= 25 or not _CORE_COLUMNS.keys() <= tables:
+        if not 1 <= version <= STORAGE_SCHEMA or not _CORE_COLUMNS.keys() <= tables:
             raise ContractError("snapshot is not a supported Agent Learning database")
         for name, required in _CORE_COLUMNS.items():
             columns = {row[1] for row in db.execute(f"PRAGMA table_info({name})")}

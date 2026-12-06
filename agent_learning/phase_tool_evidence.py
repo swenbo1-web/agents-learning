@@ -105,9 +105,11 @@ def _token_fits(runtime, project, packet, phase):
 
 
 def _public_text(runtime, project, refs):
+    from .review_evidence import available_event_sql
     result = []
     for identity in refs:
-        row = runtime.db.execute("SELECT type,payload FROM events WHERE project=? AND id=?", (project, identity)).fetchone()
+        row = runtime.db.execute("SELECT type,payload FROM events e WHERE project=? AND id=? AND "
+                                  + available_event_sql("e"), (project, identity)).fetchone()
         if not row:
             continue
         body = json.loads(row["payload"])
@@ -127,11 +129,13 @@ def _manifest_id(phase_id):
 def packet_selection(runtime, project, problem):
     """Expose a bounded receipt without making it independently citable evidence."""
     from .runtime import digest
+    from .review_evidence import available_event_sql
     match = _SUMMARY.fullmatch(problem.get("summary", ""))
     if not match:
         return None
-    row = runtime.db.execute("SELECT substr(payload,1,12001) FROM events WHERE project=? AND id=? "
-        "AND type='PhaseToolEvidenceSelection' AND conversation=? AND task_id=? AND task_revision=?",
+    row = runtime.db.execute("SELECT substr(payload,1,12001) FROM events e WHERE project=? AND id=? "
+        "AND type='PhaseToolEvidenceSelection' AND conversation=? AND task_id=? AND task_revision=? AND "
+        + available_event_sql("e"),
         (project, digest([project, _manifest_id(match[1])]), problem["conversation"],
          problem["task_id"], problem["task_revision"])).fetchone()
     if not row:
@@ -152,7 +156,12 @@ def packet_selection(runtime, project, problem):
             or type(receipt.get("scan_limited")) is not bool or not isinstance(receipt.get("excluded"), dict)
             or type(receipt.get("tool_payload_budget")) is not int):
         return unavailable
-    selected = [item for item in receipt["selected"] if item["problem_id"] == problem["id"]]
+    selected = []
+    for item in receipt["selected"]:
+        if item["problem_id"] == problem["id"] and not runtime.db.execute(
+                "SELECT 1 FROM events e WHERE project=? AND id IN (?,?) AND NOT " + available_event_sql("e"),
+                (project, item.get("event_id"), item.get("public_event_id"))).fetchone():
+            selected.append(item)
     if not selected and receipt["first_problem_id"] != problem["id"]:
         return None
     return {"policy_version": receipt["policy_version"], "scope": "selected_related_tools_only",
@@ -211,7 +220,7 @@ def _attach(runtime, project, phase, task, stop, cases):
     rows = runtime.db.execute("SELECT e.*,o.host_epoch operation_epoch FROM events e JOIN operations o "
         "ON o.project=e.project AND o.id=e.operation WHERE e.project=? AND e.conversation=? "
         "AND e.task_id=? AND e.task_revision=? AND e.agent IS NULL AND e.assignment_id IS NULL "
-        "AND e.type='PostToolUse' AND e.created>=? AND e.created<=? AND e.rowid<=? AND o.host_epoch=? "
+        "AND e.type='PostToolUse' AND e.outcome!='invalidated' AND e.created>=? AND e.created<=? AND e.rowid<=? AND o.host_epoch=? "
         "AND o.task_id=e.task_id AND o.task_revision=e.task_revision AND o.agent IS NULL "
         "AND o.assignment_id IS NULL AND e.rowid>? AND e.task_write_version>=? AND e.task_write_version<=? "
         "AND EXISTS(SELECT 1 FROM task_states s WHERE s.project=e.project AND s.id=e.task_id "

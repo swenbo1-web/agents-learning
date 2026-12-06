@@ -210,7 +210,7 @@ class KnowledgeContextMixin:
                   and isinstance(value, str) and value.strip() and len(value) <= 500}
         return knowledge_filters(values)
 
-    def _queue_fault(self, project, conversation, agent_id, source, epoch, raw):
+    def _queue_fault(self, project, conversation, agent_id, source, epoch, raw, *, source_event_id=None):
         from .runtime import clean, clip, digest, encode
         if not source or not source.get("id") or source.get("revision") is None:
             return
@@ -225,9 +225,9 @@ class KnowledgeContextMixin:
         if count >= 3:
             return
         self.db.execute("INSERT OR IGNORE INTO context_faults(project,conversation,agent,signature,task_id,task_revision,"
-                        "task_write_version,host_epoch,query,tool,state,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "task_write_version,host_epoch,query,tool,state,created,source_event_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (*key, signature, source["id"], source["revision"], source.get("write_version"), epoch,
-             tool + " " + response, tool, "pending", time.time()))
+             tool + " " + response, tool, "pending", time.time(), source_event_id))
         self.db.execute("DELETE FROM context_faults WHERE project=? AND conversation=? AND agent=? "
             "AND signature NOT IN (SELECT signature FROM context_faults WHERE project=? AND conversation=? AND agent=? "
             "ORDER BY created DESC LIMIT 32)", (*key, *key))
@@ -247,6 +247,11 @@ class KnowledgeContextMixin:
         from .knowledge_index import normalized_query_plan, _MAX_QUERY_CHARS
         from .knowledge_output import _summary, _shrink_summary, reference_status
         from .work_memory import _prompt_text
+        def current_prompt_available():
+            return not _source_event_id or self.db.execute(
+                "SELECT 1 FROM events WHERE project=? AND id=? AND outcome!='invalidated'",
+                (project, _source_event_id)).fetchone() is not None
+
         # Only the Antigravity adapter supplies a verified user-step boundary.
         fault_since = _native_user_started if self.host == "antigravity" and delivery == "ephemeral" and not agent_id else None
         # 检索在写事务外进行；最终提交重新核身份、任务及上下文版本。
@@ -254,6 +259,8 @@ class KnowledgeContextMixin:
             epoch = self.assert_session_epoch(expected_epoch)
             if _phase_guard:
                 _phase_guard()
+            if not current_prompt_available():
+                return ""
             if context_handle is not None:
                 self.access_context(project, context_handle, conversation, epoch)
             table, where, key = self._ensure_context(project, conversation, agent_id)
@@ -412,6 +419,8 @@ class KnowledgeContextMixin:
             self.assert_session_epoch(epoch)
             if _phase_guard:
                 _phase_guard()
+            if not current_prompt_available():
+                return ""
             if context_handle is not None:
                 self.access_context(project, context_handle, conversation, epoch)
             current_task = self._retrieval_task(project, conversation, agent_id, context_handle)

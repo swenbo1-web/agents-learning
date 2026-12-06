@@ -37,7 +37,7 @@ def _version(value):
 
 
 def _matches_delivery(event, phase):
-    return bool(event and event["project"] == phase["project"]
+    return bool(event and event["source_available"] and event["project"] == phase["project"]
         and event["conversation"] == phase["conversation"]
         and event["agent"] is None and event["task_status"] == "delivered"
         and event["task_id"] == phase["task_id"] and event["task_revision"] == phase["task_revision"]
@@ -54,15 +54,17 @@ def _antigravity_reason(events, phase):
     for event in events:
         if _matches_delivery(event, phase):
             return _AG_REASONS.get(event["native_result"], _AG_UNKNOWN)
-    if any(e["type"] == "AntigravityStop" and e["agent"] is None
+    if any(e["source_available"] and e["type"] == "AntigravityStop" and e["agent"] is None
            and e["created"] >= phase["created"] for e in events):
         return "antigravity_stop_other_delivery"
     return None
 
 
 def _terminal_query(runtime):
+    # Diagnostics are deliberately metadata-only. Fresh seal and packet
+    # admission separately check links to invalidated public response sources.
     fields = ("e.id,e.project,e.conversation,e.type,e.agent,e.task_status,e.task_id,"
-              "e.task_revision,e.task_write_version,e.created")
+              "e.task_revision,e.task_write_version,e.created,(e.outcome!='invalidated') source_available")
     if runtime.host != "antigravity":
         select = "SELECT " + fields + " FROM events e"
         return select, select, ""

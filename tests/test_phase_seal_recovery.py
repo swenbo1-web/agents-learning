@@ -585,7 +585,7 @@ class PhaseSealRecoveryTests(unittest.TestCase):
         self.addCleanup(reopened.close)
         self.assertIsNotNone(reopened.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='phase_seal_identity_scan'").fetchone())
         self.assertEqual(reopened.db.execute("SELECT signature FROM runtime_storage_receipt WHERE id=1").fetchone()[0], _signature())
-        self.assertEqual(reopened.db.execute("PRAGMA user_version").fetchone()[0], 25)
+        self.assertEqual(reopened.db.execute("PRAGMA user_version").fetchone()[0], 26)
         self.assertEqual(events, [tuple(row) for row in reopened.db.execute("SELECT * FROM events ORDER BY id")])
         self.assertEqual(calls, [tuple(row) for row in reopened.db.execute("SELECT * FROM admin_calls ORDER BY id")])
 

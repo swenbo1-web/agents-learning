@@ -224,6 +224,7 @@ class CaseStoreMixin:
                     raise ContractError("knowledge reference must identify an existing project knowledge revision")
             for ref in refs:
                 if not self.db.execute("SELECT 1 FROM events WHERE id=? AND project=? AND conversation=? "
+                                       "AND outcome!='invalidated' "
                                        "AND task_id IS ? AND task_revision IS ?", (ref, project, conversation_id,
                                        task["id"] if task else None, task["revision"] if task else None)).fetchone():
                     raise ContractError("evidence must belong to the current project, conversation and task revision")

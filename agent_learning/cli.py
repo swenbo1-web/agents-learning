@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import json
 import os
 import sqlite3
@@ -182,6 +183,11 @@ def parser():
     packet.add_argument("--max-chars", type=int)
     packet.add_argument("--section", choices=["events", "task", "target"], default="events")
     sub.add_parser("propose").add_argument("file")
+    invalidate = sub.add_parser("event-invalidate", help="停用明确记错的证据事件并保留审计回执")
+    invalidate.add_argument("event_id")
+    invalidate.add_argument("--reason", required=True)
+    invalidate.add_argument("--expected-capture-digest")
+    invalidate.add_argument("--confirm", action="store_true")
     publish = sub.add_parser("publish")
     publish.add_argument("candidate_id")
     publish.add_argument("--expected-generation", type=int)
@@ -571,6 +577,19 @@ def main(argv=None):
             return 0
         if args.command in {"admin-configure", "work-rebuild"} and not args.workspace:
             raise ContractError(f"{args.command} requires an explicit --workspace")
+        if args.command == "event-invalidate":
+            if not args.confirm or not args.workspace or not Path(args.workspace).is_absolute():
+                raise ContractError("event invalidation requires --confirm and an absolute --workspace")
+            from .workspace_links import open_workspace_link_view, workspace_project
+            with open_workspace_link_view(args.home, host=args.host, host_instance=args.host_instance) as view:
+                project = workspace_project(view, args.workspace)
+            with closing(Runtime(args.home, host=args.host, host_instance=args.host_instance)) as runtime:
+                if workspace_project(runtime, args.workspace) != project:
+                    raise ContractError("workspace project changed; refresh the event before invalidating it")
+                result = runtime.invalidate_event(project, args.event_id, args.reason,
+                                                  expected_capture_digest=args.expected_capture_digest)
+            print(encode(result))
+            return 0
         if args.command.startswith("history-"):
             if not args.workspace:
                 raise ContractError("history commands require an explicit --workspace; installation cwd is not a project choice")

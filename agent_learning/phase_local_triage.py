@@ -237,6 +237,7 @@ def is_routine(runtime, project, phase):
     command cannot be inferred read-only from its name or a successful exit.
     """
     from .phase_review import _case_source
+    from .review_evidence import available_event_sql
     if phase["omitted_sources"]:
         return False
     task = runtime.task_snapshot(project, phase["task_id"], phase["task_revision"], phase["delivery_version"])
@@ -251,7 +252,8 @@ def is_routine(runtime, project, phase):
             or not row["summary"].startswith("阶段公开记录：")
             or "[" + phase["id"] + "] part " not in row["summary"] for row in cases):
         return False
-    stop = runtime.db.execute("SELECT created,rowid FROM events WHERE project=? AND id=?", (project, phase["event_id"])).fetchone()
+    stop = runtime.db.execute("SELECT created,rowid FROM events e WHERE project=? AND id=? AND "
+                              + available_event_sql("e"), (project, phase["event_id"])).fetchone()
     if not stop:
         return False
     from .phase_window import event_bounds
@@ -264,8 +266,8 @@ def is_routine(runtime, project, phase):
         "AND COALESCE(origin.created,e.created)>=? AND COALESCE(origin.created,e.created)<=? "
         "AND COALESCE(origin.rowid,e.rowid)>? AND COALESCE(origin.rowid,e.rowid)<=? "
         "AND (e.task_id IS NULL OR e.task_write_version BETWEEN ? AND ?) "
-        "AND e.type NOT IN ('PhaseWindowStarted','PhaseToolEvidenceSelection') "
-        "ORDER BY COALESCE(origin.created,e.created),e.created,e.rowid LIMIT 41",
+        "AND e.type NOT IN ('PhaseWindowStarted','PhaseToolEvidenceSelection') AND "
+        + available_event_sql("e") + " ORDER BY COALESCE(origin.created,e.created),e.created,e.rowid LIMIT 41",
         (project, phase["conversation"], phase["task_id"], phase["task_revision"], phase["start_time"], stop[0],
          first_sequence, stop[1], first_write, phase["delivery_version"])).fetchall()
     if len(events) > 40 or sum(row["chars"] for row in events) > 16000:

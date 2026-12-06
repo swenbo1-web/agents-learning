@@ -11,6 +11,7 @@ from .admin_control import apply_control, control_summary, readonly_runtime
 from .admin_presets import PRESETS
 from .panel_control import EXPECTED_FIELDS, _project_for_workspace, same_workspace
 from .runtime import ContractError
+from .runtime_storage import STORAGE_SCHEMA
 
 
 def bound_project(runtime, workspace, bound_workspace):
@@ -98,8 +99,8 @@ def read_status(home, workspace, bound_workspace, *, expected_project=None):
         db.set_progress_handler(budget, 1000)
         db.execute("BEGIN")
         try:
-            if db.execute("PRAGMA user_version").fetchone()[0] != 25:
-                raise ContractError("panel requires database schema 25; run an explicit upgrade first")
+            if db.execute("PRAGMA user_version").fetchone()[0] != STORAGE_SCHEMA:
+                raise ContractError(f"panel requires database schema {STORAGE_SCHEMA}; run an explicit upgrade first")
             runtime = readonly_runtime(database, db, "dsh", "default")
             project = _project_for_workspace(runtime, bound_workspace)
             if _project_for_workspace(runtime, workspace) != project:

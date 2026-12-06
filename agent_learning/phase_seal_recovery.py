@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import time
 
+from .review_evidence import available_event_sql
+
 
 def install(runtime):
     runtime.db.execute("CREATE TABLE IF NOT EXISTS phase_seal_requests("
@@ -55,8 +57,9 @@ def request(runtime, project, event_id, workspace, conversation, raw=None):
     from .runtime import clean, encode
     if scope(runtime, project) is None:
         return None
-    event = runtime.db.execute("SELECT * FROM events WHERE project=? AND id=? AND conversation=? "
-        "AND type='Stop' AND agent IS NULL", (project, event_id, conversation)).fetchone()
+    event = runtime.db.execute("SELECT * FROM events e WHERE project=? AND id=? AND conversation=? "
+        "AND type='Stop' AND agent IS NULL AND " + available_event_sql("e"),
+        (project, event_id, conversation)).fetchone()
     if not event or not event["task_id"] or event["task_status"] != "delivered":
         return None
     if runtime.host == "antigravity":
@@ -97,8 +100,10 @@ def request(runtime, project, event_id, workspace, conversation, raw=None):
 
 
 def pinned_event(runtime, project, phase_id, fallback):
-    row = runtime.db.execute("SELECT event_id FROM phase_seal_requests WHERE project=? AND phase_id=? "
-        "AND host_scope=? AND session_epoch=? AND governance_epoch=?", (project, phase_id,
+    row = runtime.db.execute("SELECT q.event_id FROM phase_seal_requests q "
+        "JOIN events e ON e.project=q.project AND e.id=q.event_id WHERE q.project=? AND q.phase_id=? "
+        "AND q.host_scope=? AND q.session_epoch=? AND q.governance_epoch=? AND " + available_event_sql("e"),
+        (project, phase_id,
         runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch())).fetchone()
     if row and runtime.host == "antigravity":
         from .antigravity_stop_diagnostics import accepts_public_stop
@@ -123,14 +128,18 @@ def recover(runtime, project, *, limit=8, force=False):
         raise ContractError("stage recovery requires a writer transaction")
     if scope(runtime, project) is None:
         return
-    terminal_filter = ""
-    request_filter = ""
+    current = (project, runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch())
+    runtime.db.execute("DELETE FROM phase_seal_requests WHERE phase_id IN (SELECT q.phase_id "
+        "FROM phase_seal_requests q JOIN events e ON e.project=q.project AND e.id=q.event_id "
+        "WHERE q.project=? AND q.host_scope=? AND q.session_epoch=? AND q.governance_epoch=? AND NOT "
+        + available_event_sql("e") + " ORDER BY q.created LIMIT ?)", (*current, limit))
+    terminal_filter = "AND " + available_event_sql("first") + " "
+    request_filter = "AND " + available_event_sql("original") + " "
     if runtime.host == "antigravity":
         from .antigravity_stop_diagnostics import complete_public_filter
         _discard_partial_antigravity_requests(runtime, project, limit)
-        terminal_filter = "AND " + complete_public_filter("first") + " "
-        request_filter = ("AND EXISTS(SELECT 1 FROM events original WHERE original.project=q.project "
-                          "AND original.id=q.event_id AND " + complete_public_filter("original") + ") ")
+        terminal_filter += "AND " + complete_public_filter("first") + " "
+        request_filter += "AND " + complete_public_filter("original") + " "
     # A pre-savepoint write can itself fail. Reconstruct only an exact original
     # Stop bound to the delivered write version, never the latest conversation.
     missing = runtime.db.execute("SELECT p.*,e.id original_stop FROM review_phases p "
@@ -163,7 +172,8 @@ def recover(runtime, project, *, limit=8, force=False):
             runtime.db.execute("RELEASE phase_seal_missing_request")
     now = time.time()
     rows = runtime.db.execute("SELECT q.* FROM phase_seal_requests q JOIN review_phases p ON p.id=q.phase_id "
-        "AND p.project=q.project WHERE q.project=? AND q.host_scope=? AND q.session_epoch=? AND q.governance_epoch=? "
+        "AND p.project=q.project JOIN events original ON original.project=q.project AND original.id=q.event_id "
+        "WHERE q.project=? AND q.host_scope=? AND q.session_epoch=? AND q.governance_epoch=? "
         "AND p.state='awaiting_stop' AND (? OR q.next_try<=?) " + request_filter + "ORDER BY q.next_try,q.created LIMIT ?",
         (project, runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch(), int(force), now, limit)).fetchall()
     for row in rows:

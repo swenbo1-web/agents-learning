@@ -336,7 +336,7 @@ class CaseCaptureMixin:
             return
         attempts = self._operation_attempts(project, operation)
         if outcome in {"failed", "conflict"}:
-            self._queue_fault(project, conversation, agent_id, source, epoch, raw)
+            self._queue_fault(project, conversation, agent_id, source, epoch, raw, source_event_id=event["id"])
             summary = f"{raw.get('tool_name', 'unknown tool')} {outcome}: " + clip(
                 encode(clean(raw.get("tool_response"))), 300)
             refs = [item["id"] for item in attempts] + [event["id"]]

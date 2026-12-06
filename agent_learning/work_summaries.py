@@ -135,6 +135,7 @@ class WorkSummaryMixin:
                             _checkout_key=None, _continuation=False):
         """阶段结束或已接受窗口的本地续排；不扫描项目或会话文件，不调用模型。"""
         from .runtime import digest, encode
+        from .work_memory import _available_memory_sql
 
         settings = _settings(self, project)
         if not settings["summary_enabled"] or not self.admin_policy(project)["enabled"]:
@@ -173,6 +174,7 @@ class WorkSummaryMixin:
                 "e.business_digest AS business_digest FROM work_memories m "
                 "JOIN events e ON e.id=m.event_id AND e.project=m.project "
                 "WHERE m.project=? AND m.conversation=? AND m.workspace_key=? "
+                f"AND {_available_memory_sql('m')} "
                 "AND ((m.task_id IS ? AND m.task_revision IS ?) OR m.task_id IS NULL) AND m.agent IS NULL "
                 "AND COALESCE(json_extract(m.body,'$.completion'),'complete')='complete' "
                 "AND e.type NOT IN ('HistoryImport','WorkSummaryRequested') "
@@ -276,7 +278,7 @@ class WorkSummaryMixin:
                               task_revision=row["task_revision"], task_binding_known=row["task_id"] is not None,
                               agent=row["agent"])
                          for row in rows]
-            if any(snapshot.get("state") in {"missing", "changed", "unavailable"} for snapshot in snapshots):
+            if any(snapshot.get("state") in {"missing", "changed", "unavailable", "invalidated"} for snapshot in snapshots):
                 return {"status": "needs_evidence", "source_count": len(rows), "invocations": 0}
             identity = digest({"conversation": conversation, "workspace_key": checkout,
                                "task_id": task.get("id"), "task_revision": task.get("revision"), "sources": snapshots,
@@ -341,6 +343,7 @@ class WorkSummaryMixin:
     def work_summary_guard(self, project, problem_id, *, accepted_call_id=None):
         """返回用途快照；关闭、换号、改任务、变更来源时禁止旧摘要写回。"""
         from .runtime import ContractError, digest
+        from .work_memory import _available_memory_sql
 
         link = _link(self, project, problem_id)
         if link is None:
@@ -366,15 +369,17 @@ class WorkSummaryMixin:
         snapshots = json.loads(link["source_snapshots"])
         for snapshot in snapshots:
             current = self.work_source_snapshot(project, snapshot["event_id"])
-            if (current.get("capture_digest"), current.get("source_version"), current.get("state")) != (
+            if current.get("state") == "invalidated" or (
+                    current.get("capture_digest"), current.get("source_version"), current.get("state")) != (
                     snapshot.get("capture_digest"), snapshot.get("source_version"), snapshot.get("state")):
                 raise ContractError("work_summary_source_changed")
         refs = list(dict.fromkeys(snapshot["event_id"] for snapshot in snapshots))
         if not refs:
             raise ContractError("work_summary_source_changed")
         marks = ",".join("?" for _ in refs)
-        bindings = self.db.execute(f"SELECT task_id,task_revision FROM work_memories WHERE project=? "
-                                   f"AND event_id IN ({marks})", (project, *refs)).fetchall()
+        bindings = self.db.execute(f"SELECT task_id,task_revision FROM work_memories m WHERE m.project=? "
+                                   f"AND m.event_id IN ({marks}) AND {_available_memory_sql('m')}",
+                                   (project, *refs)).fetchall()
         if len(bindings) != len(refs):
             raise ContractError("work_summary_source_changed")
         link["purpose"] = "work_summary"

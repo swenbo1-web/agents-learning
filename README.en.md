@@ -819,11 +819,11 @@ Default installations can share the same default directory. For a custom directo
 
 Review cases manually through a separate administrator interface, or configure a CLI knowledge reviewer for the corresponding host; DSH supports v1.4.40 or later. An admin skill is guidance; the default native MCP role remains worker. See [administrator setup](#optional-administrator-executor). Automatic review, scheduling, publication and remote services remain disabled by default. Local SQLite sharing is on one device; sharing across devices needs separate synchronization.
 
-Current source v1.4.74 uses schema **25**, internal publication protocol **25**, and formal/work/semantic indexes **7/3/1**. Routine deferral, terminal capture and phase backlogs are checked separately. Manual historical queries, guides, risk notices and strict task handoffs remain available. Partial public responses are not complete phase delivery. Update and reload shared-database hosts together; installation enables no administrator, history or publication policy. Real-task acceptance is separate.
+Current source v1.4.74 uses schema **26**, internal publication protocol **25**, and formal/work/semantic indexes **7/3/1**. Routine deferral, terminal capture and phase backlogs are checked separately. Manual historical queries, guides, risk notices and strict task handoffs remain available. Partial public responses are not complete phase delivery. Update and reload shared-database hosts together. Installation enables no administrator, history or publication policy. Real-task acceptance is separate.
 
 Upgrade Antigravity or DSH with its matching `--host` and `--upgrade`. Omitted workspace/home bindings are preserved; explicit changes update both MCP and Hooks. Update a custom Codex MCP entry's runtime paths as described below. Old exports and runtime copies are retained, and external knowledge/configuration is untouched. Reload or reinstall host caches and review changed entries. Hosts can share one fixed runtime release but update their own export directories.
 
-Before sharing a database with older installations, stop the relevant runtimes, back up the database, update every installation to the same compatible version, and reload. A partial upgrade leaves schema 24 and earlier runtimes, including 1.4.1, unable to open schema 25. Retaining an old export does not make an already migrated database readable by old code.
+Stop the runtimes that share the database and back it up, then update and reload all connected hosts. Event correction requires schema 26, and opening an upgraded database requires a runtime that supports that schema.
 
 ### Custom knowledge directory in Codex
 
@@ -893,7 +893,7 @@ python -B scripts/learning.py relocate-installation-backups --installation "$lea
 The full read-only preview checks release identity, workspace/home bindings, managed content and extras. Changed, unknown or actively referenced entries stay in place. Relocation preserves all contents and attempts rollback on failure; it changes neither knowledge nor the active installation or host configuration. `--keep` recommends recoverable releases within the visible page; **it never deletes files**. Large inventories require new previews for each batch. DSH uses the same CLI maintenance commands. The UI inventory does not hash releases or authorize relocation.
 
 
-Restart Codex after updating the local source directory and review changed Hook definitions. Existing MCP processes may still use the old runtime; an update receipt does not confirm that they switched. Reload the plugin through the host installation entry if its cache remains old. Refresh Antigravity's registered UI bridge with `install-ui --upgrade` and update the active DSH profile's export as applicable. All shared-database hosts must use a schema-25-compatible runtime before reconnecting. Upgrading does not enable administrators, historical review or publication. [Official local plugin update guidance](https://developers.openai.com/plugins/build/plugins)
+Restart Codex after updating the local source directory and review changed Hook definitions. Existing MCP processes can retain the old runtime, so verify the active plugin after reloading. Refresh Antigravity's registered UI bridge with `install-ui --upgrade` and update the active DSH profile's export as applicable. Use a schema-26-compatible runtime for every host before reconnecting to the upgraded database. Administrators, historical review and publication follow their existing settings. [Official local plugin update guidance](https://developers.openai.com/plugins/build/plugins)
 
 ### Interpreter diagnostics and repair (1.1.5)
 
@@ -1162,7 +1162,7 @@ Immutable sanitized source versions, locations and receipts live in the independ
 
 ## Current version and compatibility
 
-**Current source version 1.4.74 uses schema/internal publication protocol 25 and formal/work/optional semantic indexes 7/3/1.** It distinguishes protocol completion from business success, capture acknowledgement from task delivery, and eligible work from protected phase backlogs. Old call locks, unknown usage and publication policy remain; old model requests are not retried and completed receipts are not backfilled. Update and reload shared-database hosts together; a source update does not mean existing installations or downloadable releases were updated.
+**Current source version 1.4.74 uses schema 26, internal publication protocol 25 and formal/work/optional semantic indexes 7/3/1.** It records protocol completion, business results, capture acknowledgements, task delivery and phase eligibility separately. The upgrade preserves existing call locks, unknown usage, publication policy and completed receipts. Update and reload shared-database hosts together.
 
 The following entries describe changes and release status at the time of each historical version:
 
@@ -1379,6 +1379,8 @@ Source states for all exposed knowledge are tracked in a versioned ledger. Probl
 Actual tool failures register follow-up retrieval bound to the task contract and host version. Each task contract, Agent and host version processes at most three different error signatures. Duplicate callbacks, the plugin's own tools and failures without a verifiable task do not trigger it. Local retrieval occurs at the next continuation, restoration or tool pre-event. A normal new prompt prioritizes the current question and leaves old failures for later events. When the budget is insufficient, bounded references are cached for later delivery without another search. Late failures from an old task do not enter a new task, and child Agents use their fixed assignment. Follow-up retrieval does not call an administrator model or add execution permission.
 
 ## Storage maintenance on demand
+
+**Correct an inaccurate capture.** Expand the event timeline in the local review interface, choose **Mark event as erroneous**, and confirm with a reason. A trusted local terminal can also run `event-invalidate EVENT_ID --reason "reason" --confirm` with an explicit `--workspace`. Invalidation keeps the original record and a correction receipt, and rechecks affected retrieval, context and review sources. Actual failures and recoveries remain evidence. Project evidence archives preserve the invalidation status. The original event payload remains in the local audit and full database backups.
 
 Use these commands only for migration, diagnosis or manual maintenance, rather than in every task:
 

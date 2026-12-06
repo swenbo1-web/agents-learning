@@ -776,7 +776,8 @@ class AntigravityAdapter:
                 # Missing archive evidence stays missing and cannot be promoted.
                 source_id = digest([project, key])
                 archived = self.runtime.db.execute("SELECT payload FROM events WHERE project=? AND conversation=? "
-                    "AND type='UserPromptSubmit' AND id=?", (project, conversation, source_id)).fetchone()
+                    "AND type='UserPromptSubmit' AND id=? AND outcome!='invalidated'",
+                    (project, conversation, source_id)).fetchone()
                 if archived and digest(json.loads(archived[0]).get("prompt")) == digest(text):
                     return source_id
                 return None
@@ -832,7 +833,8 @@ class AntigravityAdapter:
             post_id = digest([project, ["antigravity-public-response", conversation, keys["PostInvocation"]]])
             input_id = digest([project, ["antigravity-public-input", conversation, keys["PreInvocation"]]])
             def event_payload(identity, kind):
-                row = r.db.execute("SELECT payload FROM events WHERE project=? AND conversation=? AND id=? AND type=?",
+                row = r.db.execute("SELECT payload FROM events WHERE project=? AND conversation=? AND id=? AND type=? "
+                                   "AND outcome!='invalidated'",
                                    (project, conversation, identity, kind)).fetchone()
                 return row[0] if row else None
             window_raw = event_payload(window_id, "AntigravityPublicWindow")
@@ -1305,8 +1307,10 @@ class AntigravityAdapter:
                 if event == "PostToolUse":
                     # error 空只证明原生回调完成；没有退出码或后台结果，绝不宣称成功。
                     normalized["tool_response"] = {"isError": bool(observed["error"]), "error": observed["error"]}
+                context_outcome = {}
                 result = r.handle_hook(normalized, context_delivery=False, expected_epoch=epoch, _phase_guard=phase_guard,
-                                       _adapter_event_key=event_key, _adapter_conflict=conflict)
+                                       _adapter_event_key=event_key, _adapter_conflict=conflict,
+                                       _context_outcome=context_outcome)
                 if event == "PreToolUse":
                     denial = result.get("hookSpecificOutput", {})
                     if conflict or denial.get("permissionDecision") == "deny":
@@ -1314,7 +1318,7 @@ class AntigravityAdapter:
                     else:
                         output = {"decision": "ask", "reason": "Agent Learning: execution checks passed; retain host approval."}
                 else:
-                    if observed["error"]:
+                    if observed["error"] and not context_outcome.get("event_invalidated"):
                         with r.transaction():
                             phase_guard()
                             # observe 的孤儿结果没有工具前置任务绑定。仅把当前任务

@@ -321,6 +321,7 @@ class KnowledgeStoreMixin:
                 reason="explicit restore", actor="operator", expected_epoch=None, evidence_refs=None):
         from .runtime import ContractError
         from .knowledge_equivalence import fingerprint_query, same_presentation_claim
+        from .knowledge_lineage import source_state
         from .knowledge_lifecycle import action_request, lifecycle_state, record_action, request_identity, validate_restore_support
 
         if not isinstance(expected_revision, int) or isinstance(expected_revision, bool) or expected_revision < 1:
@@ -365,6 +366,9 @@ class KnowledgeStoreMixin:
                     self._validate_sources(project, source_body)
                 except ContractError:
                     continue
+                if source_state(self, project, source_body["evidence_refs"],
+                                ancestors=(source["candidate_id"],))["blocked"]:
+                    continue
                 valid_source = source["candidate_id"]
                 break
             if not valid_source:
@@ -398,13 +402,17 @@ class KnowledgeStoreMixin:
             if not row or not linked:
                 evidence.append({"event_id": ref, "outcome": "missing", "health": "missing", "current_tool_success": False})
                 continue
-            health = "conflicted" if row["conflict"] else "denied" if row["decision"] == "denied" else "valid"
+            invalidated = row["outcome"] == "invalidated"
+            health = ("conflicted" if invalidated or row["conflict"] else
+                      "denied" if row["decision"] == "denied" else "valid")
             lineage = source_state(self, project, [ref], evaluation=_lineage_evaluation)
             if lineage["blocked"]:
                 health = "conflicted"
             evidence.append({"event_id": ref, "type": row["type"], "outcome": row["outcome"], "created": row["created"], "sequence": row["sequence"],
                              "health": health, "current_tool_success": health == "valid" and row["type"] == "PostToolUse"
                              and row["outcome"] == "succeeded"})
+            if invalidated:
+                evidence[-1]["source_issue"] = "source_invalidated"
             if lineage["sources"] or lineage["blocked"]:
                 evidence[-1]["candidate_lineage"] = lineage
         return evidence

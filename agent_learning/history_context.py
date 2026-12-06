@@ -135,13 +135,15 @@ def _archive_event(runtime, project, source, row):
 
 
 def _events(runtime, project, source):
+    from .review_evidence import available_event_sql
+    available = available_event_sql("e")
+    evidence = ("FROM problem_events p JOIN events e ON e.id=p.event AND e.project=? "
+                f"WHERE p.problem=? AND p.role<>'history_related' AND {available} ")
     rows = runtime.db.execute(
-        "SELECT e.*,p.role FROM problem_events p JOIN events e ON e.id=p.event "
-        "WHERE p.problem=? AND p.role<>'history_related' ORDER BY e.created,e.id LIMIT ?",
-        (source["id"], MAX_EVENTS)).fetchall()
+        "SELECT e.*,p.role " + evidence + "ORDER BY e.created,e.id LIMIT ?",
+        (project, source["id"], MAX_EVENTS)).fetchall()
     total = runtime.db.execute(
-        "SELECT COUNT(*) FROM problem_events WHERE problem=? AND role<>'history_related'",
-        (source["id"],)).fetchone()[0]
+        "SELECT COUNT(*) " + evidence, (project, source["id"])).fetchone()[0]
     return [_archive_event(runtime, project, source, row) for row in rows], total
 
 
@@ -159,7 +161,7 @@ def _related_item(source, events, total, matched, score):
 def enrich_history_packet(runtime, project, packet, job_id, *, max_chars=None):
     """Add at most two sources/four whole events without trimming the packet."""
     from .review_packet import review_instruction
-    from .review_evidence import prefer_short_refs, raw_packet
+    from .review_evidence import assert_available_review_events, prefer_short_refs, raw_packet
     from .runtime import ContractError, encode
 
     limit = runtime.config["admin"]["max_input_chars"] if max_chars is None else max_chars
@@ -172,6 +174,11 @@ def enrich_history_packet(runtime, project, packet, job_id, *, max_chars=None):
     result.pop("related_history", None)
     with _transaction(runtime):
         primary = _primary(runtime, project, result, job_id)
+        assert_available_review_events(runtime, project, result)
+        if result.get("invalidated_source_count"):
+            # The database summary predates redaction. Never use its terms
+            # to enrich a packet after any primary source was invalidated.
+            return prefer_short_refs(result, lambda value: len(review_instruction(value)) <= limit)
         query = _tokens(primary["summary"])
         if not query or len(review_instruction(result)) >= limit:
             return prefer_short_refs(result, lambda value: len(review_instruction(value)) <= limit)
@@ -251,6 +258,7 @@ def link_history_evidence(runtime, project, packet, refs, job_id):
     review revision or mark another source as reviewed.
     """
     from .runtime import ContractError, encode
+    from .review_evidence import assert_available_review_events, available_event_sql
 
     if (not isinstance(refs, list) or not refs or len(refs) > 512
             or not all(isinstance(ref, str) and ref for ref in refs)):
@@ -259,6 +267,7 @@ def link_history_evidence(runtime, project, packet, refs, job_id):
         raise ContractError("history evidence requires an enriched history review packet")
     with _transaction(runtime, write=True):
         primary = _primary(runtime, project, packet, job_id)
+        assert_available_review_events(runtime, project, packet)
         primary_events = packet.get("events") or []
         if not isinstance(primary_events, list) or not all(isinstance(event, dict) for event in primary_events):
             raise ContractError("invalid primary history event list")
@@ -288,8 +297,9 @@ def link_history_evidence(runtime, project, packet, refs, job_id):
                 raise ContractError("related history must use distinct nonprimary source materials")
             materials.add(source["material_id"])
             total = runtime.db.execute(
-                "SELECT COUNT(*) FROM problem_events WHERE problem=? AND role<>'history_related'",
-                (source["id"],)).fetchone()[0]
+                "SELECT COUNT(*) FROM problem_events p JOIN events e ON e.id=p.event AND e.project=? "
+                f"WHERE p.problem=? AND p.role<>'history_related' AND {available_event_sql('e')}",
+                (project, source["id"])).fetchone()[0]
             if total != item.get("event_count"):
                 raise ContractError("related history evidence count changed")
             for event in item["events"]:

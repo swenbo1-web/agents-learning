@@ -31,6 +31,7 @@ const fetch=async(url,options)=>{
  else if(url.startsWith('/api/candidates?')){if(failRefresh)throw new Error('offline refresh');data={items:[],total:0,offset:20,next_offset:null};}
  else if(url==='/api/stats')data={project_id:'test',knowledge_active:1,workload:{stages:{pending_review:0}}};
  else if(url.startsWith('/api/review/prepare')){const body=JSON.parse(options.body);data={plan_id:'plan',expires_at:Date.now()/1000+3600,plan:{plan_digest:'digest',action:body.action,ready:true,items:body.candidate_ids.map(id=>({candidate_id:id,title:id,status:'candidate',preflight:{publishable:true,issues:[],warnings:[]}}))}};}
+ else if(url==='/api/review/invalidate-event')data={status:'invalidated',project:'test',event_id:JSON.parse(options.body).event_id};
  else if(url.startsWith('/api/review/commit')){published=true;data={request_id:JSON.parse(options.body).request_id,action:'approve',status:'committed',results:[{candidate_id:'c1',status:'published',knowledge_id:'knowledge',revision:1}]};}
  else if(url.startsWith('/api/review-receipt'))data={found:false};
  else if(url.startsWith('/api/revisions')||url.startsWith('/api/actions')||url.startsWith('/api/events'))data={items:[],total:0,next_offset:null};
@@ -49,7 +50,25 @@ const opener=get('opener');opener.dataset.detailKey='candidate:c1';
   assert.equal(get('detail-dialog').open,true);assert.equal(win.scrollY,1480);
   assert.equal(context.document.documentElement.classList.contains('reading-open'),true);
  }
- if(['history_failure','history_paging','history_cache','history_inflight','history_stale'].includes(scenario)){
+ if(scenario==='event_correction'){
+  const event=run("({id:'exact-event',type:'Stop',outcome:'reported',can_correct:true,capture_digest:'a'.repeat(64)})");context.timelineEvent=event;
+  assert.equal(run('eventCard(timelineEvent)').children.some(x=>x.tagName==='DETAILS'),false);
+  run("state.session={project:'test',review_enabled:true,event_correction_enabled:true};state.language='zh-CN';");
+  const card=run('eventCard(timelineEvent)'),details=card.children.find(x=>x.tagName==='DETAILS');
+  assert.equal(details.children[0].textContent,'标记事件有误');
+  const button=details.children.find(x=>x.tagName==='BUTTON'),reason=details.children.find(x=>x.tagName==='LABEL').children.find(x=>x.tagName==='TEXTAREA');
+  await button.listeners.click[0]();
+  assert.equal(requests.filter(x=>x.options.method==='POST').length,0);
+  assert.equal(card.children.at(-1).textContent,'请填写原因后再确认。');
+  reason.value='  Incorrect attribution  ';await button.listeners.click[0]();
+  const posts=requests.filter(x=>x.url==='/api/review/invalidate-event');
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].options.headers['X-Review-Token'],'review');
+  assert.deepEqual(JSON.parse(posts[0].options.body),{event_id:'exact-event',reason:'Incorrect attribution',confirmed:true,expected_capture_digest:'a'.repeat(64)});
+  assert.equal(card.children[0].textContent,'Stop · 已标记有误');
+  assert.equal(details.hidden,true);
+  assert.equal(run('eventCard(timelineEvent)').children.some(x=>x.tagName==='DETAILS'),false);
+ }else if(['history_failure','history_paging','history_cache','history_inflight','history_stale'].includes(scenario)){
   run("state.session={admin_control_enabled:true};state.adminToken='admin';state.adminData={enabled:true,recovery:{history_separate:true,capture:{},blocked_reviews:[]}};");
   await run('loadAdminHistory()');assert.equal(run('adminHistoryPage.items[0].id'),'batch-0');
   if(scenario==='history_failure'){
@@ -159,7 +178,7 @@ class BrowserReaderUITests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required to execute the shipped UI")
     def test_reading_approval_recovery_and_scroll_preservation(self):
-        for scenario in ("detail", "cancel", "single", "batch", "refresh_failure", "disconnect", "detail_failure", "unknown", "rapid_reopen", "history_failure", "history_paging", "localized_errors", "history_cache", "history_inflight", "history_stale"):
+        for scenario in ("detail", "cancel", "single", "batch", "refresh_failure", "disconnect", "detail_failure", "unknown", "rapid_reopen", "history_failure", "history_paging", "localized_errors", "history_cache", "history_inflight", "history_stale", "event_correction"):
             with self.subTest(scenario=scenario):
                 result = subprocess.run([shutil.which("node"), "-e", HARNESS],
                                         input=json.dumps({"script": JAVASCRIPT, "scenario": scenario}),

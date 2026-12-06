@@ -17,6 +17,39 @@ REFERENCE_PREFIX = (
 )
 
 
+def available_event_sql(event):
+    """An invalidated observation and its known public derivatives are unavailable."""
+    def link(alias, field):
+        return f"json_extract(CASE WHEN json_valid({alias}.payload) THEN {alias}.payload END,'$.{field}')"
+    return (f"(COALESCE({event}.outcome,'')!='invalidated' AND CASE "
+            f"WHEN {event}.type IN ('Stop','PublicMessageSegment','PhaseRequestContext') THEN NOT EXISTS("
+            "SELECT 1 FROM events invalidated_parent LEFT JOIN events invalidated_proof "
+            "ON invalidated_proof.project=invalidated_parent.project "
+            "AND invalidated_parent.type='Stop' "
+            f"AND invalidated_proof.id={link('invalidated_parent', 'proven_public_response_event')} "
+            f"WHERE invalidated_parent.project={event}.project AND invalidated_parent.id=CASE {event}.type "
+            f"WHEN 'Stop' THEN {link(event, 'proven_public_response_event')} "
+            f"WHEN 'PhaseRequestContext' THEN {link(event, 'original_event_id')} "
+            f"ELSE {link(event, 'public_message_id')} END "
+            "AND (invalidated_parent.outcome='invalidated' OR invalidated_proof.outcome='invalidated')) ELSE 1 END)")
+
+
+def invalidated_case_refs(runtime, project, problem_id):
+    return [row[0] for row in runtime.db.execute(
+        "SELECT e.id FROM problem_events p JOIN events e ON e.id=p.event AND e.project=? "
+        f"WHERE p.problem=? AND p.role!='history_related' AND NOT {available_event_sql('e')} ORDER BY e.id",
+        (project, problem_id))]
+
+
+def invalidated_case_summary(summary):
+    """Retain a generated phase label's structural identity only."""
+    from .phase_local_triage import _STAGE_SUMMARY
+
+    replacement = "审核来源部分或全部失效"
+    stage = _STAGE_SUMMARY.fullmatch(summary) if isinstance(summary, str) else None
+    return summary[:stage.start(1)] + replacement + summary[stage.end(1):] if stage else replacement
+
+
 def _event_groups(case):
     """Visit only structural source slots, never IDs inside business payloads."""
     if isinstance(case.get("events"), list):
@@ -36,6 +69,32 @@ def _cases(packet, *, include_parent=False):
             yield packet
         if isinstance(packet.get("items"), list):
             yield from (case for case in packet["items"] if isinstance(case, dict))
+
+
+def assert_available_review_events(runtime, project, packet):
+    """Fence a frozen model request against invalidation after it was selected."""
+    from .runtime import ContractError, digest, encode
+
+    cases = list(_cases(packet, include_parent=True))
+    event_ids = sorted({event["id"] for case in cases
+                        for group in _event_groups(case) for event in group
+                        if isinstance(event, dict) and isinstance(event.get("id"), str)})
+    if event_ids and runtime.db.execute(
+            f"SELECT 1 FROM json_each(?) ref JOIN events e ON e.id=ref.value AND e.project=? "
+            f"WHERE NOT {available_event_sql('e')} LIMIT 1", (encode(event_ids), project)).fetchone():
+        raise ContractError("review evidence was invalidated; request a fresh packet")
+    for case in cases:
+        problem = case.get("problem")
+        if not isinstance(problem, dict) or not isinstance(problem.get("id"), str):
+            continue
+        unavailable = invalidated_case_refs(runtime, project, problem["id"])
+        if unavailable:
+            live = runtime.db.execute("SELECT summary FROM problems WHERE project=? AND id=?",
+                                      (project, problem["id"])).fetchone()
+            if (not live or case.get("invalidated_source_count") != len(unavailable)
+                    or case.get("invalidated_source_signature") != digest(unavailable)
+                    or problem.get("summary") != invalidated_case_summary(live["summary"])):
+                raise ContractError("review evidence was invalidated; request a fresh packet")
 
 
 def source_packet(packet):

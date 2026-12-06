@@ -449,7 +449,51 @@ function appendCardTags(root,values){
  const tags=node('div',undefined,'tags');for(const value of values.filter(Boolean))tags.append(node('span',value,'tag'));root.append(tags);
 }
 function renderPager(data){state.next=data.next_offset??null;$('page-label').textContent=t('pageLabel',{total:data.total,from:data.items.length?(data.offset??state.offset)+1:0,to:(data.offset??state.offset)+data.items.length});}
-function eventCard(item){const card=node('article',undefined,'card');card.append(node('strong',(item.type||'')+' · '+label(item.outcome)),node('div',stamp(item.created)+' '+(item.tool_name||''),'muted'),node('p',item.summary||''),node('div',item.id||item.event_id||'','muted'));return card;}
+Object.assign(strings,{
+ invalidated:['Marked erroneous','已标记有误'],
+ eventCorrection:['Mark event as erroneous','标记事件有误'],
+ eventCorrectionReason:['Reason for correction','纠错原因'],
+ eventCorrectionRequired:['Enter the reason before confirming.','请填写原因后再确认。'],
+ eventCorrectionWarning:['The record stays in the timeline. It will no longer count as evidence.','原记录仍会保留在时间线中，并停止作为有效证据。'],
+ eventCorrectionConfirmed:['Confirm event correction','确认标记有误'],
+ eventCorrectionDone:['Event marked erroneous.','已将此事件标记为有误。'],
+ eventCorrectionUnknown:['The correction result is unknown. Retry with the same reason or refresh the event.','纠错结果尚未确认。请使用相同原因重试，或刷新事件。'],
+ eventCorrectionStale:['This capture has changed. Refresh the timeline before correcting it.','事件采集已变化，请刷新时间线后再纠错。']
+});
+function eventCard(item){
+ const id=item.id||item.event_id,card=node('article',undefined,'card');
+ const heading=node('strong'),updateHeading=()=>{heading.textContent=(item.type||'')+' · '+label(item.outcome);};
+ updateHeading();
+ card.append(heading,node('div',stamp(item.created)+' '+(item.tool_name||''),'muted'),node('p',item.summary||''),node('div',id||'','muted'));
+ if(!id||item.outcome==='invalidated'||!item.can_correct||!canReview()||!state.session.event_correction_enabled)return card;
+ const form=node('details'),reason=node('textarea'),reasonLabel=node('label'),confirm=node('button',t('eventCorrectionConfirmed'),'danger-quiet');
+ const status=node('p',undefined,'muted');
+ status.setAttribute('role','status');
+ reason.maxLength=500;reason.rows=3;
+ reasonLabel.append(node('span',t('eventCorrectionReason')),reason);
+ form.append(node('summary',t('eventCorrection')),node('p',t('eventCorrectionWarning'),'muted'),reasonLabel,confirm);
+ confirm.addEventListener('click',()=>run(async()=>{
+  const text=reason.value.trim();
+  if(!text){status.textContent=t('eventCorrectionRequired');reason.focus();return;}
+  const body={event_id:id,reason:text,confirmed:true};
+  if(item.capture_digest)body.expected_capture_digest=item.capture_digest;
+  try{
+   const receipt=await api('review/invalidate-event',{},body);
+   if(receipt.status!=='invalidated'||receipt.event_id!==id||receipt.project!==state.session.project)throw uiFailure('eventCorrectionUnknown');
+  }catch(error){
+   status.textContent=error.diagnostic?.startsWith('event capture changed;')?t('eventCorrectionStale'):
+    ['networkFailed','invalidResponse','eventCorrectionUnknown'].includes(error.uiKey)?t('eventCorrectionUnknown'):errorText(error);
+   return;
+  }
+  for(const event of [item,...(state.history.events||[]),...(state.view==='events'?state.listData?.items||[]:[])]){
+   if((event.id||event.event_id)===id)event.outcome='invalidated';
+  }
+  updateHeading();form.hidden=true;status.textContent=t('eventCorrectionDone');
+  if(state.detail?.kind==='knowledge')await loadField();
+ }));
+ card.append(form,status);
+ return card;
+}
 function preflightNode(preflight,status){const published=status==='published';const currentIssues=(preflight?.issues||[]).filter(item=>!(published&&item.code==='candidate_state'));const healthy=Boolean(preflight&&(published?!currentIssues.length:preflight.publishable));const box=node('div',undefined,'checks '+(healthy?'ready':'blocked'));box.append(node('strong',t(!preflight?'noChecks':published?healthy?'publishedResult':'publishedNeedsReview':healthy?'publishable':'blocked')));for(const [kind,key]of [['issues','issues'],['warnings','warnings']]){const items=(kind==='issues'?currentIssues:preflight?.[kind]||[]).filter(item=>!(published&&item.code==='equivalent_active'));if(!items.length)continue;box.append(node('div',t(key),'muted'));const list=node('ul');for(const item of items){const key='check_'+item.code;const entry=node('li',strings[key]?t(key):item.message||item.code||textOf(item),kind==='warnings'?'warning':'');if(['source_invalid','history_blocked'].includes(item.code)&&item.message){const details=node('details');details.append(node('summary',t('originalCheck')),node('pre',item.message));entry.append(details);}list.append(entry);}box.append(list);}if(preflight?.history_budget_paused)box.append(node('p',t('budgetPaused'),'muted'));return box;}
 function renderSelection(){$('selection-count').textContent=t('selection',{count:state.selected.size,max:MAX_SELECTION});}
 function renderList(){

@@ -172,12 +172,13 @@ class WorkCaptureCleanupTests(unittest.TestCase):
         no_admin.start()
         self.addCleanup(no_admin.stop)
         configure(self.r, self.p, {"mode": "phase", "every_phases": 1}, 0)
-        self.hook("UserPromptSubmit", turn_id="input", prompt="Preserve original phase source")
+        turn_id = "delivery-turn"
+        self.hook("UserPromptSubmit", turn_id=turn_id, prompt="Preserve original phase source")
         task = self.r.task(self.p, "chat")
         self.r.task_update(self.p, "chat", task["goal"], status="delivered")
         text = "Original public constraint. " * 90 + "ORIGINAL_LONG_TAIL"
         with patch.object(work_recovery, "complete", side_effect=sqlite3.OperationalError("cleanup unavailable")):
-            self.assertEqual(self.hook("Stop", turn_id="delivery", last_assistant_message=text), {})
+            self.assertEqual(self.hook("Stop", turn_id=turn_id, last_assistant_message=text), {})
         event = self.r.db.execute("SELECT * FROM events WHERE type='Stop'").fetchone()
         self.assertEqual(event["task_status"], "delivered")
         phase = self.r.db.execute("SELECT * FROM review_phases").fetchone()

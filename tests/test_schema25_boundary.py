@@ -34,7 +34,7 @@ class Schema25BoundaryTests(unittest.TestCase):
         old_epoch = self.r.session_epoch()
         with patch("subprocess.Popen", side_effect=AssertionError("Upgrade cannot call a model")):
             upgraded = self.open_runtime()
-        self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 25)
+        self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 26)
         self.assertEqual(self.snapshot(upgraded), before)
         self.assertGreater(upgraded.session_epoch(), old_epoch)
         for table in ("phase_seal_requests", "phase_source_dirty", "dsh_bridge_bindings",
@@ -62,14 +62,14 @@ class Schema25BoundaryTests(unittest.TestCase):
 
     def test_unknown_future_schema_is_rejected_without_migration(self):
         self.old_database()
-        self.r.db.execute("PRAGMA user_version=26")
+        self.r.db.execute("PRAGMA user_version=27")
         before = self.snapshot()
         with patch.object(Runtime, "_initialize_storage") as initialize:
             with self.assertRaises(ContractError):
                 self.open_runtime()
             self.assertEqual(initialize.call_count, 0)
         self.assertEqual(self.snapshot(), before)
-        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0], 26)
+        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0], 27)
 
 
 if __name__ == "__main__":

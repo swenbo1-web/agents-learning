@@ -17,6 +17,7 @@ import zlib
 from .context_handle_redaction import has_context_handle_text, redact_context_handle_text
 from .host_sessions import host_scope_key
 from .runtime import ContractError, clean, encode
+from .runtime_storage import STORAGE_SCHEMA
 from .storage_paths import require_no_sqlite_companions
 from .workspace_links import open_workspace_link_view, workspace_project
 
@@ -24,7 +25,7 @@ from .workspace_links import open_workspace_link_view, workspace_project
 FORMAT = "agent-learning-project-archive-v2"
 _ARCHIVE_VERSIONS = {"agent-learning-project-archive-v1": 1, FORMAT: 2}
 _APPLICATION_ID = 0x414C5041
-_SOURCE_SCHEMA = 25
+_SOURCE_SCHEMAS = frozenset({25, STORAGE_SCHEMA})
 _MAX_HEADER = 32768
 _MAX_DATABASE = 8 * 1024 ** 3
 _CHUNK = 1024 * 1024
@@ -260,8 +261,8 @@ def _snapshot(home, workspace, path, host, host_instance):
         source.db.execute("BEGIN")
         project = workspace_project(source, workspace)
         version = source.db.execute("PRAGMA user_version").fetchone()[0]
-        if version != _SOURCE_SCHEMA:
-            raise ContractError("project archive requires database schema 25")
+        if version not in _SOURCE_SCHEMAS:
+            raise ContractError("project archive requires database schema 25 or newer supported schema")
         known_handles = {handle.lower() for (handle,) in source.db.execute(
             "SELECT handle FROM context_access WHERE project=? UNION ALL "
             "SELECT context_handle FROM assignments WHERE project=?", (project, project))
@@ -282,12 +283,15 @@ def _snapshot(home, workspace, path, host, host_instance):
                 placeholders = ",".join("?" for _ in range(len(columns) + 2))
                 statement = f"INSERT INTO archive_{table} VALUES({placeholders})"
                 event_index = columns.index("type") if table == "events" else None
+                outcome_index = columns.index("outcome") if table == "events" else None
                 count = 0
                 while batch := cursor.fetchmany(_BATCH):
                     converted = []
                     for sequence, *original in batch:
                         event_kind = original[event_index] if event_index is not None else None
-                        values = [_archived_value(column, value, event_kind, known_handles=known_handles)
+                        invalidated = outcome_index is not None and original[outcome_index] == "invalidated"
+                        values = ["{}" if invalidated and column == "payload" else
+                                  _archived_value(column, value, event_kind, known_handles=known_handles)
                                   for column, value in zip(columns, original)]
                         redacted = values != original
                         metadata["redacted_rows"] += int(redacted)
@@ -311,7 +315,7 @@ def _metadata_ok(data):
         set(data) == {"format", "archive_id", "project_id", "source_schema", "created",
                       "read_only_evidence", "counts", "redacted_rows"} and
         data["read_only_evidence"] is True and
-        type(data["source_schema"]) is int and data["source_schema"] == _SOURCE_SCHEMA and
+        type(data["source_schema"]) is int and data["source_schema"] in _SOURCE_SCHEMAS and
         isinstance(data["archive_id"], str) and bool(_IDENTITY.fullmatch(data["archive_id"])) and
         isinstance(data["project_id"], str) and 1 <= len(data["project_id"]) <= 512 and
         type(data["created"]) in (int, float) and 0 <= data["created"] <= 10 ** 12 and
