@@ -59,6 +59,19 @@ class EventInvalidationTests(unittest.TestCase):
         roots = self.runtime.db.execute("SELECT DISTINCT root_event_id FROM event_invalidations").fetchall()
         self.assertEqual([row[0] for row in roots], [provider["id"]])
 
+    def test_small_capture_retains_independence_and_bounded_feedback_lineage(self):
+        self.runtime.config["event_max_chars"] = 128
+        sources = [self.event(outcome="failed") for _ in range(8)]
+        refs = [event["id"] for event in sources]
+        self.runtime.feedback(self.project, "chat", "Compact feedback", event_refs=refs, resolution="long " * 100)
+        self.runtime.feedback(self.project, "chat", "Compact feedback", resolution="confirmed separately")
+        rows = self.runtime.db.execute("SELECT id,payload FROM events WHERE type='Feedback' ORDER BY rowid").fetchall()
+        self.assertTrue(all(len(row["payload"]) <= 128 for row in rows))
+        self.assertEqual([json.loads(row["payload"])["source_event_refs"] for row in rows], [None, []])
+        self.runtime.invalidate_event(self.project, refs[-1], "faulty source at the end of the list")
+        self.assertEqual(dict(self.runtime.db.execute("SELECT id,outcome FROM events WHERE type='Feedback'")),
+                         {rows[0]["id"]: "invalidated", rows[1]["id"]: "reported"})
+
     def test_tool_replay_keeps_invalidated_result_and_true_failure(self):
         self.runtime.task_update(self.project, "chat", "Inspect both diagnostics", {"mode": "analysis"})
 
@@ -120,6 +133,46 @@ class EventInvalidationTests(unittest.TestCase):
             self.assertEqual(self.runtime.db.execute("SELECT COUNT(*) FROM event_invalidations").fetchone()[0], 0)
         finally:
             self.runtime.db.execute(f"PRAGMA user_version={STORAGE_SCHEMA}")
+
+    def test_cli_invalid_target_or_request_does_not_register_a_host(self):
+        from unittest.mock import patch
+
+        authority = self.event("ExecutionApproval")
+        valid = self.event()
+        command = ["--home", str(self.home), "--workspace", str(self.workspace), "--host-instance", "unused-correction",
+                   "event-invalidate"]
+        with patch("agent_learning.cli.Runtime", side_effect=AssertionError("rejected request opened Runtime")):
+            for target, reason, message in ((authority["id"], "valid reason", "eligible evidence"),
+                                            (valid["id"], "", "invalidation reason"),
+                                            ("missing", "valid reason", "current project")):
+                with self.subTest(target=target, reason=reason), redirect_stderr(io.StringIO()) as output:
+                    self.assertEqual(main([*command, target, "--reason", reason, "--confirm"]), 1)
+                    self.assertIn(message, json.loads(output.getvalue())["reason"])
+
+    def test_legacy_feedback_lineage_stays_within_a_bounded_lookup_budget(self):
+        from agent_learning.review_evidence import available_event_sql
+
+        source = self.event(outcome="failed")
+        first = self.runtime.feedback(self.project, "chat", "Repeated observation", event_refs=[source["id"]])
+        for number in range(200):
+            self.runtime.feedback(self.project, "chat", "Repeated observation", resolution=f"entry {number}")
+        db = self.runtime.db
+        db.execute("UPDATE events SET payload=json_remove(payload,'$.source_event_refs') WHERE type='Feedback'")
+        remaining = 500
+
+        def step():
+            nonlocal remaining
+            remaining -= 1
+            return int(remaining == 0)
+
+        db.set_progress_handler(step, 1000)
+        try:
+            count = db.execute(f"SELECT SUM({available_event_sql('e')}) FROM problem_events p "
+                               "JOIN events e ON e.id=p.event AND e.project=? WHERE p.problem=? AND e.type='Feedback'",
+                               (self.project, first["id"])).fetchone()[0]
+        finally:
+            db.set_progress_handler(None, 0)
+        self.assertEqual(count, 201)
 
     def test_schema25_upgrade_preserves_evidence_and_fences_sessions(self):
         event = self.event(outcome="failed")

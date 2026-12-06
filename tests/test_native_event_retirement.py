@@ -1,4 +1,5 @@
 """Semantic callback replays must not recreate retired evidence."""
+from contextlib import closing
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,7 +8,7 @@ import uuid
 
 from agent_learning.dsh import DshAdapter
 from agent_learning.event_capture import prepare_event
-from agent_learning.runtime import Runtime, encode
+from agent_learning.runtime import Runtime, digest, encode
 
 
 class NativeEventRetirementTests(unittest.TestCase):
@@ -34,18 +35,21 @@ class NativeEventRetirementTests(unittest.TestCase):
 
     def test_same_tool_result_with_enrichment_stays_retired(self):
         # The full original result is not recoverable from the clipped view.
+        self.runtime.config["event_max_chars"] = 128
         response = {"exit_code": 9, "stderr": "broken " * 1000}
         tool = {"tool_use_id": "verified", "tool_name": "exec_command", "turn_id": "turn-1"}
         arguments = {"command": "synthetic command"}
         self.hook("PreToolUse", **tool, tool_input=arguments)
-        self.hook("PostToolUse", **tool, tool_response=response)
+        self.hook("PostToolUse", **tool, tool_response=response, tool_input=arguments)
         original, = self.rows("PostToolUse")
-        self.assertTrue(json.loads(original["payload"])["truncated"])
+        payload = json.loads(original["payload"])
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(len(payload["_native"]), 22)
         self.runtime.invalidate_event(self.project, original["id"], "wrong recorded result")
         self.assertTrue(self.hook("PostToolUse", **tool, tool_response=response,
                                   tool_input=arguments)["event_invalidated"])
-        self.assertTrue(self.hook("PostToolUse", **{**tool, "turn_id": "turn-1-enriched"}, tool_response=response,
-                                  tool_input=arguments)["event_invalidated"])
+        self.assertTrue(self.hook("PostToolUse", **{**tool, "turn_id": "turn-1-enriched"},
+                                  tool_response={"exitCode": 9, "stderr": response["stderr"]})["event_invalidated"])
         # A different complete response still follows the normal operation path.
         self.hook("PostToolUse", **tool, tool_response={"exit_code": 9, "stderr": "different failure"},
                   tool_input=arguments)
@@ -70,6 +74,33 @@ class NativeEventRetirementTests(unittest.TestCase):
         stops = self.rows("Stop")
         self.assertEqual(len(stops), 5)
         self.assertEqual([row["outcome"] for row in stops], ["invalidated", "reported", "reported", "reported", "reported"])
+
+    def test_codex_post_status_alias_replayed_from_complete_or_clipped_evidence(self):
+        text = "RetiredFalseToolResult " * 30
+        original_response = {"exit_code": 17, "is_error": True, "stderr": text}
+        alias = {"exitCode": 17, "isError": True, "stderr": text}
+        for budget, legacy, suffix in ((128, False, "small"), (300, True, "old"), (6000, False, "large")):
+            with self.subTest(budget=budget, legacy=legacy):
+                self.runtime.config["event_max_chars"] = budget
+                tool = {"tool_use_id": suffix, "tool_name": "exec_command", "turn_id": "turn-1"}
+                self.hook("PostToolUse", **tool, tool_response=original_response)
+                original = self.rows("PostToolUse")[-1]
+                if legacy:
+                    payload = json.loads(original["payload"])
+                    self.assertIn("_native", payload)
+                    payload["_native"] = digest(["PostToolUse", self.runtime.session_epoch(), original_response])[:32]
+                    self.runtime.db.execute("UPDATE events SET payload=? WHERE id=?", (encode(payload), original["id"]))
+                self.runtime.invalidate_event(self.project, original["id"], "wrong terminal output")
+                self.assertTrue(self.hook("PostToolUse", **tool, tool_response=alias)["event_invalidated"])
+                self.assertTrue(self.hook("PostToolUse", **tool,
+                                          tool_response={**original_response, **alias})["event_invalidated"])
+                before = len(self.rows("PostToolUse"))
+                # Neither a contradicting alias nor a changed business field proves a replay.
+                self.hook("PostToolUse", **tool, tool_response={**alias, "exit_code": 18})
+                self.hook("PostToolUse", **tool, tool_response={**alias, "stderr": "Other output"})
+                self.hook("PostToolUse", **tool, tool_response={**alias, "result": "Other detail"})
+                self.hook("PostToolUse", **{**tool, "tool_use_id": suffix + "-other"}, tool_response=alias)
+                self.assertEqual(len(self.rows("PostToolUse")), before + 4)
 
     def test_small_projection_retains_turn_fingerprint_and_legacy_exact_replay(self):
         self.runtime.config["event_max_chars"] = 128
@@ -128,6 +159,44 @@ class NativeEventRetirementTests(unittest.TestCase):
         observe("Stop", {**original_stop, "turn": 2, "last_assistant_message": "New observed delivery."})
         self.assertEqual([row["outcome"] for row in self.rows("PostToolUse", dsh)], ["invalidated", "failed"])
         self.assertEqual([row["outcome"] for row in self.rows("Stop", dsh)], ["invalidated", "reported"])
+
+    def test_dsh_same_failure_in_both_native_result_forms_stays_retired(self):
+        with closing(Runtime(self.root / "dsh-home", config={"event_max_chars": 128}, host="dsh")) as dsh:
+            project = dsh.project(self.workspace)
+            adapter = DshAdapter(dsh, self.workspace)
+            identity = {"sessionId": "native", "dsh_bridge_instance": uuid.uuid4().hex}
+            start = adapter.handle("SessionStart", {**identity, "source": "resume"})
+            native = {**identity, "dsh_trajectory": start["dsh_trajectory"], "turn": 1, "name": "pwsh"}
+            text = "Synthetic failure evidence " * 35
+            failed = {"exitCode": 17, "output": text}
+            wrapped = {"isError": True, "exit_code": 17, "error": {"message": text}}
+
+            def post(call_id, body):
+                receipt = str(uuid.uuid4())
+                response = adapter.handle("PostToolUse", {**native, "callId": call_id, "result": body,
+                                                           "dsh_capture_id": receipt})
+                self.assertEqual(response.get("dsh_capture_ack"), receipt)
+
+            for old, new, call, budget in ((failed, wrapped, "raw", 128), (wrapped, failed, "wrapper", 300)):
+                dsh.config["event_max_chars"] = budget
+                post(call, old)
+                original = self.rows("PostToolUse", dsh)[-1]
+                payload = json.loads(original["payload"])
+                # Approximate a 5cbc666 clipped row without altering its complete capture digest.
+                if budget == 300:
+                    self.assertIn("_native", payload)
+                    normalized = adapter._normalize_tool_response("pwsh", {}, {"result": old})
+                    payload["_native"] = digest(["PostToolUse", dsh.session_epoch(), normalized])[:32]
+                    dsh.db.execute("UPDATE events SET payload=? WHERE id=?", (encode(payload), original["id"]))
+                dsh.invalidate_event(project, original["id"], "false terminal evidence")
+                before = len(self.rows("PostToolUse", dsh))
+                post(call, new)
+                self.assertEqual(len(self.rows("PostToolUse", dsh)), before)
+                post(call, {**wrapped, "error": {"message": text, "info": {"code": "different"}}})
+                self.assertEqual(len(self.rows("PostToolUse", dsh)), before + 1)
+            post("new-operation", failed)
+            self.assertEqual([row["outcome"] for row in self.rows("PostToolUse", dsh)],
+                             ["invalidated", "failed", "invalidated", "failed", "failed"])
 
     def test_cascade_parses_scoped_evidence_once(self):
         db = self.runtime.db

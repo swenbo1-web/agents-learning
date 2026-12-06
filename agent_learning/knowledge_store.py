@@ -392,9 +392,11 @@ class KnowledgeStoreMixin:
 
     def _source_evidence(self, project, refs, problem_id=None, *, _lineage_evaluation=None):
         from .knowledge_lineage import source_state
+        from .review_evidence import available_event_sql
         evidence = []
         for ref in dict.fromkeys(refs):
-            row = self.db.execute("SELECT e.type,e.outcome,e.created,e.rowid AS sequence,e.operation,o.conflict,o.decision "
+            row = self.db.execute(f"SELECT e.type,e.outcome,e.created,e.rowid AS sequence,e.operation,o.conflict,o.decision,"
+                                  f"{available_event_sql('e')} AS source_available "
                                   "FROM events e LEFT JOIN operations o ON o.project=e.project AND o.id=e.operation "
                                   "WHERE e.project=? AND e.id=?", (project, ref)).fetchone()
             linked = (problem_id is None or self.db.execute("SELECT 1 FROM problem_events WHERE problem=? AND event=?",
@@ -402,7 +404,7 @@ class KnowledgeStoreMixin:
             if not row or not linked:
                 evidence.append({"event_id": ref, "outcome": "missing", "health": "missing", "current_tool_success": False})
                 continue
-            invalidated = row["outcome"] == "invalidated"
+            invalidated = not row["source_available"]
             health = ("conflicted" if invalidated or row["conflict"] else
                       "denied" if row["decision"] == "denied" else "valid")
             lineage = source_state(self, project, [ref], evaluation=_lineage_evaluation)

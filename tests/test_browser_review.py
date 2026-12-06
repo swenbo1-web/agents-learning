@@ -99,6 +99,8 @@ class BrowserReviewTests(unittest.TestCase):
         outside.mkdir()
         other = self.runtime.project(outside)
         foreign = self.runtime.record_event(other, "elsewhere", "Stop", {}, outcome="reported")
+        authority = self.runtime.record_event(self.project, "chat", "ExecutionApproval", {}, outcome="reported",
+                                              capture_digest="a" * 64)
         target = "/api/review/invalidate-event"
         body = {"event_id": event["id"], "reason": "Incorrect attribution", "confirmed": True,
                 "expected_capture_digest": "a" * 64}
@@ -122,6 +124,7 @@ class BrowserReviewTests(unittest.TestCase):
             ({**body, "project": other}, 400),
             ({**body, "expected_capture_digest": "b" * 64}, 400),
             ({key: value for key, value in body.items() if key != "expected_capture_digest"}, 400),
+            ({**body, "event_id": authority["id"]}, 400),
             ({**body, "event_id": foreign["id"]}, 404),
         )
         with patch.object(Runtime, "__init__", side_effect=AssertionError("rejected request started Runtime")):

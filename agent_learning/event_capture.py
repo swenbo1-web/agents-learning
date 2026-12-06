@@ -25,6 +25,48 @@ def tool_outcome(response):
     return "unknown"
 
 
+_POST_STATUS_ALIASES = (("exit_code", "exitCode", int), ("is_error", "isError", bool))
+
+
+def native_post_result(response, host):
+    """Canonicalize only known equivalent native Post result fields for retirement."""
+    if not isinstance(response, dict):
+        return response
+    result = dict(response)
+    for primary, alias, value_type in _POST_STATUS_ALIASES:
+        values = [result[key] for key in (primary, alias) if key in result]
+        if values and all(type(value) is value_type and value == values[0] for value in values):
+            result[primary] = values[0]
+            result.pop(alias, None)
+    # The DSH adapter has two simple forms for the same terminal failure.
+    # Signals, error codes and extra evidence are never folded into this form.
+    if (host == "dsh" and result.keys() == {"exit_code", "is_error", "error"}
+            and type(result["exit_code"]) is int and result["exit_code"] != 0
+            and result["is_error"] is True and isinstance(result["error"], str)):
+        result["output"] = result.pop("error")
+        result["success"] = False
+    return result
+
+
+def legacy_native_post_results(response, host):
+    """Reconstruct the finite old callback shapes for a stored raw replay proof."""
+    canonical = native_post_result(response, host)
+    if not isinstance(canonical, dict):
+        return [canonical]
+    variants = [canonical]
+    if (host == "dsh" and canonical.keys() == {"exit_code", "is_error", "success", "output"}
+            and type(canonical["exit_code"]) is int and canonical["exit_code"] != 0
+            and canonical["is_error"] is True and canonical["success"] is False
+            and isinstance(canonical["output"], str)):
+        variants.append({"exit_code": canonical["exit_code"], "is_error": True, "error": canonical["output"]})
+    for primary, alias, value_type in _POST_STATUS_ALIASES:
+        for body in variants[:]:
+            if alias not in body and type(body.get(primary)) is value_type:
+                variants.extend(({**body, alias: body[primary]},
+                                 {**{key: value for key, value in body.items() if key != primary}, alias: body[primary]}))
+    return variants
+
+
 _RESULT_FIELDS = ("exit_code", "exitCode", "isError", "is_error", "success", "error_code")
 BUSINESS_TRANSPORT_FIELDS = {"turn_id", "tool_use_id", "event_id", "conversation_id", "agent_id",
                              "session_id", "sessionId", "timestamp", "created", "updated"}

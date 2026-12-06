@@ -167,6 +167,32 @@ class ProjectArchiveTests(unittest.TestCase):
                 with self.assertRaisesRegex(ContractError, "invalidated evidence"):
                     verify_project_archive(self.archive, require_private_projection=True)
 
+    def test_shared_archive_masks_legacy_feedback_and_keeps_independent_statement(self):
+        r, project, wrong = self.runtime, self.project, "stale-feedback-archive-sentinel"
+        source = self.event(project, "PostToolUse", {"text": wrong})
+        case = r.feedback(project, "sample", "Project storage notes", category="project", event_refs=[source["id"]],
+                          resolution=wrong)
+        stale = next(item["id"] for item in r.review_packet(project, case["id"])["events"]
+                     if item["type"] == "Feedback")
+        r.feedback(project, "sample", case["summary"], category="project", resolution="independent reference survives")
+        r.db.execute("UPDATE events SET payload=json_remove(payload,'$.source_event_refs') WHERE id=?", (stale,))
+        r.db.execute("UPDATE events SET outcome='invalidated' WHERE id=?", (source["id"],))
+        self.export()
+        self.assertEqual(verify_project_archive(self.archive, require_private_projection=True)["status"], "verified")
+        manifest_raw, database = gzip.decompress(self.archive.read_bytes()).split(b"\n", 1)
+        self.assertNotIn(wrong.encode(), database)
+        restored = self.root / "feedback-projection.sqlite3"
+        restored.write_bytes(database)
+        with closing(sqlite3.connect(restored)) as db, db:
+            payload = db.execute("SELECT payload FROM archive_events WHERE id=?", (stale,)).fetchone()[0]
+            self.assertEqual(json.loads(payload), {"source_invalidated": True})
+            self.assertTrue(db.execute("SELECT 1 FROM archive_events WHERE type='Feedback' AND "
+                                      "json_extract(payload,'$.resolution')='independent reference survives'").fetchone())
+            db.execute("UPDATE archive_events SET payload=? WHERE id=?", (encode({"resolution": wrong}), stale))
+        self.replace_archive_db(json.loads(manifest_raw), restored)
+        with self.assertRaisesRegex(ContractError, "invalidated evidence"):
+            verify_project_archive(self.archive, require_private_projection=True)
+
     def test_reference_feedback_keeps_exact_versions_states_and_same_project_case_links(self):
         local = self.reported_counterexample(self.project, "unresolved")
         resolved = self.reported_counterexample(self.project, "resolved")

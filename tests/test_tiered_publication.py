@@ -27,7 +27,7 @@ class TieredPublicationTests(unittest.TestCase):
         return self.r.feedback(self.p, "root", summary, category="project")
 
     def reviewer(self, *, category="project", kind="fact", title="SQLite Atlas", content="Project store uses SQLite",
-                 callback=None, batch=False):
+                 callback=None, batch=False, evidence_refs=None):
         base = fake_reviewer("candidate", callback=callback)
 
         class Reviewer(base):
@@ -37,6 +37,8 @@ class TieredPublicationTests(unittest.TestCase):
                 response["candidate"].update(title=title, content=content, category=category, knowledge_kind=kind,
                     applicability="This project and the cited source version only",
                     limitations="Sourced statement; not verified against current execution")
+                if evidence_refs is not None:
+                    response["candidate"]["evidence_refs"] = evidence_refs
                 if batch:
                     first = response["candidate"]
                     response.update(candidate=None, candidates=[first, dict(first, title="Archived source scope",
@@ -93,6 +95,98 @@ class TieredPublicationTests(unittest.TestCase):
         self.assertTrue(item["sources"])
         self.assertFalse(item["current_tool_success"])
         self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 1)
+
+    def test_legacy_feedback_does_not_republish_a_corrected_recording(self):
+        self.enable()
+        wrong = "Zephyr incorrect workaround fixture"
+        source = self.event(outcome="failed")
+        case = self.r.feedback(self.p, "root", wrong, category="project", event_refs=[source["id"]],
+                               resolution=wrong + " needs this configuration")
+        feedback = self.r.review_packet(self.p, case["id"])["events"][-1]["id"]
+        candidate = dict(problem_id=case["id"], problem_revision=case["revision"], title=wrong, content=wrong,
+                         category="project", knowledge_kind="fact", applicability="Current fixture",
+                         limitations="Reported observation", validation_level="reported", evidence_refs=[feedback])
+        pending = self.r.submit_candidate(self.p, **candidate)
+        previous = self.review(case, title=wrong, content=wrong, evidence_refs=[feedback])["publication"]
+        self.assertEqual(previous["status"], "published", previous)
+        unreviewed = self.r.feedback(self.p, "root", "Second copy of the stale source", category="project",
+                                     event_refs=[source["id"]], resolution=wrong)
+        second_feedback = next(item["id"] for item in self.r.review_packet(self.p, unreviewed["id"])["events"]
+                               if item["type"] == "Feedback")
+        # Reproduce storage corrected by a previous build, before descendant
+        # feedback was included in the correction transaction.
+        self.r.db.execute("UPDATE events SET payload=json_remove(payload,'$.source_event_refs') WHERE id IN (?,?)",
+                          (feedback, second_feedback))
+        self.r.db.execute("UPDATE events SET outcome='invalidated' WHERE id=?", (source["id"],))
+        packet = self.r.review_packet(self.p, case["id"])
+        self.assertEqual(packet["events"], [])
+        self.assertEqual(packet["invalidated_source_count"], 2)
+        self.assertNotIn(wrong, json.dumps(packet))
+        with self.assertRaisesRegex(ContractError, "source event explicitly invalidated"):
+            self.r.submit_candidate(self.p, **{**candidate, "title": "Fresh copy of stale evidence"})
+        with self.assertRaisesRegex(ContractError, "source event explicitly invalidated"):
+            self.r.publish(self.p, pending["candidate_id"])
+        self.assertEqual(self.r.read(self.p, previous["knowledge_id"])["source_health"], "conflicted")
+        self.assertEqual(self.r.search(self.p, wrong, _automatic=True)["items"], [])
+
+        with patch("agent_learning.admin.subprocess.Popen", side_effect=self.reviewer(title=wrong, content=wrong)) as model:
+            receipt = admin_once(self.r, self.p, unreviewed["id"])
+        model.assert_not_called()
+        self.assertEqual(receipt["status"], "needs_evidence", receipt)
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 1)
+
+    def test_feedback_withdrawal_keeps_an_independent_statement_in_the_same_case(self):
+        self.enable()
+        wrong = "Zephyr linked fixture workaround"
+        source = self.event(outcome="failed")
+        case = self.r.feedback(self.p, "root", "Zephyr storage notes", category="project", event_refs=[source["id"]],
+                               resolution=wrong)
+        feedback = next(event["id"] for event in self.r.review_packet(self.p, case["id"])["events"]
+                        if event["type"] == "Feedback")
+        child = self.r.feedback(self.p, "root", "Copied Zephyr note", category="project", event_refs=[feedback],
+                                resolution=wrong)
+        independent = self.r.feedback(self.p, "root", case["summary"], category="project",
+                                      resolution="Independent confirmation of fixture scope")
+        self.r.invalidate_event(self.p, source["id"], "source associated with a different error")
+        packet = self.r.review_packet(self.p, independent["id"])
+        self.assertEqual(packet["invalidated_source_count"], 2)
+        self.assertEqual(len(packet["events"]), 1)
+        self.assertEqual(packet["events"][0]["payload"]["resolution"], "Independent confirmation of fixture scope")
+        self.assertNotIn(wrong, json.dumps(packet))
+        self.assertEqual(self.r.review_packet(self.p, child["id"])["events"], [])
+        rows = dict(self.r.db.execute("SELECT event_id,root_event_id FROM event_invalidations"))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(set(rows.values()), {source["id"]})
+        result = self.review(independent, title="Independent fixture scope", content="The fixture validates local storage")
+        self.assertEqual(result["publication"]["status"], "published", result)
+
+    def test_correction_of_comparison_during_startup_stops_before_input(self):
+        self.enable()
+        source = self.event(outcome="failed")
+        prior = self.r.feedback(self.p, "root", "SQLite Atlas project configuration", category="project",
+                                event_refs=[source["id"]])
+        feedback = next(event["id"] for event in self.r.review_packet(self.p, prior["id"])["events"]
+                        if event["type"] == "Feedback")
+        published = self.review(prior, content="SQLite Atlas project configuration with a stale fixture setting",
+                                evidence_refs=[feedback])
+        identity = published["publication"]["knowledge_id"]
+        current = self.r.feedback(self.p, "root", "SQLite Atlas project configuration review boundaries",
+                                  category="project", knowledge_id=identity, feedback_kind="observation")
+        packet = self.r.review_packet(self.p, current["id"])
+        self.assertIn(identity, [item["knowledge_id"] for item in packet["related_knowledge"]])
+        self.assertNotIn(source["id"], [event["id"] for event in packet["events"]])
+        reviewer = self.reviewer(callback=lambda *_: self.fail("stale comparison was submitted"))
+
+        def launch(*args, **kwargs):
+            self.r.invalidate_event(self.p, source["id"], "incorrect comparison source")
+            return reviewer(*args, **kwargs)
+
+        with patch("agent_learning.admin.subprocess.Popen", side_effect=launch) as start:
+            result = admin_once(self.r, self.p, current["id"])
+        start.assert_called_once()
+        self.assertEqual(result["status"], "failed", result)
+        self.assertFalse(result["usage"]["execution"]["input_submission_attempted"])
+        self.assertEqual(result["usage"]["execution"]["reason_code"], "review_context_changed")
 
     def test_unverified_daily_solutions_and_professional_claims_do_not_auto_publish(self):
         self.enable()

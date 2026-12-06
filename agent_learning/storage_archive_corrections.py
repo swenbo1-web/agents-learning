@@ -3,6 +3,8 @@ from collections import defaultdict
 import json
 import re
 
+from .feedback_evidence import feedback_parent_queries
+
 
 _EVENT_PARENT = {"PublicMessageSegment": "public_message_id", "Stop": "proven_public_response_event",
                  "PhaseRequestContext": "original_event_id"}
@@ -64,6 +66,10 @@ def affected_archive_rows(db, project, *, archive=False):
             for candidate in _review_candidates(body):
                 link("candidates", candidate, "events", identity)
                 link("redirects", candidate, "events", identity)
+    feedback = f"(SELECT {'archive_sequence' if archive else 'rowid'},* FROM {prefix}events WHERE project=?) child"
+    for query in feedback_parent_queries(feedback, archive=archive):
+        for identity, parent in db.execute(query, (project,)):
+            link("events", parent, "events", identity)
     for identity, event, raw in rows("work_memories", "id,event_id,body"):
         link("events", event, "work_memories", identity)
         body = _object(raw)
@@ -161,13 +167,17 @@ def _marker(raw, fields=(), *, evidence=False, kind=None):
     marker = {"source_invalidated": True}
     for field in fields:
         reference = body.get(field)
-        if isinstance(reference, str) and _ARCHIVE_EVENT_ID.fullmatch(reference):
+        pattern = _ARCHIVE_CANDIDATE_ID if field == "problem_id" else _ARCHIVE_EVENT_ID
+        if isinstance(reference, str) and pattern.fullmatch(reference):
             marker[field] = reference
     if evidence:
         marker["evidence_refs"] = [ref for ref in _references(body.get("evidence_refs"))
                                    if _ARCHIVE_EVENT_ID.fullmatch(ref)]
     if kind == "WorkSummaryRequested":
         marker["source_event_refs"] = [ref for ref in _references(body.get("source_event_refs"))
+                                       if _ARCHIVE_EVENT_ID.fullmatch(ref)]
+    if kind == "Feedback" and isinstance(body.get("source_event_refs"), list):
+        marker["source_event_refs"] = [ref for ref in _references(body["source_event_refs"])
                                        if _ARCHIVE_EVENT_ID.fullmatch(ref)]
     if kind == "CandidateReview":
         marker["candidate_refs"] = [ref for ref in _review_candidates(body) if _ARCHIVE_CANDIDATE_ID.fullmatch(ref)]

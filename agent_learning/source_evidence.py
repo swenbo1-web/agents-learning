@@ -6,7 +6,7 @@ clears a counterexample, or lets success from another source repair a failure.
 
 
 def hard_source_issue(event):
-    if event.get("outcome") == "invalidated":
+    if event.get("outcome") == "invalidated" or event.get("source_available") == 0:
         return "source_invalidated"
     if (event.get("operation_conflict") or event.get("operation_decision") == "denied"
             or event.get("outcome") in {"conflict", "denied"}):
@@ -27,8 +27,11 @@ def unresolved_failure(failed_sequence, succeeded_sequence):
 
 def hard_source_sql():
     """Fixed internal aliases used by batched published-source authority reads."""
+    from .review_evidence import available_event_sql
+
     return ("COALESCE(o.conflict,0)!=0 OR o.decision='denied' "
-            "OR e.outcome IN ('invalidated','conflict','denied') OR pe.role IN ('conflict','feedback')")
+            f"OR NOT {available_event_sql('e')} "
+            "OR e.outcome IN ('conflict','denied') OR pe.role IN ('conflict','feedback')")
 
 
 def tool_success_sql():

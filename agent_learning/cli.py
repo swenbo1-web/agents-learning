@@ -580,12 +580,17 @@ def main(argv=None):
         if args.command == "event-invalidate":
             if not args.confirm or not args.workspace or not Path(args.workspace).is_absolute():
                 raise ContractError("event invalidation requires --confirm and an absolute --workspace")
+            from .runtime import assert_correctable_event, normalize_event_correction
             from .runtime_storage import STORAGE_SCHEMA
             from .workspace_links import open_workspace_link_view, workspace_project
             with open_workspace_link_view(args.home, host=args.host, host_instance=args.host_instance) as view:
                 if view.db.execute("PRAGMA user_version").fetchone()[0] != STORAGE_SCHEMA:
                     raise ContractError("event correction requires an explicitly upgraded project database")
                 project = workspace_project(view, args.workspace)
+                normalize_event_correction(args.event_id, args.reason, args.expected_capture_digest)
+                event = view.db.execute("SELECT type,capture_digest FROM events WHERE project=? AND id=?",
+                                        (project, args.event_id)).fetchone()
+                assert_correctable_event(event, args.expected_capture_digest)
             with closing(Runtime(args.home, host=args.host, host_instance=args.host_instance)) as runtime:
                 if workspace_project(runtime, args.workspace) != project:
                     raise ContractError("workspace project changed; refresh the event before invalidating it")

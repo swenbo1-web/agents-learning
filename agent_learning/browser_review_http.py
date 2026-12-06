@@ -99,6 +99,7 @@ class ReviewHandlerMixin:
                        host_instance=self.server.runtime_instance)
 
     def _invalidate_review_event(self, body):
+        from .runtime import assert_correctable_event
         from .runtime_storage import STORAGE_SCHEMA
         required = {"event_id", "reason", "confirmed"}
         if (not required <= set(body) or set(body) - required - {"expected_capture_digest", "visible_event_ids"}
@@ -121,12 +122,13 @@ class ReviewHandlerMixin:
         with self.server.snapshot() as db:
             if db.execute("PRAGMA user_version").fetchone()[0] != STORAGE_SCHEMA:
                 raise ContractError("event correction requires an explicitly upgraded project database")
-            event = db.execute("SELECT capture_digest FROM events WHERE project=? AND id=?",
+            event = db.execute("SELECT type,capture_digest FROM events WHERE project=? AND id=?",
                                (self.server.project, identity)).fetchone()
             if event is None:
                 raise LookupError
-            if event[0] and expected != event[0]:
+            if event["capture_digest"] and expected != event["capture_digest"]:
                 raise ContractError("event capture changed; refresh the timeline before correcting it")
+            assert_correctable_event(event, expected)
         runtime = self._review_runtime()
         try:
             project = self.server.project

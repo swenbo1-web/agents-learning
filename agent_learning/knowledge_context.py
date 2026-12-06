@@ -254,6 +254,7 @@ class KnowledgeContextMixin:
 
         # Only the Antigravity adapter supplies a verified user-step boundary.
         fault_since = _native_user_started if self.host == "antigravity" and delivery == "ephemeral" and not agent_id else None
+        orphan_fault = None
         # 检索在写事务外进行；最终提交重新核身份、任务及上下文版本。
         with self.transaction():
             epoch = self.assert_session_epoch(expected_epoch)
@@ -276,6 +277,11 @@ class KnowledgeContextMixin:
                 (project, conversation, agent_id or "", *self._task_key(task)[:2],
                  *((self._task_key(task)[2],) if agent_id else ()),
                  *((fault_since,) if fault_since is not None else ()), epoch)).fetchone()
+            if (self.host == "dsh" and not agent_id and not task and not fault and raw
+                    and raw.get("hook_event_name") in {"SessionStart", "UserPromptSubmit"}
+                    and not (query or raw.get("prompt") or raw.get("prompt_truncated") or raw.get("prompt_chars"))):
+                from .dsh import pending_orphan_fault
+                orphan_fault = pending_orphan_fault(self, project, conversation, epoch)
         original_query = clean(query).strip()
         query = _prompt_text(original_query).strip()
         wrapper_only = bool(original_query and not query)
@@ -303,7 +309,8 @@ class KnowledgeContextMixin:
         # retain their existing recovery path; source/file notices stay separate.
         focus_missing = wrapper_only or (bool(query) and continuation and not effective)
         # 续聊、恢复或工具前置承接报错；父任务执行轮次变化不丢同合同的经验。
-        retrieval = fault["query"] if fault else effective
+        queued_fault = fault or orphan_fault
+        retrieval = queued_fault["query"] if queued_fault else effective
         effective_plan = normalized_query_plan(effective)
         retrieval_plan = effective_plan if retrieval == effective else normalized_query_plan(retrieval)
         filters = self._retrieval_filters(task)
@@ -428,6 +435,14 @@ class KnowledgeContextMixin:
             if (self._task_key(current_task) != self._task_key(task) or row["epoch"] != initial["epoch"]
                     or row["last_query"] != initial["last_query"] or row["retrieval_signature"] != initial["retrieval_signature"]):
                 raise ContractError("context_changed: retrieve again for the current task")
+            if orphan_fault and not pending_orphan_fault(
+                    self, project, conversation, epoch, signature=orphan_fault["signature"]):
+                # A correction may commit while retrieval runs outside this
+                # transaction. Drop its matches before recording any exposures.
+                orphan_fault = None
+                items, search_result = [], {}
+                should_search = cooling = retryable = False
+                retrieval = effective
             budget, lines = self.config["injection_max_chars"], []
             if context_handle and not tool_only:
                 lines.append(f"[Agent Learning] context_handle={context_handle}; host_epoch={epoch}")
@@ -965,6 +980,9 @@ class KnowledgeContextMixin:
                                  else "ready" if pending else "done", encode(pending), project, conversation, agent_id or "", fault["signature"]))
                 if should_search:
                     self._metric(project, "failure_retrievals")
+            if orphan_fault and not (retryable or cooling or (eligible and not delivered)):
+                self.db.execute("UPDATE dsh_faults SET state='queried' WHERE project=? AND conversation=? AND signature=?",
+                                (project, conversation, orphan_fault["signature"]))
             if _outcome is not None:
                 # 原生无任务故障与上下文故障共用检索/冷却结果；没有容纳任何
                 # 有效卡时保留待办，不能把生成句柄误记为已交付解决经验。

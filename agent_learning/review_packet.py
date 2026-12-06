@@ -82,6 +82,24 @@ def _fits(packet, limit):
     return len(review_instruction(packet)) <= limit
 
 
+def _has_invalidated_source(item):
+    return any(event.get("source_issue") == "source_invalidated" for event in item["evidence"])
+
+
+def _related_knowledge(item):
+    from .runtime import clip
+
+    fields = ("knowledge_id", "revision", "validation_level", "knowledge_tier", "pending_counterexample_count",
+              "knowledge_kind", "source_health", "current_tool_success")
+    result = {key: item[key] for key in fields}
+    if _has_invalidated_source(item):
+        result["source_invalidated"] = True
+    else:
+        result.update({key: clip(item[key], limit) for key, limit in (
+            ("title", 100), ("content", 240), ("applicability", 100), ("limitations", 100))})
+    return result
+
+
 class ReviewPacketMixin:
     def review_packet(self, project, problem_id, offset=0, expected_revision=None, max_chars=None,
                       section="events"):
@@ -380,6 +398,10 @@ class ReviewPacketMixin:
                   "applicability", "limitations", "validation_level", "knowledge_kind", "metadata",
                   "source_health", "current_tool_success", "source_version", "knowledge_tier",
                   "pending_counterexample_count", "feedback_status")}
+        if _has_invalidated_source(item):
+            for field in ("title", "content", "applicability", "limitations", "metadata"):
+                result.pop(field)
+            result["source_invalidated"] = True
         active = self.db.execute("SELECT revision FROM active WHERE project=? AND id=?",
                                  (project, reference["knowledge_id"])).fetchone()
         result["active_revision"] = active[0] if active else None
@@ -395,6 +417,8 @@ class ReviewPacketMixin:
                   "payload": json.loads(row["payload"]) if row["payload"] else {}, "role": row["role"],
                   "created": row["created"], "health": health,
                   "current_tool_success": health == "valid" and row["type"] == "PostToolUse" and row["outcome"] == "succeeded"}
+        if row["type"] == "Feedback":
+            result["payload"].pop("source_event_refs", None)
         # 完整可见资料可直接归一化比较，避免每条短事件重复发送摘要。
         if missing or projected_evidence(result["payload"]):
             result["business_digest"] = row.get("business_digest")
@@ -505,6 +529,7 @@ class ReviewPacketMixin:
 
     def _review_related(self, project, problem_id, query):
         from .runtime import clean, clip
+        from .review_evidence import invalidated_refs
 
         knowledge = []
         seen_kids = set()
@@ -543,14 +568,7 @@ class ReviewPacketMixin:
             if row["id"] in seen_kids:
                 continue
             item = self._public(project, row)
-            knowledge.append({"knowledge_id": item["knowledge_id"], "revision": item["revision"],
-                              "title": clip(item["title"], 100), "content": clip(item["content"], 240),
-                              "applicability": clip(item["applicability"], 100),
-                              "limitations": clip(item["limitations"], 100),
-                              "validation_level": item["validation_level"], "knowledge_tier": item["knowledge_tier"],
-                              "pending_counterexample_count": item["pending_counterexample_count"],
-                              "knowledge_kind": item["knowledge_kind"], "source_health": item["source_health"],
-                              "current_tool_success": item["current_tool_success"]})
+            knowledge.append(_related_knowledge(item))
             seen_kids.add(row["id"])
             if len(knowledge) == 3:
                 break
@@ -573,14 +591,7 @@ class ReviewPacketMixin:
                     ranked.append((info["score"], row["id"], row))
             for _, _, row in sorted(ranked, key=lambda value: (-value[0], value[1])):
                 item = self._public(project, row)
-                knowledge.append({"knowledge_id": item["knowledge_id"], "revision": item["revision"],
-                                  "title": clip(item["title"], 100), "content": clip(item["content"], 240),
-                                  "applicability": clip(item["applicability"], 100),
-                                  "limitations": clip(item["limitations"], 100),
-                                  "validation_level": item["validation_level"], "knowledge_tier": item["knowledge_tier"],
-                                  "pending_counterexample_count": item["pending_counterexample_count"],
-                                  "knowledge_kind": item["knowledge_kind"], "source_health": item["source_health"],
-                                  "current_tool_success": item["current_tool_success"]})
+                knowledge.append(_related_knowledge(item))
                 seen_kids.add(row["id"])
                 if len(knowledge) == 3:
                     break
@@ -599,6 +610,8 @@ class ReviewPacketMixin:
                 ranked.append((info["score"], row["id"], row))
         for _, _, row in sorted(ranked, key=lambda value: (-value[0], value[1]))[:3]:
             body = clean(json.loads(row["body"]))
+            if invalidated_refs(self, project, body.get("evidence_refs", [])):
+                continue
             item = {"candidate_id": row["id"], "status": row["status"], "title": clip(body["title"], 100),
                     "content": clip(body["content"], 240), "applicability": clip(body["applicability"], 100)}
             # 只对最终三个候选按精确JSON身份使用索引取来源，避免扫描全部审核响应。

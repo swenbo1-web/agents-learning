@@ -1,4 +1,5 @@
 """Admission, real process acknowledgement and safe Windows launcher contracts."""
+from contextlib import closing, contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
@@ -6,17 +7,20 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
 
 from agent_learning.admin import _review_window, admin_batch, admin_drain, admin_once
+from agent_learning.admin_handoff import review_input_lock, submit_review_input
 from agent_learning.admin_control import control_status
 from agent_learning.admin_lifecycle import claim_call, mark_launch_intent, finish_call
 from agent_learning.admin_providers import build_execution, dsh_sdk_launcher, executor_availability, executor_capability, resolve_command
 from agent_learning.admin_queue import (background_plan, claim_dispatch, claim_dispatch_worker, dispatch_diagnostic,
     executor_backoff, record_executor_failure, release_dispatch)
-from agent_learning.runtime import Runtime
+from agent_learning.runtime import ContractError, Runtime
+from tests.test_module6_queue import fake_reviewer
 
 
 class AdminDeliveryTests(unittest.TestCase):
@@ -78,6 +82,107 @@ class AdminDeliveryTests(unittest.TestCase):
         self.assertFalse(result["usage"]["execution"]["input_submission_attempted"])
         self.assertEqual(result["usage"]["execution"]["reason_code"], "review_context_changed")
         self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0)
+
+    def test_correction_and_pipe_have_one_order_without_locking_other_sqlite_writes(self):
+        from agent_learning.admin import _assert_review_handoff
+
+        event, problem, _ = self.correction_fixture()
+        other = self.r.project(self.root / "other-project")
+        independent = self.r.record_event(other, "other", "PostToolUse", {}, outcome="failed")
+        gate_reached, contention_checked = threading.Event(), threading.Event()
+        transaction, checks = self.r.transaction, []
+        outcomes, errors = [], []
+
+        def correct():
+            try:
+                self.assertTrue(gate_reached.wait(5))
+                with closing(Runtime(self.home, config={})) as operator:
+                    outcomes.append(operator.invalidate_event(other, independent["id"], "unrelated correction")["status"])
+                    with self.assertRaisesRegex(ContractError, "being handed off"):
+                        with review_input_lock(self.home, self.p, deadline=time.monotonic()):
+                            self.fail("correction acquired the lock after the guard and before the pipe")
+                    contention_checked.set()
+                    outcomes.append(operator.invalidate_event(self.p, event["id"], "ordered correction")["status"])
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                contention_checked.set()
+
+        @contextmanager
+        def pause_after_guard():
+            with transaction():
+                yield
+            if len(checks) == 3 and not gate_reached.is_set():
+                gate_reached.set()
+                self.assertTrue(contention_checked.wait(5))
+
+        def guard(*args):
+            _assert_review_handoff(*args)
+            checks.append(True)
+
+        reviewer = fake_reviewer("candidate")
+
+        class Pipe:
+            data = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def write(self, data):
+                self.data = data
+                return len(data)
+
+        pipe = Pipe()
+
+        class Process(reviewer):
+            stdin = pipe
+
+            def communicate(self, data=None, timeout=None):
+                worker.join(timeout=5)
+                return super().communicate(pipe.data, timeout)
+
+        worker = threading.Thread(target=correct, daemon=True)
+        worker.start()
+        with (patch.object(self.r, "transaction", pause_after_guard),
+              patch("agent_learning.admin._assert_review_handoff", side_effect=guard),
+              patch("agent_learning.admin.subprocess.Popen", side_effect=Process)):
+            result = admin_once(self.r, self.p, problem["id"])
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(outcomes, ["invalidated", "invalidated"])
+        self.assertIn(b"misrecorded observation", pipe.data)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["usage"]["execution"]["reason_code"], "review_context_changed")
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0)
+
+    def test_actual_reviewer_pipe_releases_lock_before_process_wait(self):
+        with subprocess.Popen([sys.executable, "-B", "-c", "import sys; print(len(sys.stdin.buffer.read()))"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child, ExitStack() as handoff:
+            handoff.enter_context(review_input_lock(self.home, self.p))
+            submit_review_input(child, b"x" * 200000, time.monotonic() + 5, handoff.pop_all())
+            with review_input_lock(self.home, self.p, deadline=time.monotonic()):
+                output, _ = child.communicate(timeout=5)
+        self.assertEqual(int(output), 200000)
+
+    def test_blocked_reviewer_pipe_retains_lock_until_the_child_stops(self):
+        with subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(20)"],
+                              stdin=subprocess.PIPE) as child, ExitStack() as handoff:
+            try:
+                handoff.enter_context(review_input_lock(self.home, self.p))
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    submit_review_input(child, b"x" * 200000, time.monotonic() + 0.2, handoff.pop_all())
+                with self.assertRaisesRegex(ContractError, "being handed off"):
+                    with review_input_lock(self.home, self.p, deadline=time.monotonic()):
+                        self.fail("a timed-out writer still owns the pipe")
+            finally:
+                child.kill()
+                child.wait(timeout=5)
+            with review_input_lock(self.home, self.p):
+                pass
 
     def test_reservation_is_not_worker_running_and_is_short(self):
         token = claim_dispatch(self.r, self.p)

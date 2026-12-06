@@ -385,12 +385,14 @@ def assess(runtime, project, candidate_id, *, _ancestors=(), _respect_policy=Tru
         refs = []
         reason = reason or "source_reference_invalid"
     from .source_evidence import hard_source_issue, tool_success, unresolved_failure
+    from .review_evidence import available_event_sql
     events, successes, failed_sequence, succeeded_sequence = [], False, 0, 0
     for ref in dict.fromkeys(refs):
         if not evaluation.take("sources"):
             reason = reason or "candidate_lineage_budget_exceeded"
             break
-        observed = runtime.db.execute("SELECT e.*,e.rowid AS sequence,pe.role,o.conflict AS operation_conflict,o.decision AS operation_decision "
+        observed = runtime.db.execute("SELECT e.*,e.rowid AS sequence,pe.role,o.conflict AS operation_conflict,o.decision AS operation_decision, "
+            f"{available_event_sql('e')} AS source_available "
             "FROM problem_events pe JOIN events e ON e.id=pe.event LEFT JOIN operations o ON o.project=e.project AND o.id=e.operation "
             "WHERE pe.problem=? AND e.project=? AND e.id=?", (row["problem"], project, ref)).fetchone()
         if not observed:

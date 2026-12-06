@@ -56,7 +56,7 @@ def _assert_review_handoff(runtime, project, reserved):
 
     validate_review_call(runtime, reserved)
     packet = reserved["packet"]
-    assert_available_review_events(runtime, project, packet)
+    assert_available_review_events(runtime, project, packet, source_epoch=reserved.get("source_epoch"))
     if reserved.get("phase_context"):
         from .phase_review import packet as phase_packet
         if phase_packet(runtime, project, packet["problem"]["id"]) != packet:
@@ -615,6 +615,7 @@ def _select_review(runtime, project, problem_id, scan_limit, timeout, expected_e
                 "evidence_signature": evidence, "review_signature": review, "scan_signature": signature,
                 "scanned_count": scanned, "skipped_problem_ids": skipped, "history_job_id": history_job_id,
                 "provider_plan": provider_plan, "summary_context": summary_context, "phase_context": phase_context,
+                "source_epoch": runtime.db.execute("SELECT source_epoch FROM projects WHERE id=?", (project,)).fetchone()[0],
                 "history_owner": history_owner,
                 "publication_enabled_at_reservation": bool(cfg["auto_publish"]),
                 "publication_mode_at_reservation": cfg["publication_mode"],
@@ -704,6 +705,10 @@ def _history_acceptance_guard(runtime, project, reserved):
 
 
 def _accept_response(runtime, project, reserved, response):
+    from .review_evidence import assert_available_review_events
+    call_id, packet = reserved["call_id"], reserved["packet"]
+    with _review_state_guard():
+        assert_available_review_events(runtime, project, packet, source_epoch=reserved.get("source_epoch"))
     if reserved.get("phase_context"):
         from .phase_review import accept
         return accept(runtime, project, reserved, response)
@@ -711,9 +716,6 @@ def _accept_response(runtime, project, reserved, response):
     from .admin_governance import propose_governance
     from .admin_lifecycle import validate_call
     from .admin_queue import remember_check
-    from .review_evidence import assert_available_review_events
-    call_id, packet = reserved["call_id"], reserved["packet"]
-    assert_available_review_events(runtime, project, packet)
     history_job_id = reserved.get("history_job_id")
     allowed = {"decision", "reason", "candidate", "missing_evidence", "proposal"}
     if history_job_id or reserved.get("multi_candidate_allowed"):
@@ -916,6 +918,7 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
                _history_auto_reference=False):
     from .history_response_recovery import assert_no_model_work
     assert_no_model_work(runtime)
+    from .admin_handoff import review_input_lock, submit_review_input
     from .admin_lifecycle import mark_launch_intent, mark_started
     from .admin_providers import build_execution, collect_antigravity_stream, read_response, resolve_command, launch_error, executor_capability
     from .admin_queue import record_executor_failure, clear_executor_failure, record_dispatch_diagnostic
@@ -1040,15 +1043,25 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
                     if not output_state["init_safe"] or output_state["error"]:
                         raise ContractError("administrator did not confirm a tool-free initialization")
                 execution_state["phase"] = "input_preflight"
-                # Provider startup can take time. The local process has not
-                # received evidence yet. Authorize submission from a fresh
-                # write boundary without holding a SQLite lock during pipe I/O.
-                with runtime.transaction(), _review_state_guard():
-                    _assert_review_handoff(runtime, project, reserved)
-                if output_thread:
-                    output_state["mark_input_sent"]()
-                execution_state.update(phase="execution", input_submission_attempted=True)
-                process.communicate(execution["stdin_data"], timeout=max(0.001, process_deadline - time.monotonic()))
+                data = execution["stdin_data"]
+                with contextlib.ExitStack() as handoff:
+                    # A correction and the actual pipe transfer share this
+                    # project lock. SQLite is free during pipe I/O and inference.
+                    with _review_state_guard():
+                        handoff.enter_context(review_input_lock(runtime.home, project, deadline=process_deadline))
+                        with runtime.transaction():
+                            _assert_review_handoff(runtime, project, reserved)
+                    if time.monotonic() >= process_deadline:
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    if output_thread:
+                        output_state["mark_input_sent"]()
+                    execution_state.update(phase="execution", input_submission_attempted=True)
+                    # A subprocess launched with stdin=PIPE always has a pipe.
+                    # In-memory executors can implement the transport in communicate.
+                    if getattr(process, "stdin", None) is not None:
+                        submit_review_input(process, data, process_deadline, handoff.pop_all())
+                        data = None
+                process.communicate(data, timeout=max(0.001, process_deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)

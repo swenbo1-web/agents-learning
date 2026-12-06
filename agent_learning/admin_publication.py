@@ -67,9 +67,13 @@ def _conflict_gate(runtime, project, packet, body, proposal):
 
 def publication_gate(runtime, project, packet, body, proposal, *, mode="verified_operation_solutions",
                      history_reference=False):
+    from .review_evidence import invalidated_refs
+
     if not history_reference and runtime.db.execute("SELECT 1 FROM history_case_links WHERE project=? "
             "AND problem_id=? LIMIT 1", (project, packet["problem"]["id"])).fetchone():
         return "history_requires_approval"
+    if invalidated_refs(runtime, project, body.get("evidence_refs", [])):
+        return "reference source is unhealthy"
     conflict = _conflict_gate(runtime, project, packet, body, proposal)
     if conflict:
         return conflict

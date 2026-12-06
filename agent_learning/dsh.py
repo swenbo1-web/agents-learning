@@ -68,12 +68,81 @@ def install_storage(runtime):
         project TEXT NOT NULL,conversation TEXT NOT NULL,signature TEXT NOT NULL,
         host_epoch INTEGER NOT NULL,query TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',
         created REAL NOT NULL,PRIMARY KEY(project,conversation,signature))""")
+    runtime.db.execute("""CREATE TABLE IF NOT EXISTS dsh_fault_sources(
+        project TEXT NOT NULL,conversation TEXT NOT NULL,signature TEXT NOT NULL,event_id TEXT NOT NULL,
+        PRIMARY KEY(project,conversation,signature,event_id),
+        FOREIGN KEY(project,conversation,signature) REFERENCES dsh_faults(project,conversation,signature)
+            ON DELETE CASCADE)""")
     runtime.db.execute("CREATE INDEX IF NOT EXISTS dsh_receipt_raw ON dsh_receipts(project,conversation,raw_digest)")
     runtime.db.execute("""CREATE TABLE IF NOT EXISTS dsh_bridge_bindings(
         project TEXT NOT NULL,conversation TEXT NOT NULL,instance_id TEXT NOT NULL,
         agent TEXT,host_epoch INTEGER NOT NULL,generation INTEGER NOT NULL,
         token TEXT NOT NULL,created REAL NOT NULL,
         PRIMARY KEY(project,conversation,instance_id))""")
+
+
+# Only exact, active PostToolUse events can support taskless recovery. An old
+# signature with no recorded provenance stays inactive after opening a newer runtime.
+_LIVE_FAULT_SOURCE = """EXISTS (
+    SELECT 1 FROM dsh_fault_sources s JOIN events e ON e.id=s.event_id
+    JOIN operations o ON o.project=e.project AND o.id=e.operation
+    WHERE s.project=dsh_faults.project AND s.conversation=dsh_faults.conversation
+    AND s.signature=dsh_faults.signature AND e.project=s.project AND e.conversation=s.conversation
+    AND e.type='PostToolUse' AND e.outcome='failed' AND e.agent IS NULL AND e.task_id IS NULL
+    AND o.host_epoch=dsh_faults.host_epoch AND o.conflict=0)"""
+_PENDING_FAULT = "project=? AND conversation=? AND host_epoch=? AND state='pending'"
+
+
+def _expire_orphan_faults(runtime, scope):
+    runtime.db.execute("UPDATE dsh_faults SET state='superseded' WHERE " + _PENDING_FAULT
+                       + " AND NOT " + _LIVE_FAULT_SOURCE, scope)
+
+
+def pending_orphan_fault(runtime, project, conversation, epoch, *, signature=None):
+    scope = (project, conversation, epoch)
+    where = _PENDING_FAULT
+    if signature is None:
+        _expire_orphan_faults(runtime, scope)
+    else:
+        where += " AND signature=?"
+        scope = (*scope, signature)
+    fault = runtime.db.execute("SELECT signature,query FROM dsh_faults WHERE " + where
+                               + " AND " + _LIVE_FAULT_SOURCE + " ORDER BY created,signature LIMIT 1", scope).fetchone()
+    if signature is not None and fault is None:
+        runtime.db.execute("UPDATE dsh_faults SET state='superseded' WHERE " + where, scope)
+    return fault
+
+
+def queue_orphan_fault(runtime, project, conversation, epoch, event_id, raw):
+    if raw["tool_name"] in RECOVERY_TOOLS:
+        return
+    generation = runtime.db.execute("SELECT generation FROM dsh_sessions WHERE project=? AND conversation=?",
+                                    (project, conversation)).fetchone()
+    if generation is None:
+        return
+    from .context_handle_redaction import redact_context_handles
+
+    response = encode(redact_context_handles(clean(raw["tool_response"])))
+    query = raw["tool_name"] + " " + response[:1000]
+    signature = digest([epoch, generation[0], query])
+    scope = (project, conversation)
+    pending_scope = (*scope, epoch)
+    _expire_orphan_faults(runtime, pending_scope)
+    runtime.db.execute("INSERT INTO dsh_faults SELECT ?,?,?,?,?,'pending',? WHERE "
+                       "(SELECT COUNT(*) FROM dsh_faults WHERE " + _PENDING_FAULT + ") < 3 "
+                       "ON CONFLICT(project,conversation,signature) DO UPDATE SET state='pending',created=excluded.created "
+                       "WHERE dsh_faults.state='superseded'",
+                       (*scope, signature, epoch, query, time.time(), *pending_scope))
+    # A repeat of a pending signature can support it even when all three query slots are occupied.
+    runtime.db.execute("INSERT OR IGNORE INTO dsh_fault_sources SELECT ?,?,?,? FROM dsh_faults WHERE "
+                       + _PENDING_FAULT + " AND signature=?", (*scope, signature, event_id, *pending_scope, signature))
+    runtime.db.execute("DELETE FROM dsh_fault_sources WHERE project=? AND conversation=? AND signature=? AND rowid NOT IN "
+                       "(SELECT rowid FROM dsh_fault_sources WHERE project=? AND conversation=? AND signature=? "
+                       "ORDER BY rowid DESC LIMIT 32)", (*scope, signature, *scope, signature))
+    runtime.db.execute("DELETE FROM dsh_faults WHERE project=? AND conversation=? AND signature NOT IN "
+                       "(SELECT signature FROM dsh_faults WHERE project=? AND conversation=? "
+                       "ORDER BY (host_epoch=? AND state='pending') DESC,created DESC,signature LIMIT 32)",
+                       (*scope, *pending_scope))
 
 
 def _absolute(value):
@@ -467,30 +536,6 @@ class DshAdapter:
                 raise ContractError("dsh_trajectory_reconnect_required")
         return {"generation": generation, "token": token}
 
-    def _orphan_fault(self, project, conversation, epoch, normalized):
-        r = self.runtime
-        current = r.task(project, conversation)
-        if current:
-            r._queue_fault(project, conversation, None, current, epoch, normalized)
-            return
-        response = encode(clean(normalized["tool_response"]))
-        query = normalized["tool_name"] + " " + response[:1000]
-        signature = digest([epoch, query])
-        count = r.db.execute(
-            "SELECT COUNT(*) FROM dsh_faults WHERE project=? AND conversation=? AND host_epoch=? AND state='pending'",
-            (project, conversation, epoch),
-        ).fetchone()[0]
-        if count < 3:
-            r.db.execute(
-                "INSERT OR IGNORE INTO dsh_faults VALUES(?,?,?,?,?,'pending',?)",
-                (project, conversation, signature, epoch, query, time.time()),
-            )
-        r.db.execute(
-            "DELETE FROM dsh_faults WHERE project=? AND conversation=? AND signature NOT IN "
-            "(SELECT signature FROM dsh_faults WHERE project=? AND conversation=? ORDER BY created DESC LIMIT 32)",
-            (project, conversation, project, conversation),
-        )
-
     def _deny(self, kind, reason):
         message = "Agent Learning: " + reason
         return {
@@ -574,35 +619,16 @@ class DshAdapter:
         if generation > 1 and "turn_id" in normalized:
             normalized["turn_id"] = f"dsh-generation-{generation}:" + normalized["turn_id"]
 
-        queried_fault_signature = None
         if event == "SessionStart":
             source = raw.get("source", "startup")
             if source not in {"startup", "resume", "clear", "compact"}:
                 raise ContractError("dsh_invalid_session_start_source")
             normalized["source"] = source
             prompt = _extract_observable_text(raw.get("prompt", raw.get("messages", "")))
-            if not prompt and not agent_id:
-                fault = r.db.execute(
-                    "SELECT signature,query FROM dsh_faults WHERE project=? AND conversation=? AND host_epoch=? AND state='pending' "
-                    "ORDER BY created LIMIT 1",
-                    (project, conversation, epoch),
-                ).fetchone()
-                if fault:
-                    prompt = fault["query"]
-                    queried_fault_signature = fault["signature"]
             if prompt:
                 normalized["prompt"] = prompt
         elif event in {"UserPromptSubmit", "SubagentStart"}:
             prompt = _extract_observable_text(raw.get("prompt", raw.get("messages", "")))
-            if not prompt and event == "UserPromptSubmit" and not agent_id:
-                fault = r.db.execute(
-                    "SELECT signature,query FROM dsh_faults WHERE project=? AND conversation=? AND host_epoch=? AND state='pending' "
-                    "ORDER BY created LIMIT 1",
-                    (project, conversation, epoch),
-                ).fetchone()
-                if fault:
-                    prompt = fault["query"]
-                    queried_fault_signature = fault["signature"]
             normalized["prompt"] = prompt
             if raw.get("prompt_truncated") is True:
                 normalized["prompt_truncated"] = True
@@ -645,54 +671,31 @@ class DshAdapter:
             if event == "PostToolUse":
                 normalized["tool_response"] = self._normalize_tool_response(tool_name, tool_args, raw)
 
-        context_outcome = {}
         result = r.handle_hook(
             normalized, context_delivery=True, expected_epoch=epoch,
-            _phase_guard=phase_guard, _context_outcome=context_outcome,
+            _phase_guard=phase_guard,
         )
         if trajectory is not None:
             result = dict(result, dsh_trajectory=trajectory)
-        if (event == "PostToolUse" and normalized["tool_response"].get("isError") is True and not agent_id
-                and not context_outcome.get("event_invalidated")):
-            with r.transaction():
-                self._assert_phase(project, conversation, epoch, generation)
-                operation_id = digest([conversation, normalized["tool_use_id"]])
-                binding = r.db.execute("SELECT task_id FROM operations WHERE project=? AND id=?", (project, operation_id)).fetchone()
-                if binding and binding["task_id"] is None:
-                    self._orphan_fault(project, conversation, epoch, normalized)
-        elif event in {"SessionStart", "UserPromptSubmit"} and not agent_id:
-            if queried_fault_signature is not None:
-                with r.transaction():
-                    self._assert_phase(project, conversation, epoch, generation)
-                    pending = (
-                        context_outcome.get("retryable")
-                        or context_outcome.get("cooling")
-                        or context_outcome.get("delivery_pending")
+        if event == "SessionStart" and not agent_id and normalized.get("source") == "startup":
+            try:
+                hist = r.history_status(project)
+                if hist.get("onboarding", {}).get("state") == "unoffered":
+                    notice = (
+                        "Agent Learning: 当前项目尚未执行首次历史知识吸收（onboarding=unoffered）。"
+                        "可在 DSH 输入 /learning-history 一键吸收，或明确要求调用 "
+                        "learning_history(action=\"auto\", confirm=true) 吸收项目历史，或调用 learning_history(action=\"skip\") 跳过。"
                     )
-                    if not pending:
-                        r.db.execute(
-                            "UPDATE dsh_faults SET state='queried' WHERE project=? AND conversation=? AND signature=?",
-                            (project, conversation, queried_fault_signature),
-                        )
-            if event == "SessionStart" and normalized.get("source") == "startup":
-                try:
-                    hist = r.history_status(project)
-                    if hist.get("onboarding", {}).get("state") == "unoffered":
-                        notice = (
-                            "Agent Learning: 当前项目尚未执行首次历史知识吸收（onboarding=unoffered）。"
-                            "可在 DSH 输入 /learning-history 一键吸收，或明确要求调用 "
-                            "learning_history(action=\"auto\", confirm=true) 吸收项目历史，或调用 learning_history(action=\"skip\") 跳过。"
-                        )
-                        result = dict(result)
-                        result["history_onboarding"] = {
-                            "state": "unoffered",
-                            "tool": "learning_history",
-                            "slash_command": "/learning-history",
-                            "choices": ["auto", "prepare", "skip"],
-                        }
-                        result["systemMessage"] = "\n".join(filter(None, (result.get("systemMessage"), notice)))
-                except Exception:
-                    pass
+                    result = dict(result)
+                    result["history_onboarding"] = {
+                        "state": "unoffered",
+                        "tool": "learning_history",
+                        "slash_command": "/learning-history",
+                        "choices": ["auto", "prepare", "skip"],
+                    }
+                    result["systemMessage"] = "\n".join(filter(None, (result.get("systemMessage"), notice)))
+            except Exception:
+                pass
         if event == "PreToolUse":
             denial = result.get("hookSpecificOutput", {})
             if denial.get("permissionDecision") == "deny":

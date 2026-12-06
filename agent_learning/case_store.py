@@ -222,9 +222,11 @@ class CaseStoreMixin:
                 if actual_revision is None or not self.db.execute("SELECT 1 FROM knowledge WHERE project=? AND id=? AND revision=?",
                                                                   (project, knowledge_id, actual_revision)).fetchone():
                     raise ContractError("knowledge reference must identify an existing project knowledge revision")
+            from .review_evidence import available_event_sql
+            available = available_event_sql("e")
             for ref in refs:
-                if not self.db.execute("SELECT 1 FROM events WHERE id=? AND project=? AND conversation=? "
-                                       "AND outcome!='invalidated' "
+                if not self.db.execute("SELECT 1 FROM events e WHERE id=? AND project=? AND conversation=? "
+                                       f"AND {available} "
                                        "AND task_id IS ? AND task_revision IS ?", (ref, project, conversation_id,
                                        task["id"] if task else None, task["revision"] if task else None)).fetchone():
                     raise ContractError("evidence must belong to the current project, conversation and task revision")
@@ -236,7 +238,8 @@ class CaseStoreMixin:
                                    task_id=task["id"] if task else None, task_revision=task["revision"] if task else None,
                                    agent_id=agent, outcome="reported", task_write_version=task.get("write_version") if task else None,
                                    execution_epoch=task.get("execution_epoch") if task else None,
-                                   assignment_id=assignment["id"] if assignment else None)
+                                   assignment_id=assignment["id"] if assignment else None,
+                                   _feedback_refs=list(dict.fromkeys(refs)))
             roles = {event["id"]: "feedback"}
             if kind == "observation" and resolution.strip():
                 for ref in refs:

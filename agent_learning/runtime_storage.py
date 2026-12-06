@@ -35,7 +35,7 @@ def _signature():
     from . import __version__
     from .knowledge_index import INDEX_VERSION
     from .work_memory import WORK_INDEX_VERSION
-    return f"{__version__}:schema{STORAGE_SCHEMA}:knowledge{INDEX_VERSION}:work{WORK_INDEX_VERSION}:startup16"
+    return f"{__version__}:schema{STORAGE_SCHEMA}:knowledge{INDEX_VERSION}:work{WORK_INDEX_VERSION}:startup17"
 
 
 def storage_ready(runtime):

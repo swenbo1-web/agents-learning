@@ -6,6 +6,7 @@ The frozen packet and archived public model reply retain their original values.
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 
 
 VERSION = 1
@@ -17,8 +18,7 @@ REFERENCE_PREFIX = (
 )
 
 
-def available_event_sql(event):
-    """An invalidated observation and its known public derivatives are unavailable."""
+def _base_event_available(event):
     def link(alias, field):
         return f"json_extract(CASE WHEN json_valid({alias}.payload) THEN {alias}.payload END,'$.{field}')"
     return (f"(COALESCE({event}.outcome,'')!='invalidated' AND CASE "
@@ -34,11 +34,31 @@ def available_event_sql(event):
             "AND (invalidated_parent.outcome='invalidated' OR invalidated_proof.outcome='invalidated')) ELSE 1 END)")
 
 
+def available_event_sql(event):
+    """Retired evidence and its known derivatives are unavailable."""
+    from .feedback_evidence import feedback_available_sql
+
+    payload = f"CASE WHEN json_valid({event}.payload) THEN {event}.payload ELSE '{{}}' END"
+    independent = (f"json_type({payload},'$.source_event_refs') IS 'array' "
+                   f"AND json_array_length({payload},'$.source_event_refs')=0")
+    return (f"({_base_event_available(event)} AND CASE WHEN {event}.type='Feedback' "
+            f"THEN CASE WHEN {independent} THEN 1 ELSE {feedback_available_sql(event, _base_event_available)} END "
+            "ELSE 1 END)")
+
+
 def invalidated_case_refs(runtime, project, problem_id):
     return [row[0] for row in runtime.db.execute(
         "SELECT e.id FROM problem_events p JOIN events e ON e.id=p.event AND e.project=? "
         f"WHERE p.problem=? AND p.role!='history_related' AND NOT {available_event_sql('e')} ORDER BY e.id",
         (project, problem_id))]
+
+
+def invalidated_refs(runtime, project, refs):
+    from .runtime import encode
+
+    return bool(refs and runtime.db.execute(
+        f"SELECT 1 FROM json_each(?) ref JOIN events e ON e.id=ref.value AND e.project=? "
+        f"WHERE NOT {available_event_sql('e')} LIMIT 1", (encode(refs), project)).fetchone())
 
 
 def invalidated_case_summary(summary):
@@ -71,7 +91,7 @@ def _cases(packet, *, include_parent=False):
             yield from (case for case in packet["items"] if isinstance(case, dict))
 
 
-def assert_available_review_events(runtime, project, packet):
+def assert_available_review_events(runtime, project, packet, *, source_epoch=None):
     """Fence a frozen model request against invalidation after it was selected."""
     from .runtime import ContractError, digest, encode
 
@@ -84,6 +104,28 @@ def assert_available_review_events(runtime, project, packet):
             f"WHERE NOT {available_event_sql('e')} LIMIT 1", (encode(event_ids), project)).fetchone():
         raise ContractError("review evidence was invalidated; request a fresh packet")
     for case in cases:
+        candidates = case.get("related_candidates") or []
+        for candidate in candidates:
+            row = runtime.db.execute("SELECT body FROM candidates WHERE project=? AND id=?",
+                                     (project, candidate["candidate_id"])).fetchone()
+            if row and invalidated_refs(runtime, project, json.loads(row["body"]).get("evidence_refs", [])):
+                raise ContractError("review evidence was invalidated; request a fresh packet")
+        knowledge = list(case.get("related_knowledge") or [])
+        if isinstance(case.get("target_knowledge"), dict):
+            knowledge.append(case["target_knowledge"])
+        for item in knowledge:
+            if item.get("source_invalidated") or not isinstance(item.get("revision"), int):
+                continue
+            key = (project, item["knowledge_id"], item["revision"])
+            rows = runtime.db.execute("SELECT evidence_refs FROM knowledge_sources "
+                                      "WHERE project=? AND knowledge_id=? AND revision=?", key).fetchall()
+            if rows:
+                refs = [ref for row in rows for ref in json.loads(row["evidence_refs"])]
+            else:
+                row = runtime.db.execute("SELECT body FROM knowledge WHERE project=? AND id=? AND revision=?", key).fetchone()
+                refs = json.loads(row["body"]).get("evidence_refs", []) if row else []
+            if invalidated_refs(runtime, project, refs):
+                raise ContractError("review evidence was invalidated; request a fresh packet")
         problem = case.get("problem")
         if not isinstance(problem, dict) or not isinstance(problem.get("id"), str):
             continue
@@ -95,6 +137,35 @@ def assert_available_review_events(runtime, project, packet):
                     or case.get("invalidated_source_signature") != digest(unavailable)
                     or problem.get("summary") != invalidated_case_summary(live["summary"])):
                 raise ContractError("review evidence was invalidated; request a fresh packet")
+    if source_epoch is not None:
+        current_epoch = runtime.db.execute("SELECT source_epoch FROM projects WHERE id=?", (project,)).fetchone()
+        if current_epoch is None or current_epoch[0] != source_epoch:
+            _assert_available_review_comparisons(runtime, project, cases)
+
+
+def _assert_available_review_comparisons(runtime, project, cases):
+    """Recheck the exact related revisions if the source clock changed after selection."""
+    import json
+
+    from .review_packet import _has_invalidated_source
+    from .runtime import ContractError
+
+    for case in cases:
+        knowledge = list(case.get("related_knowledge", []))
+        if case.get("target_knowledge"):
+            knowledge.append(case["target_knowledge"])
+        for item in knowledge:
+            if item.get("source_invalidated"):
+                continue  # The rendered item already omits the invalidated text.
+            row = runtime.db.execute("SELECT * FROM knowledge WHERE project=? AND id=? AND revision=?",
+                                     (project, item["knowledge_id"], item["revision"])).fetchone()
+            if row is None or _has_invalidated_source(runtime._public(project, row)):
+                raise ContractError("review comparison evidence was invalidated; request a fresh packet")
+        for item in case.get("related_candidates", []):
+            row = runtime.db.execute("SELECT body FROM candidates WHERE project=? AND id=?",
+                                     (project, item["candidate_id"])).fetchone()
+            if row is None or invalidated_refs(runtime, project, json.loads(row[0]).get("evidence_refs", [])):
+                raise ContractError("review comparison evidence was invalidated; request a fresh packet")
 
 
 def source_packet(packet):

@@ -825,6 +825,8 @@ Upgrade Antigravity or DSH with its matching `--host` and `--upgrade`. Omitted w
 
 Stop the runtimes that share the database and back it up, then update and reload all connected hosts. Event correction requires schema 26, and opening an upgraded database requires a runtime that supports that schema.
 
+Correcting an evidence record also removes dependent feedback from review input, automatic publication, retrieval, and shared archive text. The local correction receipt and explicitly independent feedback remain available. Equivalent receipts for the same tool operation cannot restore corrected evidence. DSH's taskless error lookup requires a current, traceable source. If a reviewer has already received the material, a later correction still prevents decisions based on stale evidence from being committed.
+
 ### Custom knowledge directory in Codex
 
 <details>

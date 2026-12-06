@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import json
@@ -29,7 +30,8 @@ from .work_memory import (WorkMemoryMixin, WORK_MEMORY_DEFAULTS, install_work_me
                           validate_work_memory_config)
 from .work_summaries import WorkSummaryMixin, install_work_summaries
 from .event_capture import (CaseCaptureMixin, prepare_event, tool_outcome, operation_input_conflict,
-                            business_evidence_digest, projected_evidence)
+                            business_evidence_digest, projected_evidence, native_post_result,
+                            legacy_native_post_results)
 from .review_packet import ReviewPacketMixin
 from .knowledge_releases import KnowledgeReleaseMixin
 from .knowledge_sync import KnowledgeSyncMixin
@@ -74,6 +76,28 @@ DEFAULTS = {
 
 class ContractError(ValueError):
     pass
+
+
+def normalize_event_correction(event_id, reason, expected_capture_digest):
+    from .context_handle_redaction import redact_context_handle_text
+
+    if not isinstance(event_id, str) or not event_id or len(event_id) > 128:
+        raise ContractError("an exact event id is required")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+        raise ContractError("an invalidation reason of up to 500 characters is required")
+    if expected_capture_digest is not None and (not isinstance(expected_capture_digest, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", expected_capture_digest)):
+        raise ContractError("invalid expected capture digest")
+    return redact_context_handle_text(clean_text(reason.strip()))
+
+
+def assert_correctable_event(event, expected_capture_digest):
+    if event is None:
+        raise ContractError("event not found in the current project")
+    if event["type"] not in INVALIDATABLE_EVENT_TYPES:
+        raise ContractError("only eligible evidence observations can be invalidated")
+    if expected_capture_digest is not None and expected_capture_digest != event["capture_digest"]:
+        raise ContractError("event capture changed; refresh the event before invalidating it")
 
 
 def encode(value):
@@ -548,24 +572,12 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
 
     def invalidate_event(self, project, event_id, reason, *, expected_capture_digest=None):
         """Audit an operator-confirmed recording error and retire its evidence atomically."""
-        from .context_handle_redaction import redact_context_handle_text
+        from .admin_handoff import review_input_lock
 
-        if not isinstance(event_id, str) or not event_id or len(event_id) > 128:
-            raise ContractError("an exact event id is required")
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
-            raise ContractError("an invalidation reason of up to 500 characters is required")
-        if expected_capture_digest is not None and (not isinstance(expected_capture_digest, str)
-                or not re.fullmatch(r"[a-f0-9]{64}", expected_capture_digest)):
-            raise ContractError("invalid expected capture digest")
-        reason = redact_context_handle_text(clean_text(reason.strip()))
-        with self.transaction():
+        reason = normalize_event_correction(event_id, reason, expected_capture_digest)
+        with review_input_lock(self.home, project), self.transaction():
             event = self.db.execute("SELECT * FROM events WHERE project=? AND id=?", (project, event_id)).fetchone()
-            if not event:
-                raise ContractError("event not found in the current project")
-            if event["type"] not in INVALIDATABLE_EVENT_TYPES:
-                raise ContractError("only eligible evidence observations can be invalidated")
-            if expected_capture_digest is not None and expected_capture_digest != event["capture_digest"]:
-                raise ContractError("event capture changed; refresh the event before invalidating it")
+            assert_correctable_event(event, expected_capture_digest)
             previous = self.db.execute("SELECT original_outcome,reason,invalidated_at FROM event_invalidations "
                                        "WHERE project=? AND event_id=?", (project, event_id)).fetchone()
             if previous:
@@ -581,14 +593,22 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             # GROUP BY keeps the scoped edges in one intermediate relation.
             # The recursive step joins it by parent instead of parsing the
             # conversation's evidence again for each descendant.
-            derived = self.db.execute("""WITH RECURSIVE edges(id,parent_id) AS (
+            from .feedback_evidence import feedback_parent_queries
+            exact_feedback, legacy_feedback = feedback_parent_queries("scoped_feedback child")
+            derived = self.db.execute(f"""WITH RECURSIVE scoped_feedback AS (
+                SELECT rowid,* FROM events WHERE project=?1 AND conversation=?2 AND type='Feedback'
+            ), relationships(id,parent_id) AS (
                 SELECT child.id, CASE WHEN json_valid(child.payload) THEN CASE child.type
                     WHEN 'PublicMessageSegment' THEN json_extract(child.payload,'$.public_message_id')
                     WHEN 'Stop' THEN json_extract(child.payload,'$.proven_public_response_event') END END
-                FROM events child WHERE child.project=? AND child.conversation=?
-                    AND child.type IN ('PublicMessageSegment','Stop') GROUP BY child.id
+                FROM events child WHERE child.project=?1 AND child.conversation=?2
+                    AND child.type IN ('PublicMessageSegment','Stop')
+                UNION ALL {exact_feedback}
+                UNION ALL {legacy_feedback}
+            ), edges(id,parent_id) AS (
+                SELECT id,parent_id FROM relationships WHERE parent_id IS NOT NULL GROUP BY id,parent_id
             ), affected(id) AS (
-                SELECT ? UNION SELECT edges.id FROM affected JOIN edges ON edges.parent_id=affected.id
+                SELECT ?3 UNION SELECT edges.id FROM affected JOIN edges ON edges.parent_id=affected.id
             ) SELECT e.id,e.outcome FROM affected a JOIN events e ON e.id=a.id
                 WHERE e.outcome!='invalidated'""", (project, event["conversation"], event_id)).fetchall()
             self.db.executemany("INSERT INTO event_invalidations VALUES(?,?,?,?,?,?)",
@@ -846,10 +866,14 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
     def _event(self, project, conversation, kind, payload, event_id=None, task_id=None,
                task_revision=None, agent_id=None, operation_id=None, outcome="unknown",
                task_write_version=None, execution_epoch=None, assignment_id=None, task_status=None, capture_digest=None,
-               _capture_original=None, _public_segment_text=None, _native_replay_epoch=None):
+               _capture_original=None, _public_segment_text=None, _native_replay_epoch=None, _feedback_refs=None):
         budget = self.config["event_max_chars"]
-        text, payload_digest = prepare_event(payload, budget,
-            _public_segment_text=_public_segment_text if kind == "PublicMessageSegment" else None)
+        if _feedback_refs is None:
+            text, payload_digest = prepare_event(payload, budget,
+                _public_segment_text=_public_segment_text if kind == "PublicMessageSegment" else None)
+        else:
+            from .feedback_evidence import prepare_feedback
+            text, payload_digest = prepare_feedback(payload, _feedback_refs, budget)
         ordinary_text = text
         if _native_replay_epoch is not None and '"truncated":true' in text:
             body = payload.get("turn_id") if kind == "Stop" else payload.get("tool_response")
@@ -971,6 +995,8 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         return {"candidate_id": ident, "status": "candidate"}
 
     def _validate_sources(self, project, body):
+        from .review_evidence import available_event_sql
+
         # 证据有效性与历史任务准入分别核对；已正式知识的恢复不依赖导入任务继续活动。
         problem = self.db.execute("SELECT * FROM problems WHERE project=? AND id=?", (project, body["problem_id"])).fetchone()
         if not problem:
@@ -981,11 +1007,12 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             raise ContractError("source task snapshot is missing")
         successful = False
         for ref in body["evidence_refs"]:
-            event = self.db.execute("SELECT e.* FROM events e JOIN problem_events p ON e.id=p.event "
+            event = self.db.execute(f"SELECT e.*,{available_event_sql('e')} AS source_available "
+                                    "FROM events e JOIN problem_events p ON e.id=p.event "
                                     "WHERE e.id=? AND e.project=? AND p.problem=?", (ref, project, problem["id"])).fetchone()
             if not event:
                 raise ContractError("source is absent or outside this problem")
-            if event["outcome"] == "invalidated":
+            if not event["source_available"]:
                 raise ContractError("source event explicitly invalidated")
             if event["task_id"] != problem["task_id"] or event["task_revision"] != problem["task_revision"]:
                 raise ContractError("source belongs to another task revision")
@@ -1139,12 +1166,15 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                     break
         return names
 
-    @staticmethod
-    def _native_replay_fingerprint(kind, epoch, body):
+    def _native_replay_fingerprint(self, kind, epoch, body):
         from .context_handle_redaction import redact_context_handles
 
-        normalized = body if kind == "Stop" else redact_context_handles(clean(body))
-        return digest([kind, epoch, normalized])[:32]
+        if kind == "Stop":
+            return digest([kind, epoch, body])[:32]
+        normalized = native_post_result(redact_context_handles(clean(body)), self.host)
+        # Retain the previous 128-bit proof size with less JSON overhead.
+        compact = bytes.fromhex(digest(["post-tool-replay-v2", epoch, normalized])[:32])
+        return base64.urlsafe_b64encode(compact).decode("ascii").rstrip("=")
 
     def _retired_native_hook(self, project, conversation, agent_id, epoch, kind, operation, turn, capture):
         if kind == "Stop":
@@ -1158,32 +1188,49 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             return any(payload.get("_native") == fingerprint
                        or (payload.get("host_epoch") == epoch and payload.get("turn_id") == turn)
                        for payload in (json.loads(row["payload"]) for row in rows))
-        from .capture_compat import matches_digest
+        from .capture_compat import legacy_digest
         from .context_handle_redaction import redact_context_handles
 
         rows = self.db.execute("SELECT e.payload,e.capture_digest FROM events e INDEXED BY events_operation "
                                "JOIN event_invalidations i ON i.project=e.project AND i.event_id=e.id "
                                "WHERE e.project=? AND e.operation=? AND e.conversation=? AND e.agent IS ? "
                                "AND e.type='PostToolUse'", (project, operation, conversation, agent_id))
-        response = fingerprint = None
+        response = fingerprint = legacy_proofs = capture_proofs = None
         for row in rows:
             payload = json.loads(row["payload"])
-            if payload.get("_native"):
-                if fingerprint is None:
-                    fingerprint = self._native_replay_fingerprint(kind, epoch, capture["tool_response"])
-                if payload["_native"] == fingerprint:
+            if fingerprint is None:
+                response = capture["tool_response"]
+                fingerprint = self._native_replay_fingerprint(kind, epoch, response)
+            proof = payload.get("_native")
+            if isinstance(proof, str) and len(proof) == len(fingerprint):
+                if proof == fingerprint:
+                    return True
+                # A complete current result proof rules out equivalence.
+                continue
+            if isinstance(proof, str) and len(proof) == 32:
+                if legacy_proofs is None:
+                    # Older clipped rows signed the raw response. Compare only
+                    # reconstructable complete representations of this result.
+                    legacy_proofs = {digest([kind, epoch, redact_context_handles(clean(body))])[:32]
+                                     for body in legacy_native_post_results(response, self.host)}
+                if proof in legacy_proofs:
                     return True
             if payload.get("host_epoch") != epoch:
                 continue
             if not projected_evidence(payload) and "tool_response" in payload:
-                if response is None:
-                    response = encode(redact_context_handles(clean(capture["tool_response"])))
-                if response == encode(payload["tool_response"]):
+                if fingerprint == self._native_replay_fingerprint(kind, epoch, payload["tool_response"]):
                     return True
             # A clipped result may match only when the full capture digest
-            # proves that removing enrichment reproduces the original event.
-            original = {key: value for key, value in capture.items() if key != "tool_input"}
-            if matches_digest(row["capture_digest"], digest(clean(original)), original):
+            # proves the original event even if a later callback adds input.
+            if capture_proofs is None:
+                capture_proofs = set()
+                for body in legacy_native_post_results(response, self.host):
+                    original = {**capture, "tool_response": body}
+                    capture_proofs.update((digest(clean(original)), legacy_digest(original)))
+                    if "tool_input" in original:
+                        original.pop("tool_input")
+                        capture_proofs.update((digest(clean(original)), legacy_digest(original)))
+            if row["capture_digest"] in capture_proofs:
                 return True
         return False
 
@@ -1445,6 +1492,10 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             if fresh and kind == "PostToolUse":
                 self._capture_tool_case(project, conversation, agent_id, event, outcome, raw,
                                         {"id": task_id, "revision": task_revision}, source, epoch, operation)
+                if (self.host == "dsh" and operation and not agent_id and not task and not task_id
+                        and outcome == "failed" and tool_name):
+                    from .dsh import queue_orphan_fault
+                    queue_orphan_fault(self, project, conversation, epoch, event["id"], raw)
             if kind == "Interrupt":
                 self.db.execute("UPDATE operations SET state='unknown' WHERE project=? AND conversation=? "
                                 "AND (? IS NULL OR agent=?) AND state IN ('running','started')", (project, conversation, agent_id, agent_id))

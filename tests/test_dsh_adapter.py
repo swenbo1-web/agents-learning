@@ -411,27 +411,8 @@ class DshAdapterAndV1FeaturesTests(unittest.TestCase):
             read_response("dsh", output, log)
 
     def test_dsh_orphan_fault_recovery_and_cli_reset(self):
-        # 发布一条与特定错误相关的正式知识
-        problem = self.r.feedback(self.p, self.c, "EPERM named pipe sandbox error", "operation")
-        packet = self.r.review_packet(self.p, problem["id"])
-        cand = self.r.submit_candidate(
-            self.p, problem_id=problem["id"], problem_revision=problem["revision"],
-            title="EPERM named pipe sandbox error",
-            content="Run subprocess from Host instead of confined pwsh pipe",
-            category="operation", applicability="DSH Windows sandbox",
-            limitations="Host plugin only", validation_level="reported",
-            evidence_refs=[item["id"] for item in packet["events"]],
-        )
-        published = self.r.publish(self.p, cand["candidate_id"])
-
-        # 在一个尚未创建任务的全新 DSH 会话中触发孤儿 PostToolUse 失败
-        self.adapter.handle("PostToolUse", {
-            "sessionId": "orphan-dsh-chat",
-            "callId": "call-orphan-err",
-            "name": "pwsh",
-            "arguments": {"command": "node spawn.js"},
-            "result": {"isError": True, "error": "EPERM named pipe sandbox error"},
-        })
+        summary, knowledge = self._orphan_fault_fixture()
+        self._orphan_fault_post("orphan-dsh-chat", "call-orphan-err", summary)
         fault_row = self.r.db.execute(
             "SELECT state,query FROM dsh_faults WHERE project=? AND conversation=?",
             (self.p, self.r.host_conversation("orphan-dsh-chat")),
@@ -442,7 +423,7 @@ class DshAdapterAndV1FeaturesTests(unittest.TestCase):
         # 下一次 SessionStart 自动消费 dsh_faults 并注入匹配的正式知识
         res = self.adapter.handle("SessionStart", {"sessionId": "orphan-dsh-chat", "source": "startup"})
         injected_text = res["hookSpecificOutput"]["additionalContext"]
-        self.assertIn(published["knowledge_id"], injected_text)
+        self.assertIn(knowledge, injected_text)
         fault_after = self.r.db.execute(
             "SELECT state FROM dsh_faults WHERE project=? AND conversation=?",
             (self.p, self.r.host_conversation("orphan-dsh-chat")),
@@ -462,6 +443,97 @@ class DshAdapterAndV1FeaturesTests(unittest.TestCase):
         reset_payload = json.loads(out.getvalue())
         self.assertEqual(reset_payload["conversation_id"], "dsh:default:orphan-dsh-chat")
         self.assertTrue(reset_payload["rebind_required"])
+
+    def _orphan_fault_fixture(self):
+        summary = "EPERM named pipe sandbox error"
+        problem = self.r.feedback(self.p, self.c, summary, "operation")
+        candidate = self.r.submit_candidate(
+            self.p, problem_id=problem["id"], problem_revision=problem["revision"],
+            title=summary, content="Run subprocess from Host instead of confined pwsh pipe",
+            category="operation", applicability="DSH Windows sandbox",
+            limitations="Host plugin only", validation_level="reported",
+            evidence_refs=[item["id"] for item in self.r.review_packet(self.p, problem["id"])["events"]],
+        )
+        return summary, self.r.publish(self.p, candidate["candidate_id"])["knowledge_id"]
+
+    def _orphan_fault_post(self, session, call_id, error):
+        self.adapter.handle("PostToolUse", {"sessionId": session, "callId": call_id, "name": "pwsh",
+                            "arguments": {"command": "node spawn.js"}, "result": {"isError": True, "error": error}})
+        return self.r.db.execute(
+            "SELECT id FROM events WHERE project=? AND conversation=? AND type='PostToolUse' ORDER BY rowid DESC LIMIT 1",
+            (self.p, self.r.host_conversation(session)),
+        ).fetchone()[0]
+
+    def test_orphan_fault_requires_a_live_exact_source_and_keeps_independent_failures(self):
+        summary, knowledge = self._orphan_fault_fixture()
+        for label in ("invalidated", "independent", "only-legacy", "next-valid"):
+            with self.subTest(label=label):
+                conversation = self.r.host_conversation(label)
+                if label == "only-legacy":
+                    self.r.db.execute("INSERT INTO dsh_faults VALUES(?,?,?,?,?,'pending',0)",
+                                      (self.p, conversation, "legacy", self.r.session_epoch(), "pwsh " + summary))
+                else:
+                    first = self._orphan_fault_post(label, "first", summary)
+                    if label == "independent":
+                        second = self._orphan_fault_post(label, "same-query-new-call", summary)
+                        self.assertNotEqual(first, second)
+                    self.r.invalidate_event(self.p, first, "Incorrect observation")
+                    if label == "next-valid":
+                        self._orphan_fault_post(label, "after-correction", summary)
+                result = self.adapter.handle("UserPromptSubmit", {"sessionId": label, "turn": 1, "prompt": ""})
+                display = result["hookSpecificOutput"]["additionalContext"]
+                self.assertEqual(knowledge in display, label in {"independent", "next-valid"})
+                payload = self.r.db.execute("SELECT payload FROM events WHERE project=? AND conversation=? AND type='UserPromptSubmit'",
+                                            (self.p, conversation)).fetchone()[0]
+                self.assertEqual(json.loads(payload)["prompt"], "")
+                self.assertEqual(self.r.db.execute("SELECT last_query FROM contexts WHERE project=? AND conversation=?",
+                                                   (self.p, conversation)).fetchone()[0], "")
+                state = self.r.db.execute("SELECT state FROM dsh_faults WHERE project=? AND conversation=?",
+                                          (self.p, conversation)).fetchone()[0]
+                self.assertEqual(state, "queried" if label in {"independent", "next-valid"} else "superseded")
+
+    def test_orphan_fault_retired_during_retrieval_never_assembles_a_card(self):
+        summary, knowledge = self._orphan_fault_fixture()
+        native = "invalidate-during-search"
+        source = self._orphan_fault_post(native, "first", summary)
+        original_search = self.r.search
+
+        def search(*args, **kwargs):
+            result = original_search(*args, **kwargs)
+            self.assertIn(knowledge, [item["knowledge_id"] for item in result["items"]])
+            self.r.invalidate_event(self.p, source, "Incorrect observation")
+            return result
+
+        with patch.object(self.r, "search", side_effect=search) as searched:
+            result = self.adapter.handle("SessionStart", {"sessionId": native, "source": "resume"})
+        self.assertEqual(searched.call_count, 1)
+        display = result["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("context_handle=", display)
+        self.assertNotIn(knowledge, display)
+        self.assertEqual(self.r.db.execute("SELECT state FROM dsh_faults WHERE project=? AND conversation=?",
+                                           (self.p, self.r.host_conversation(native))).fetchone()[0], "superseded")
+
+    def test_schema26_legacy_fault_queue_is_safe_to_reopen(self):
+        from agent_learning.runtime_storage import _signature
+
+        summary, knowledge = self._orphan_fault_fixture()
+        conversation = self.r.host_conversation("legacy-schema26")
+        self.r.db.execute("INSERT INTO dsh_faults VALUES(?,?,?,?,?,'pending',0)",
+                          (self.p, conversation, "legacy", self.r.session_epoch(), "pwsh " + summary))
+        self.r.db.execute("DROP TABLE dsh_fault_sources")
+        cookie = self.r.db.execute("PRAGMA schema_version").fetchone()[0]
+        prior = _signature().rsplit(":startup", 1)[0] + ":startup16"
+        self.r.db.execute("DELETE FROM runtime_storage_ready_signatures")
+        self.r.db.execute("UPDATE runtime_storage_receipt SET signature=?,schema_cookie=?", (prior, cookie))
+        reopened = Runtime(self.home, config={}, host="dsh")
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.db.execute("PRAGMA user_version").fetchone()[0], 26)
+        self.assertEqual(reopened.read(self.p, knowledge)["knowledge_id"], knowledge)
+        adapter = DshAdapter(reopened, self.workspace)
+        result = adapter.handle("SessionStart", {"sessionId": "legacy-schema26", "source": "resume"})
+        self.assertNotIn(knowledge, result["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(reopened.db.execute("SELECT state FROM dsh_faults WHERE signature='legacy'").fetchone()[0],
+                         "superseded")
 
     def test_dsh_native_learning_history_tool_and_slash_commands(self):
         # 1. 首次 SessionStart(startup) 应返回 history_onboarding 提示（onboarding=unoffered）
