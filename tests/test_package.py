@@ -434,7 +434,7 @@ class PackageTests(unittest.TestCase):
             mcp = json.loads((target / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["agent_learning"]
             handler = json.loads((target / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]["SessionStart"][0]["hooks"][0]
             self.assertEqual(Path(mcp["args"][0]).parents[1], release)
-            self.assertEqual(mcp["args"][-2:], ["--plugin-installation", str(target)])
+            self.assertEqual(mcp["args"][-2:], ["--plugin-installation", str(target.resolve())])
             command = handler["commandWindows"] if os.name == "nt" else handler["command"]
             environment = dict(os.environ, ALP_HOME=str(base / "data"), PYTHONDONTWRITEBYTECODE="1")
             for name in ("ALP_CONFIG", "ALP_DISABLED", "ALP_HOOK_MODE"):

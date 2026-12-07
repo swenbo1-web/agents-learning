@@ -176,6 +176,7 @@ class CodexPanelTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("git"), "Git is required for linked checkout fixtures")
     def test_linked_action_uses_shared_project_and_stays_bound_to_its_checkout(self):
         area = Path(self.data.name).resolve()
+        canonical_home = self.home.resolve()
         primary, checkout = area / "primary", area / "linked checkout"
         primary.mkdir()
         environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -194,7 +195,7 @@ class CodexPanelTests(unittest.TestCase):
         action = install_action(target, checkout)
         self.assertEqual(Path(action["workspace"]), checkout)
         self.assertEqual(Path(action["action_file"]).parent, checkout / ".codex/environments")
-        self.assertEqual(Path(action["home"]), self.home)
+        self.assertEqual(Path(action["home"]), canonical_home)
         self.assertEqual(Path(action["config"]), config)
         self.assertFalse((primary / ".codex/environments").exists())
 
@@ -202,7 +203,7 @@ class CodexPanelTests(unittest.TestCase):
             server = make_panel_server(target, workspace=checkout)
         self.addCleanup(server.server_close)
         panel = server.controller
-        self.assertEqual(server.runtime.home, self.home)
+        self.assertEqual(server.runtime.home, canonical_home)
         self.assertEqual(server.runtime.config["injection_max_chars"], 1337)
         project = self.runtime.project(primary)
         opened = server.dispatch("bootstrap", {"ui_session_id": "linked-window"})

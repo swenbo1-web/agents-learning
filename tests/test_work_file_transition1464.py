@@ -124,9 +124,10 @@ class FileTransitionDeliveryTests(unittest.TestCase):
         target, companion = sorted(f.roots[1:], key=f.state_key)[:2]
         (companion / 'same.py').write_text('the companion changed before this observation transition', encoding='utf-8')
         self.refresh(companion)
+        target_path = (target / 'same.py').resolve(strict=True)
         original_stat = Path.stat
         def denied(path, *args, **kwargs):
-            if path == target / 'same.py':
+            if path == target_path:
                 raise PermissionError('synthetic unavailable metadata')
             return original_stat(path, *args, **kwargs)
         with patch.object(Path, 'stat', denied):
@@ -160,13 +161,15 @@ class FileTransitionDeliveryTests(unittest.TestCase):
     def test_mixed_restoration_and_real_change_keep_budget_and_per_path_labels(self):
         f = self.f
         target, changed = sorted(f.roots[1:], key=f.state_key)[:2]
+        target_path = (target / 'same.py').resolve(strict=True)
         original_stat = Path.stat
         def denied(path, *args, **kwargs):
-            if path == target / 'same.py':
+            if path == target_path:
                 raise PermissionError('synthetic unavailable metadata')
             return original_stat(path, *args, **kwargs)
         with patch.object(Path, 'stat', denied):
-            f.context()
+            unavailable = f.context()
+        self.assertTrue(any(card.get('source_files_unverified') for card in unavailable))
         (changed / 'same.py').write_text('a genuinely new version after the previous delivery', encoding='utf-8')
         baseline = f.exposure()
         f.r.config['work_memory']['max_context_chars'] = 128
