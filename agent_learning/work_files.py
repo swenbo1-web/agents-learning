@@ -52,6 +52,55 @@ def _linked_path(path, root):
     return False
 
 
+def _windows_path_alias(path, canonical):
+    if (os.name != "nt" or not re.fullmatch(r"[A-Za-z]:", path.drive)
+            or path.anchor.casefold() != canonical.anchor.casefold() or len(path.parts) != len(canonical.parts)
+            or any(len(part) > 12 for part, actual in zip(path.parts, canonical.parts)
+                   if part.casefold() != actual.casefold())):
+        return False
+    if _linked_path(path, Path(path.anchor)):
+        return False
+
+    from ctypes import create_unicode_buffer, windll, wintypes
+
+    get_long_name = windll.kernel32.GetLongPathNameW
+    get_long_name.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    get_long_name.restype = wintypes.DWORD
+    prefix = "\\\\?\\"
+    extended = prefix + str(path)
+    size = get_long_name(extended, None, 0)
+    if not 0 < size <= 32768:
+        return False
+    buffer = create_unicode_buffer(size)
+    written = get_long_name(extended, buffer, size)
+    return 0 < written < size and Path(buffer.value.removeprefix(prefix)) == canonical
+
+
+def _path_under_roots(path, roots):
+    possible_aliases = []
+    for record in roots:
+        root = Path(record["path"])
+        if path.is_relative_to(root):
+            return root, root, record
+        if os.name == "nt" and len(path.parts) >= len(root.parts):
+            possible_aliases.append((root, record))
+    # Only expand an existing approved-root prefix. A new target can still be
+    # projected, while a junction cannot stand in for a short alias.
+    for root, record in possible_aliases:
+        prefix = Path(*path.parts[:len(root.parts)])
+        if _windows_path_alias(prefix, root):
+            return root, prefix, record
+    return None
+
+
+def _sensitive_file(path, relative):
+    from .history_sources import _sensitive
+
+    return _sensitive(path) or any(part.casefold() in {".git", ".ssh", ".aws", ".gnupg",
+                                                       ".gcloud", "secrets", "credentials"}
+                                   for part in relative.parts)
+
+
 def _normalize_file_target(value, workspace, *, observe_version=True, roots=None):
     """Return a relation and controlled rejection reason; never read file content."""
     if (not isinstance(value, str) or not value.strip() or len(value) > 2000
@@ -67,29 +116,23 @@ def _normalize_file_target(value, workspace, *, observe_version=True, roots=None
         candidate = Path(os.path.abspath(candidate))
         if os.name == "nt" and ":" in str(candidate)[len(candidate.drive):]:
             return None, "invalid_target"
-        selected = None
-        for record in _root_records(workspace, roots):
-            root = Path(record["path"])
-            try:
-                relative = candidate.relative_to(root)
-            except ValueError:
-                continue
-            selected = record
-            break
-        if selected is None:
+        matched = _path_under_roots(candidate, _root_records(workspace, roots))
+        if matched is None:
             return None, "outside_workspace"
+        root, lexical_root, selected = matched
+        relative = candidate.relative_to(lexical_root)
         if relative == Path("."):
             return None, "invalid_target"
-        from .history_sources import _sensitive
-        if (_sensitive(candidate) or any(part.casefold() in {".git", ".ssh", ".aws", ".gnupg",
-                                       ".gcloud", "secrets", "credentials"} for part in relative.parts)):
+        if _sensitive_file(candidate, relative):
             return None, "sensitive_target"
-        if _linked_path(candidate, root):
+        if _linked_path(candidate, lexical_root):
             return None, "symlink_target"
         resolved = candidate.resolve()
         relative = resolved.relative_to(root)
         if relative == Path("."):
             return None, "invalid_target"
+        if resolved != candidate and _sensitive_file(resolved, relative):
+            return None, "sensitive_target"
         path = relative.as_posix()
         result = {"checkout_key": selected["checkout_key"], "relative_path": path,
                   "path_key": os.path.normcase(path), "version": {"status": "unknown"}}
@@ -154,17 +197,16 @@ def file_links_from_payload(tool_name, payload, workspace, *, observe_version=Tr
                 if not shell_base.is_absolute():
                     shell_base = origin / shell_base
                 shell_base = Path(os.path.abspath(shell_base))
-                base_root = next((Path(record["path"]) for record in roots
-                                  if shell_base == Path(record["path"]) or Path(record["path"]) in shell_base.parents), None)
-                if base_root is None:
+                matched = _path_under_roots(shell_base, roots)
+                if matched is None:
                     reject("outside_workspace")
                     return finish([], 0)
-                if _linked_path(shell_base, base_root):
+                base_root, lexical_root, _ = matched
+                if _linked_path(shell_base, lexical_root):
                     reject("symlink_target")
                     return finish([], 0)
                 shell_base = shell_base.resolve()
-                if not any(shell_base == Path(record["path"]) or Path(record["path"]) in shell_base.parents
-                           for record in roots):
+                if not shell_base.is_relative_to(base_root):
                     reject("outside_workspace")
                     return finish([], 0)
             except (OSError, ValueError, RuntimeError):

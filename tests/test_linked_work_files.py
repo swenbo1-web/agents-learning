@@ -34,7 +34,7 @@ class LinkedWorkFileTests(unittest.TestCase):
         self.project = initial.project(self.primary)
         self.other_project = initial.project(self.linked)
         initial.close()
-        self.config = {"linked_workspaces": {self.project: [str(self.linked)]}}
+        self.config = {"linked_workspaces": {self.project: [str(self.linked.resolve())]}}
         self.r = Runtime(self.home, config=self.config)
         self.addCleanup(lambda: self.r.close())
 
@@ -93,8 +93,9 @@ class LinkedWorkFileTests(unittest.TestCase):
         event, result = self.event(str(self.linked / "same.py"))
         self.r.config["linked_workspaces"] = {}
         original_stat = Path.stat
+        linked = self.linked.resolve()
         def guarded(path, *args, **kwargs):
-            if path == self.linked or self.linked in path.parents:
+            if path == linked or linked in path.parents or path == self.linked or self.linked in path.parents:
                 raise AssertionError("revoked root was inspected")
             return original_stat(path, *args, **kwargs)
         with patch.object(Path, "stat", guarded):

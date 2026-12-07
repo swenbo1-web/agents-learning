@@ -1327,6 +1327,8 @@ python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-pla
 
 `--host` 选择工作区绑定规则，报告汇总指定项目在各宿主的记录，共享数据库文件大小按整库显示。`storage-status` 报告项目记录的逻辑字节，以及时间窗口内新增且仍保留的事件载荷。工具参数抽样区分仍重复保存的字节和已复用的净节省字节，均以同项目、同会话、同操作的已配对事件为限。`--tool-sample 0` 可跳过抽样。
 
+新版数据库增量维护事件统计。已有库可以按需运行 `storage-refresh --max-rows 25000 --confirm` 补齐共享库计数，直到返回 `complete`。补齐期间仍可使用只读报告，受限字段会单独标记。新安装和宿主启动不会扫描全部历史；计数是派生数据，补齐不改写原事件或知识。
+
 `storage-cleanup-plan` 预览超过保留期、且超出诊断视图所需近期窗口的文件诊断记录。各视图保留最近 101 条及边界同时间戳的记录，待修复事件也受保护。候选数和原因文本字节仅供预览，文件系统可回收量待验证。两项命令均只读取现有数据库。受限查询标记为 `partial`，对应指标标记为 `unavailable`。
 
 **归档后清理。** 使用一次预览返回的 `retain_days`、`cutoff` 和 `diagnostics.work_file_observations.plan_id` 批准准确的一批记录。清理先确认压缩归档可读，再复核计划并删除这批诊断。`storage-cleanup-restore` 可从原归档恢复。需要继续时重新预览，旧工具回调重放仍保留已归档记录的身份。
@@ -1339,6 +1341,8 @@ python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-res
 ```
 
 **整库快照与项目证据归档。** `backup --compressed` 固定共享 SQLite 的读取快照，允许其他连接继续提交，再将快照压缩到新的 `.gz` 文件并返回原始数据库 SHA-256。`storage-backup-unpack` 可校验并恢复到新的离线 `.sqlite3`。单项目使用 `storage-project-export`，产物附带项目身份、记录数量、原事件顺序和校验信息。`storage-project-verify` 校验归档，`storage-project-restore` 恢复为独立的只读证据用途数据库。恢复目标须使用尚无同名 SQLite 日志（`-wal`、`-shm`、`-journal`）的新路径。任务权限、会话凭据和运行租约由宿主另行建立。
+
+获得离线整库副本后，可用 `storage-compact-copy 源.sqlite3 新副本.sqlite3 --sha256 <备份SHA256>` 测量重新排布页后的空间收益。只有副本更小且通过 SQLite 完整性、记录与行号比对时才输出新文件。此命令只接受离线快照，需要 SQLite 3.45 或更新版本。共库宿主须停止写入后才能考虑切换，在线生成的旧快照不能直接替代正在写入的库。
 
 ```powershell
 python -B scripts/learning.py --workspace "$learningProject" storage-project-export "D:\backups\project-evidence.gz"
@@ -1668,6 +1672,7 @@ python scripts/learning.py --workspace "D:\Projects\my-project" scheduler-run --
 | `knowledge-releases`、`knowledge-release`、`knowledge-release-rollback` | 查询知识清单、差异与安全回退 |
 | `doctor`、`backup`、`rebuild-index` | 按需存储检查、在线备份和派生索引重建 |
 | `storage-status`、`storage-cleanup-plan` | 指定项目的只读占用报告、参数重复抽样和文件诊断清理预览 |
+| `storage-refresh`、`storage-compact-copy` | 分批补齐派生事件计数，对离线快照测量压紧收益和核对记录 |
 | `storage-cleanup-apply`、`storage-cleanup-restore` | 按预览归档并清理一批文件诊断，或恢复原记录 |
 | `storage-project-*`、`storage-backup-unpack` | 校验、恢复项目证据或压缩整库快照，手动加密和上传项目归档 |
 | `semantic-status`、`semantic-refresh` | 查看向量完整度、显式增量刷新或重建 |
@@ -1833,9 +1838,11 @@ Windows、Python 3.12.14 下 **736 项离线回归全套通过**，零失败、�
 <details>
 <summary>展开 1.3.0～1.4.76 的功能变更与兼容说明</summary>
 
-## 工作树识别与工具输入去重（1.4.76）
+## 存储统计、工作树识别与工具输入去重（1.4.76）
 
 识别通过 Windows 目录联接登记的 Git 工作树。同一上下文只提示一次来源、版本和文件状态完全一致的复核卡，新的文件变化仍可提示。同一操作中已分别采集、脱敏后完全一致的输入只存一份，审核与项目证据归档读取完整记录。旧事件不改写，共库升级至 schema 27 前应更新所有宿主。
+
+已写入的事件同时更新存储统计，旧库按需分批补齐。压缩备份兼容较旧的 SQLite，离线压紧支持核对源文件哈希、记录与行标识。Windows 短路径经系统核对后可以归属已验证的项目目录。
 
 ## SQLite 存储维护与证据纠错（1.4.75）
 

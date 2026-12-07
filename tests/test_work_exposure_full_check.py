@@ -28,7 +28,7 @@ class WorkExposureFullCheckTests(unittest.TestCase):
         initial = Runtime(self.home, config={})
         self.p = initial.project(self.main)
         initial.close()
-        self.r = Runtime(self.home, config={'linked_workspaces': {self.p: [str(root) for root in self.roots[1:]]},
+        self.r = Runtime(self.home, config={'linked_workspaces': {self.p: [str(root.resolve()) for root in self.roots[1:]]},
             'admin': {'enabled': False}, 'scheduler': {'enabled': False}, 'hindsight': {'enabled': False},
             'work_memory': {'max_items': 5, 'max_context_chars': 1800}})
         self.addCleanup(self.r.close)
@@ -113,8 +113,9 @@ class WorkExposureFullCheckTests(unittest.TestCase):
         revoked = max(self.roots[1:], key=self.state_key)
         self.r.config['linked_workspaces'] = {}
         original_stat = Path.stat
+        linked_roots = self.roots[1:] + [root.resolve() for root in self.roots[1:]]
         def guard(path, *args, **kwargs):
-            if any(path == root or root in path.parents for root in self.roots[1:]):
+            if any(path == root or root in path.parents for root in linked_roots):
                 raise AssertionError('revoked checkout was inspected')
             return original_stat(path, *args, **kwargs)
         with patch.object(Path, 'stat', guard):

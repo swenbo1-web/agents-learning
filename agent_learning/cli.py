@@ -242,6 +242,9 @@ def parser():
     storage = sub.add_parser("storage-status", help="只读查看指定项目的 SQLite 占用和工具参数重复样本")
     storage.add_argument("--days", type=int, default=7, help="近期事件统计天数（1–90）")
     storage.add_argument("--tool-sample", type=int, default=800, help="最近工具结束事件抽样上限（0–2000，0为关闭）")
+    refresh = sub.add_parser("storage-refresh", help="分批补齐共享数据库的派生存储计数")
+    refresh.add_argument("--max-rows", type=int, default=25_000, help="本批最多处理事件数（1–100000）")
+    refresh.add_argument("--confirm", action="store_true")
     clean_plan = sub.add_parser("storage-cleanup-plan", help="只读预览指定项目过期文件诊断记录的清理范围")
     clean_plan.add_argument("--retain-days", type=int, default=30, help="保留最近诊断的天数（1–3650）")
     clean_apply = sub.add_parser("storage-cleanup-apply", help="归档后清理明确批准的单批文件诊断记录")
@@ -275,6 +278,10 @@ def parser():
     unpack.add_argument("source")
     unpack.add_argument("destination")
     unpack.add_argument("--sha256", help="backup 返回的原始数据库 SHA-256")
+    compact = sub.add_parser("storage-compact-copy", help="压紧经校验的整库离线副本并比对记录")
+    compact.add_argument("source", help="storage-backup-unpack 恢复的离线副本")
+    compact.add_argument("destination", help="新离线 .sqlite3 文件")
+    compact.add_argument("--sha256", required=True, help="backup 返回的原始数据库 SHA-256")
     sub.add_parser("rebuild-index", help="从当前有效知识原子重建可派生索引")
     backup = sub.add_parser("backup", help="使用SQLite在线备份，目标必须不存在")
     backup.add_argument("destination")
@@ -421,6 +428,9 @@ def _storage_report_or_maintenance(args):
     if command in workspace_commands and (not args.workspace or not Path(args.workspace).is_absolute()):
         raise ContractError(f"{command} requires an explicit absolute --workspace")
     host = {"host": args.host, "host_instance": args.host_instance}
+    if command == "storage-refresh":
+        from .storage_counters import refresh_storage_counters
+        return refresh_storage_counters(args.home, max_rows=args.max_rows, confirm=args.confirm, **host)
     if command in {"storage-status", "storage-cleanup-plan"}:
         from .storage_inspection import inspect_storage
         if command == "storage-status":
@@ -437,6 +447,9 @@ def _storage_report_or_maintenance(args):
         if command == "backup":
             return backup_compressed(args.home, args.destination, **host)
         return unpack_compressed_backup(args.source, args.destination, expected_sha256=args.sha256)
+    if command == "storage-compact-copy":
+        from .storage_compaction import compact_snapshot_copy
+        return compact_snapshot_copy(args.source, args.destination, expected_sha256=args.sha256)
 
     from .storage_project_archive import export_project_archive, restore_project_archive, verify_project_archive
     if command == "storage-project-export":

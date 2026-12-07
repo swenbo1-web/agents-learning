@@ -13,6 +13,7 @@ from agent_learning.runtime import ContractError, Runtime
 from agent_learning.workspace_links import (MAX_LINKED_ROOTS, _config_lock, file_workspace_roots,
                                              open_workspace_link_view, workspace_project,
                                              set_workspace_link, workspace_links_status)
+from tests.test_work_files import windows_short_path
 
 
 class WorkspaceLinkTests(unittest.TestCase):
@@ -228,6 +229,38 @@ class WorkspaceLinkTests(unittest.TestCase):
             result = self.link(remove=True, expected_version=version)
         self.assertEqual(result["status"], "unlinked")
         self.assertEqual(json.loads(self.config.read_text())["linked_workspaces"], {})
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows short filenames")
+    def test_explicit_short_link_stores_canonical_path_and_rejects_unverified_config_alias(self):
+        linked = self.base / "secondary linked checkout"
+        linked.mkdir()
+        (linked / ".git").mkdir()
+        alias = windows_short_path(self, linked)
+
+        result = self.link(alias)
+        self.assertEqual(result["status"], "linked")
+        saved_roots = json.loads(self.config.read_text())["linked_workspaces"][self.project]
+        self.assertEqual(saved_roots, [str(linked.resolve())])
+        self.reload()
+        self.assertEqual([root["path"] for root in self.state()["roots"]], [str(self.workspace), str(linked)])
+        self.assertEqual(self.link(alias)["status"], "unchanged")
+        self.assertEqual(self.link(linked, remove=True)["status"], "unlinked")
+
+        self.write_config({"linked_workspaces": {self.project: [str(alias)]}})
+        self.reload()
+        self.assertEqual(len(self.state()["roots"]), 1)
+        self.assertEqual(self.state()["rejected_roots"], [{"reason": "invalid_linked_root"}])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows short filenames")
+    def test_short_link_cannot_enter_custom_private_host_directory(self):
+        private = self.base / "private host data"
+        checkout = private / "secondary linked checkout"
+        checkout.mkdir(parents=True)
+        (checkout / ".git").mkdir()
+        alias = private / windows_short_path(self, checkout).name
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(windows_short_path(self, private))}):
+            with self.assertRaisesRegex(ContractError, "sensitive"):
+                self.link(alias)
 
     def test_duplicate_link_and_unlink_are_idempotent(self):
         self.link()

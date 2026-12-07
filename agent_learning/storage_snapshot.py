@@ -30,6 +30,26 @@ _CORE_COLUMNS = {
     "knowledge": {"id", "project", "revision", "body"},
     "active": {"id", "project", "revision"},
 }
+# SQLite bundled with Python 3.10 on Windows treats these JSON functions as
+# unsafe in expression indexes. Match the complete definitions, including the
+# indexed table and partial predicate, before checking their physical pages.
+_LEGACY_JSON_INDEXES = {
+    "candidate_reference_title": (
+        "candidates", "ON candidates(project,lower(trim(json_extract(body,'$.title'))),status)"),
+    "knowledge_publication_title": (
+        "knowledge", "ON knowledge(project,CASE WHEN json_valid(body) THEN lower(trim(json_extract(body,'$.title'))) END)"),
+    "outbox_knowledge_state": (
+        "outbox", "ON outbox(project,json_extract(payload,'$.knowledge_id'),state,write_outcome) WHERE json_valid(payload)"),
+    "review_receipts_candidate_origin": (
+        "review_receipts", "ON review_receipts(project,json_extract(response,'$.candidate_id'),created DESC) WHERE decision='candidate'"),
+    "work_public_message": (
+        "work_memories", "ON work_memories(project,conversation,json_extract(body,'$.public_message_id')) WHERE json_valid(body)"),
+}
+_LEGACY_VIRTUAL_TABLES = {
+    "candidate_reference_fts": "project UNINDEXED,candidate_id UNINDEXED,text,tokenize='trigram'",
+    "knowledge_fts": "project UNINDEXED,id UNINDEXED, revision UNINDEXED,text",
+    "work_memory_fts": "project UNINDEXED,id UNINDEXED,text",
+}
 
 
 def _target(destination, suffix, *, reserve_runtime=False):
@@ -40,9 +60,11 @@ def _target(destination, suffix, *, reserve_runtime=False):
     return path
 
 
-def _copy(source, destination=None, *, limit=None):
+def _copy(source, destination=None, *, limit=None, deadline=None):
     digest, size = sha256(), 0
     for block in iter(lambda: source.read(_BLOCK), b""):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ContractError("offline SQLite compaction reached its time limit")
         size += len(block)
         if limit is not None and size > limit:
             raise ContractError("snapshot exceeds the supported archive size")
@@ -67,24 +89,101 @@ def _publish(staged, target, *, sqlite_target=False):
         raise ContractError("snapshot destination already exists") from exc
 
 
-def _sqlite_snapshot(path):
+def _snapshot_schema(db, size):
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    tables = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if not 1 <= version <= STORAGE_SCHEMA or not _CORE_COLUMNS.keys() <= tables:
+        raise ContractError("snapshot is not a supported Agent Learning database")
+    for name, required in _CORE_COLUMNS.items():
+        columns = {row[1] for row in db.execute(f"PRAGMA table_info({name})")}
+        if not required <= columns:
+            raise ContractError("snapshot is not a supported Agent Learning database")
+    page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    page_count = db.execute("PRAGMA page_count").fetchone()[0]
+    if page_count * page_size != size:
+        raise ContractError("snapshot file size does not match its SQLite page count")
+    return version
+
+
+def _snapshot_quick_check(db):
+    if db.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
+        raise ContractError("snapshot failed the SQLite integrity check")
+
+
+def _legacy_catalog(db):
+    tables, indexes = set(), []
+    unexpected = "snapshot contains an unsupported SQLite schema object"
+    for kind, name, table, page, sql in db.execute("SELECT type,name,tbl_name,rootpage,sql FROM sqlite_schema"):
+        statement = " ".join(sql.split()) if sql else ""
+        if kind == "table" and page == 0:
+            fields = _LEGACY_VIRTUAL_TABLES.get(name)
+            if not fields or table != name or statement != f"CREATE VIRTUAL TABLE {name} USING fts5({fields})":
+                raise ContractError(unexpected)
+        elif kind == "table" and page > 0 and statement.startswith("CREATE TABLE ") and table == name:
+            tables.add(name)
+        elif kind == "index" and page > 0 and (
+                sql is None or statement.startswith(("CREATE INDEX ", "CREATE UNIQUE INDEX "))):
+            indexes.append((name, table, statement))
+        elif not (kind in {"trigger", "view"} and page == 0 and statement.startswith(f"CREATE {kind.upper()} ")):
+            raise ContractError(unexpected)
+
+    loaded_indexes = set()
+    for table in tables:
+        quoted = '"' + table.replace('"', '""') + '"'
+        columns = db.execute(f"PRAGMA table_xinfo({quoted})").fetchall()
+        if not columns or any(column[6] for column in columns):
+            raise ContractError(unexpected)
+        loaded_indexes.update((row[1], table) for row in db.execute(f"PRAGMA index_list({quoted})"))
+    for name, table, statement in indexes:
+        if (name, table) in loaded_indexes:
+            continue
+        known = _LEGACY_JSON_INDEXES.get(name)
+        if known is None or (table, statement) != (known[0], f"CREATE INDEX {name} {known[1]}"):
+            raise ContractError(unexpected)
+
+
+def _quick_check_only(action, name, argument, database, source):
+    allowed = (action == sqlite3.SQLITE_PRAGMA and name == "quick_check"
+               and argument == "1" and database is None and source is None)
+    return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
+
+
+def _sqlite_snapshot(path, *, deadline=None):
     with path.open("rb") as stream:
         if stream.read(len(_SQLITE_HEADER)) != _SQLITE_HEADER:
             raise ContractError("snapshot does not contain a SQLite database")
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=1)) as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        tables = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        if not 1 <= version <= STORAGE_SCHEMA or not _CORE_COLUMNS.keys() <= tables:
-            raise ContractError("snapshot is not a supported Agent Learning database")
-        for name, required in _CORE_COLUMNS.items():
-            columns = {row[1] for row in db.execute(f"PRAGMA table_info({name})")}
-            if not required <= columns:
-                raise ContractError("snapshot is not a supported Agent Learning database")
-        if db.execute("PRAGMA quick_check(1)").fetchall() != [("ok",)]:
-            raise ContractError("snapshot failed the SQLite integrity check")
-        return version
+    uri = path.as_uri() + "?mode=ro&immutable=1"
+    size = path.stat().st_size
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            if deadline is not None:
+                db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 10_000)
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            try:
+                version = _snapshot_schema(db, size)
+            except sqlite3.DatabaseError as exc:
+                if sqlite3.sqlite_version_info < (3, 38, 0) or not any(
+                        str(exc) == f"malformed database schema ({name}) - unsafe use of {function}()"
+                        for name in _LEGACY_JSON_INDEXES for function in ("json_extract", "json_valid")):
+                    raise
+                # Recover catalog metadata with trust still disabled. On this
+                # immutable, query-only connection writable_schema only makes
+                # SQLite skip definitions it cannot load.
+                db.execute("PRAGMA writable_schema=ON")
+                _legacy_catalog(db)
+                version = _snapshot_schema(db, size)
+                # Reload the audited definitions on the same open file solely
+                # for the physical check. No application SQL is authorized.
+                db.execute("PRAGMA writable_schema=RESET")
+                db.execute("PRAGMA trusted_schema=ON")
+                db.set_authorizer(_quick_check_only)
+            _snapshot_quick_check(db)
+            return version
+    except sqlite3.DatabaseError as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ContractError("offline SQLite compaction reached its time limit") from exc
+        raise ContractError("snapshot failed the SQLite integrity check") from exc
 
 
 def backup_compressed(home, destination, *, host="codex", host_instance="default"):

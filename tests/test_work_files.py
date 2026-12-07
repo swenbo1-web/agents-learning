@@ -1,9 +1,28 @@
 """文件关系只解释明确目标，不读取正文或执行命令。"""
+import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from agent_learning.work_files import checkout_key, checkout_root, file_links_from_payload, normalize_file_target
+
+
+def windows_short_path(test, path):
+    from ctypes import WinDLL, create_unicode_buffer, wintypes
+
+    get_short_name = WinDLL("kernel32").GetShortPathNameW
+    get_short_name.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    get_short_name.restype = wintypes.DWORD
+    buffer = create_unicode_buffer(32768)
+    if not 0 < get_short_name(str(path), buffer, len(buffer)) < len(buffer):
+        test.skipTest("Windows volume did not provide a short path")
+    alias = Path(buffer.value)
+    if alias.name.casefold() == path.name.casefold():
+        test.skipTest("8.3 alias generation is disabled on this volume")
+    test.assertTrue(alias.samefile(path))
+    return alias
 
 
 class WorkFileTests(unittest.TestCase):
@@ -94,6 +113,63 @@ class WorkFileTests(unittest.TestCase):
         source.mkdir()
         result = file_links_from_payload("exec_command", {"cmd": "cat a.py", "workdir": "components"}, source)
         self.assertEqual(result[0]["relative_path"], "src/components/a.py")
+
+
+@unittest.skipUnless(os.name == "nt", "requires Windows short filenames")
+class WindowsShortPathTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.long_parent = Path(temp.name) / "long parent directory"
+        self.checkout = self.long_parent / "long repository directory"
+        self.checkout.mkdir(parents=True)
+        (self.checkout / ".git").mkdir()
+        self.short_checkout = windows_short_path(self, self.checkout)
+
+    def test_short_name_and_mixed_alias_preserve_file_identity(self):
+        folder = self.checkout / "working source directory"
+        folder.mkdir()
+        path = folder / "file with a long name.py"
+        path.write_text("example", encoding="utf-8")
+        expected = normalize_file_target(str(path), self.checkout)
+        self.assertEqual(normalize_file_target(str(windows_short_path(self, path)), self.checkout), expected)
+        mixed = windows_short_path(self, self.long_parent) / self.checkout.name / folder.name / path.name
+        self.assertEqual(normalize_file_target(str(mixed), self.short_checkout), expected)
+        self.assertEqual(checkout_key(self.short_checkout), checkout_key(self.checkout))
+
+    def test_short_workdir_and_nonexistent_target_resolve_under_the_checkout(self):
+        destination = self.short_checkout / "working source directory" / "new-file.py"
+        item = normalize_file_target(str(destination), self.checkout, observe_version=False)
+        self.assertEqual(item["relative_path"], "working source directory/new-file.py")
+        links = file_links_from_payload("exec_command", {"cmd": "cat new-file.py", "workdir": str(destination.parent)},
+                                        self.checkout, observe_version=False)
+        self.assertEqual(links[0]["relative_path"], item["relative_path"])
+        self.assertEqual(links[0]["checkout_key"], item["checkout_key"])
+
+    def test_unapproved_root_reparse_and_sensitive_aliases_stay_blocked(self):
+        other = self.long_parent / "unapproved worktree directory"
+        other.mkdir()
+        (other / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+        other_alias = windows_short_path(self, other)
+        self.assertIsNone(normalize_file_target(str(other_alias / "same.py"), self.checkout))
+        self.assertNotEqual(checkout_key(other_alias), checkout_key(self.checkout))
+
+        credential_file = self.checkout / "credentials.json"
+        credential_file.write_text("{}", encoding="utf-8")
+        self.assertIsNone(normalize_file_target(str(windows_short_path(self, credential_file)), self.checkout))
+
+        prefix = self.short_checkout.parent
+        original_lstat = Path.lstat
+
+        def lstat(path):
+            if path == prefix:
+                return SimpleNamespace(st_file_attributes=0x400, st_mode=0)
+            return original_lstat(path)
+
+        with patch.object(Path, "lstat", lstat):
+            self.assertIsNone(normalize_file_target(str(self.short_checkout / "same.py"), self.checkout))
+            self.assertEqual(file_links_from_payload("exec_command", {"cmd": "cat same.py",
+                "workdir": str(self.short_checkout)}, self.checkout), [])
 
 
 if __name__ == "__main__":

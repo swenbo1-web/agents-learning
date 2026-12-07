@@ -1,6 +1,7 @@
 """The storage reports read the selected project without starting Runtime."""
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 import os
 import sqlite3
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_learning.runtime import ContractError, Runtime
+from agent_learning.storage_counters import install_storage_counters, read_event_counters, refresh_storage_counters
 from agent_learning.storage_inspection import inspect_storage
 
 
@@ -56,6 +58,7 @@ class StorageInspectionTests(unittest.TestCase):
         self.assertTrue(report["read_only"])
         self.assertEqual(report["project_id"], self.project)
         self.assertEqual(report["shared_database"]["scope"], "shared_database")
+        self.assertEqual(report["events"]["source"], "incremental_counters")
         self.assertEqual(report["events"]["rows"], 2)
         self.assertEqual(report["events"]["recent_rows"], 1)
         self.assertEqual(report["events"]["payload_bytes"], recent + past)
@@ -105,6 +108,125 @@ class StorageInspectionTests(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["events"], {"status": "unavailable", "reason": "query_budget_exceeded"})
         self.assertEqual(result["active_knowledge"]["status"], "ok")
+
+    def _remove_event_counters(self):
+        for action in ("insert", "delete", "update"):
+            self.runtime.db.execute(f"DROP TRIGGER IF EXISTS storage_event_counter_{action}")
+        self.runtime.db.execute("DROP TABLE IF EXISTS storage_event_hour_counters")
+        self.runtime.db.execute("DROP TABLE IF EXISTS storage_event_counter_state")
+
+    def _insert_event(self, db, ident, *, created=0, kind="Synthetic", payload="知识", project=None,
+                      conversation="a"):
+        db.execute("INSERT INTO events(id,project,conversation,type,outcome,payload,created) "
+                   "VALUES(?,?,?,?,?,?,?)", (ident, project or self.project, conversation, kind, "ok", payload, created))
+
+    def _event_usage(self, cutoff):
+        with patch("agent_learning.storage_inspection.time.time", return_value=cutoff + 86400):
+            return inspect_storage(self.home, self.workspace, days=1, tool_sample=0)["events"]
+
+    def test_counter_backfill_resumes_and_accounts_for_interleaved_event_mutations(self):
+        self._remove_event_counters()
+        for ident, created in (("10", -3600), ("30", 100), ("50", 3600), ("70", 7200)):
+            self._insert_event(self.runtime.db, ident, created=created)
+        with self.runtime.transaction():
+            install_storage_counters(self.runtime)
+        self.assertEqual(self.runtime.db.execute("SELECT COUNT(*) FROM storage_event_hour_counters").fetchone()[0], 0)
+        self.assertEqual(self._event_usage(100)["source"], "event_scan")
+
+        first = refresh_storage_counters(self.home, max_rows=2, confirm=True)
+        self.assertEqual(first, {"status": "partial", "scope": "shared_database", "processed_rows": 2,
+                                 "complete": False, "reason": "row_limit"})
+        with closing(sqlite3.connect(self.home / "runtime.sqlite3")) as writer, writer:
+            self._insert_event(writer, "20", created=99.5, payload="A🙂\x00C", conversation="b")
+            self._insert_event(writer, "40", created=100, payload="新", conversation="b")
+            self._insert_event(writer, "90", created=3600, kind="Other")
+            writer.execute("UPDATE events SET type='Edited',payload='a',created=100 WHERE id='10'")
+            writer.execute("UPDATE events SET project=?,payload='different project' WHERE id='50'", (self.other,))
+            writer.execute("UPDATE events SET id='15',conversation='c',created=-3599.5 WHERE id='70'")
+            writer.execute("DELETE FROM events WHERE id='30'")
+        expected = {cutoff: self._event_usage(cutoff) for cutoff in (-3599.5, 100, 3600)}
+        self.assertEqual(expected[100]["rows"], 5)
+        self.assertEqual(expected[100]["recent_rows"], 3)
+        self.assertEqual(expected[100]["source"], "event_scan")
+
+        second = refresh_storage_counters(self.home, max_rows=2, confirm=True, host="dsh")
+        self.assertTrue(second["complete"])
+        self.assertEqual(second["processed_rows"], 2)
+        self.assertEqual(refresh_storage_counters(self.home, confirm=True)["processed_rows"], 0)
+        for cutoff, usage in expected.items():
+            with self.subTest(cutoff=cutoff):
+                self.assertEqual(self._event_usage(cutoff), {**usage, "source": "incremental_counters"})
+
+        self.runtime.db.execute("DELETE FROM events WHERE id='90'")
+        self.assertEqual(self._event_usage(3600)["rows"], 4)
+        self.assertEqual(self._event_usage(3600)["recent_rows"], 0)
+        self.assertNotIn("Other", [row["type"] for row in self._event_usage(3600)["top_types"]])
+
+    def test_ready_counters_do_not_read_historical_event_bodies_at_an_exact_hour(self):
+        self._remove_event_counters()
+        with self.runtime.transaction():
+            install_storage_counters(self.runtime)
+            self._insert_event(self.runtime.db, "old", created=42)
+            self._insert_event(self.runtime.db, "new", created=3620, payload="新")
+
+        def authorize(action, table, field, database, source):
+            if action == sqlite3.SQLITE_READ and table == "events" and field == "payload":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.runtime.db.set_authorizer(authorize)
+        try:
+            rows, error = read_event_counters(self.runtime.db, self.project, 3600)
+        finally:
+            self.runtime.db.set_authorizer(None)
+        self.assertIsNone(error)
+        self.assertEqual(rows, [{"type": "Synthetic", "rows": 2, "payload_bytes": 9,
+                                 "recent_rows": 1, "recent_payload_bytes": 3}])
+
+    def test_counter_backfill_rolls_back_an_interrupted_batch(self):
+        self._remove_event_counters()
+        self._insert_event(self.runtime.db, "a")
+        self._insert_event(self.runtime.db, "b")
+        with self.runtime.transaction():
+            install_storage_counters(self.runtime)
+
+        from agent_learning.storage_counters import _refresh_batch
+
+        def interrupted(db, *args):
+            _refresh_batch(db, *args)
+            raise sqlite3.OperationalError("interrupted")
+
+        with patch("agent_learning.storage_counters._refresh_batch", side_effect=interrupted):
+            result = refresh_storage_counters(self.home, max_rows=1, confirm=True)
+        self.assertEqual((result["processed_rows"], result["reason"]), (0, "query_budget_exceeded"))
+        self.assertEqual(self._event_usage(0)["source"], "event_scan")
+        result = refresh_storage_counters(self.home, confirm=True)
+        self.assertEqual((result["status"], result["processed_rows"]), ("complete", 2))
+        self.assertEqual(self._event_usage(0)["rows"], 2)
+
+    def test_partial_cutoff_preserves_lifetime_totals_and_marks_recent_counts_unknown(self):
+        counters = [{"type": "Synthetic", "rows": 42, "payload_bytes": 10_000, "recent_rows": 4,
+                     "recent_payload_bytes": 1_000}]
+        with patch("agent_learning.storage_inspection.read_event_counters",
+                   return_value=(counters, "query_budget_exceeded")):
+            result = inspect_storage(self.home, self.workspace, tool_sample=0)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["active_knowledge"]["status"], "ok")
+        events = result["events"]
+        self.assertEqual((events["rows"], events["payload_bytes"]), (42, 10000))
+        self.assertIsNone(events["recent_rows"])
+        self.assertIsNone(events["top_types"][0]["recent_payload_bytes"])
+        self.assertEqual(events["recent_reason"], "query_budget_exceeded")
+
+    def test_missing_event_id_uses_exact_scan_instead_of_counter_undercount(self):
+        self._remove_event_counters()
+        self._insert_event(self.runtime.db, None)
+        with self.runtime.transaction():
+            install_storage_counters(self.runtime)
+        result = refresh_storage_counters(self.home, confirm=True)
+        self.assertEqual(result["reason"], "untracked_event_identity")
+        self.assertEqual(self._event_usage(0)["rows"], 1)
+        self.assertEqual(self._event_usage(0)["source"], "event_scan")
 
     def test_unregistered_and_missing_home_are_read_only_errors(self):
         unrelated = self.root / "unregistered"

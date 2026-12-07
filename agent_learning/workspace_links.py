@@ -189,21 +189,24 @@ def _within(path, parent):
         return False
 
 
-def _sensitive_root(path, runtime):
+def _sensitive_root(path, runtime, *, resolve_private=False):
     from .history_sources import _sensitive
     if _sensitive(path) or any(part.casefold() in _SENSITIVE_PARTS for part in path.parts):
         return True
-    if path == Path(path.anchor) or _within(Path.home(), path):
+    home = Path.home()
+    if path == Path(path.anchor) or _within(home.resolve() if resolve_private else home, path):
         return True
     private = [runtime.home]
     for name in ("CODEX_HOME", "ALP_RUNTIME_STORE"):
         if os.environ.get(name):
             private.append(Path(os.environ[name]).absolute())
+    if resolve_private:
+        private = [item.resolve() for item in private]
     return any(_within(path, item) or _within(item, path) for item in private)
 
 
-def _checked_root(value, runtime, *, primary=None, others=()):
-    from .work_files import checkout_root
+def _checked_root(value, runtime, *, primary=None, others=(), registering=False):
+    from .work_files import _windows_path_alias, checkout_root
     path = _absolute_path(value)
     if _sensitive_root(path, runtime):
         _error("workspace root is sensitive or too broad")
@@ -213,10 +216,17 @@ def _checked_root(value, runtime, *, primary=None, others=()):
     if not resolved.is_dir():
         _error("workspace root must be an existing directory")
     if _path_key(path) != _path_key(resolved):
-        _error("workspace root must retain its canonical path")
+        # A short name can be reused by a different directory. Only explicit
+        # registration may translate it, and the saved approval is canonical.
+        if not registering or not _windows_path_alias(path, resolved):
+            _error("workspace root must retain its canonical path")
+    if registering and _sensitive_root(resolved, runtime, resolve_private=True):
+        _error("workspace root is sensitive or too broad")
     if checkout_root(resolved) != resolved:
         _error("workspace root must be the exact checkout root")
     for other in ([primary] if primary else []) + list(others):
+        if registering and resolved == other and other != primary:
+            continue
         if _within(resolved, other) or _within(other, resolved):
             _error("workspace roots must not overlap")
     return resolved
@@ -419,8 +429,8 @@ def set_workspace_link(runtime, project, workspace, root, *, expected_version, c
         # still be removed, without observing anything beneath that root.
         selected = str(_absolute_path(root))
         if not remove:
-            _checked_root(selected, runtime, primary=checkout_root(workspace),
-                          others=[Path(value) for value in previous if _path_key(value) != _path_key(selected)])
+            selected = str(_checked_root(selected, runtime, primary=checkout_root(workspace),
+                                         others=[Path(value) for value in previous], registering=True))
         present = any(_path_key(value) == _path_key(selected) for value in previous)
         changed = present if remove else not present
         updated = ([value for value in previous if _path_key(value) != _path_key(selected)] if remove

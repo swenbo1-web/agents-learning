@@ -379,6 +379,8 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             install_history_response_recovery(self)
             from .knowledge_health import install as install_knowledge_health
             install_knowledge_health(self)
+            from .storage_counters import install_storage_counters
+            install_storage_counters(self)
             self.db.execute("""CREATE TABLE IF NOT EXISTS event_invalidations(
                 project TEXT NOT NULL,event_id TEXT NOT NULL,original_outcome TEXT NOT NULL,
                 reason TEXT NOT NULL,invalidated_at REAL NOT NULL,root_event_id TEXT NOT NULL,

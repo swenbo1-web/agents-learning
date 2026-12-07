@@ -150,3 +150,56 @@ class CompressedStorageSnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "supported Agent Learning database"):
             unpack_compressed_backup(self.archive, self.restored, expected_sha256=sha256(raw).hexdigest())
         self.assertFalse(self.restored.exists())
+
+    def test_restore_rejects_extra_bytes_and_corrupt_index_pages(self):
+        backup_compressed(self.home, self.archive)
+        raw = gzip.decompress(self.archive.read_bytes())
+        reference = self.area / "reference.sqlite3"
+        reference.write_bytes(raw)
+        with closing(sqlite3.connect(reference.as_uri() + "?mode=ro&immutable=1", uri=True)) as copy:
+            page_size = copy.execute("PRAGMA page_size").fetchone()[0]
+            index_page = copy.execute(
+                "SELECT rootpage FROM sqlite_schema WHERE name='review_receipts_candidate_origin'").fetchone()[0]
+        damaged = bytearray(raw)
+        damaged[(index_page - 1) * page_size] = 0
+        for contents, error in ((raw + b"trailing bytes", "SQLite page count"),
+                                (damaged, "SQLite integrity check")):
+            with self.subTest(error=error):
+                self.archive.write_bytes(gzip.compress(contents))
+                with self.assertRaisesRegex(ContractError, error):
+                    unpack_compressed_backup(self.archive, self.restored, expected_sha256=sha256(contents).hexdigest())
+                self.assertFalse(self.restored.exists())
+
+    def test_legacy_restore_does_not_accept_other_unsafe_schema(self):
+        backup_compressed(self.home, self.archive)
+        raw = gzip.decompress(self.archive.read_bytes())
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("CREATE TABLE probe(body TEXT)")
+            try:
+                db.execute("CREATE INDEX probe_json ON probe(json_extract(body,'$.title'))")
+            except sqlite3.OperationalError as exc:
+                self.assertIn("unsafe use of json_extract()", str(exc))
+            else:
+                self.skipTest("SQLite already permits the built-in JSON functions in untrusted indexes")
+
+        changes = (
+            ("CREATE INDEX extra_json ON review_receipts(json_extract(response,'$.candidate_id'))",),
+            ("DROP INDEX review_receipts_candidate_origin",
+             "CREATE INDEX review_receipts_candidate_origin "
+             "ON review_receipts(project,json_extract(response,'$.changed_field'),created DESC) "
+             "WHERE decision='candidate'"),
+            ("CREATE VIRTUAL TABLE extra_fts USING fts5(body)",),
+            ("CREATE TABLE extra_generated(body TEXT, title AS (json_extract(body,'$.title')))",),
+        )
+        source = self.area / "modified.sqlite3"
+        for ddl in changes:
+            with self.subTest(ddl=ddl):
+                source.write_bytes(raw)
+                with closing(sqlite3.connect(source)) as db:
+                    for statement in ddl:
+                        db.execute(statement)
+                self.archive.write_bytes(gzip.compress(source.read_bytes()))
+                with self.assertRaisesRegex(ContractError, "unsupported SQLite schema object"):
+                    unpack_compressed_backup(self.archive, self.restored)
+                self.assertFalse(self.restored.exists())
