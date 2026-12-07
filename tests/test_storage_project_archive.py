@@ -13,7 +13,8 @@ from unittest.mock import patch
 from agent_learning import candidate_references as references
 from agent_learning.antigravity import AntigravityAdapter
 from agent_learning.candidate_review import commit_review, prepare_review
-from agent_learning.runtime import ContractError, Runtime, encode
+from agent_learning.runtime import ContractError, Runtime, digest, encode
+from agent_learning.storage_archive_corrections import affected_archive_rows
 from agent_learning.storage_project_archive import FORMAT, export_project_archive, restore_project_archive, verify_project_archive
 
 
@@ -108,8 +109,12 @@ class ProjectArchiveTests(unittest.TestCase):
         detail = self.event(project, "AssistantMessage", {"text": wrong})
         refs = [{"candidate_id": origin, "reference_version": references.assess(r, project, origin)["reference_version"]}]
         references.record_lineage(r, project, detail["id"], refs)
-        child_case = r._problem(project, "sample", wrong + " consequence", "operation", [detail["id"]])
-        child = candidate(child_case, detail["id"], "Port binding follow-up", wrong)
+        child_case = r.feedback(project, "sample", wrong + " consequence", "operation",
+                                event_refs=[detail["id"]], resolution=wrong)
+        follow_up = next(item["id"] for item in r.review_packet(project, child_case["id"])["events"]
+                         if item["type"] == "Feedback")
+        r.db.execute("UPDATE events SET payload=json_remove(payload,'$.source_event_refs') WHERE id=?", (follow_up,))
+        child = candidate(child_case, follow_up, "Port binding follow-up", wrong)
         derived = r.publish(project, child)
         independent = candidate(case, healthy["id"], "Connection failure note", "Independent HTTP failure evidence")
         kept = r.publish(project, independent)
@@ -136,17 +141,19 @@ class ProjectArchiveTests(unittest.TestCase):
                                        (source["id"],)).fetchone(), ("{}", "invalidated"))
             self.assertEqual(db.execute("SELECT payload,outcome FROM archive_events WHERE id=?",
                                        (detail["id"],)).fetchone(), ('{"source_invalidated":true}', "unknown"))
+            self.assertEqual(db.execute("SELECT payload FROM archive_events WHERE id=?", (follow_up,)).fetchone()[0],
+                             '{"source_invalidated":true}')
             self.assertEqual(db.execute("SELECT body FROM archive_work_memories WHERE id=?", (summary["id"],)).fetchone(),
                              ('{"source_invalidated":true}',))
             self.assertEqual(json.loads(db.execute("SELECT payload FROM archive_events WHERE type='CandidateReview'").fetchone()[0]),
                              {"candidate_refs": [origin], "source_invalidated": True})
             self.assertEqual(dict(db.execute("SELECT id,body FROM archive_history_units")),
                              {"bad-unit": '{"source_invalidated":true}', "good-unit": '{"parts":1}'})
-            for result, event in ((formal, source), (derived, detail)):
+            for result, event_id in ((formal, source["id"]), (derived, follow_up)):
                 raw = db.execute("SELECT body FROM archive_knowledge WHERE id=?", (result["knowledge_id"],)).fetchone()[0]
                 marker = json.loads(raw)
                 self.assertTrue(marker["source_invalidated"])
-                self.assertEqual(marker["evidence_refs"], [event["id"]])
+                self.assertEqual(marker["evidence_refs"], [event_id])
             stored = db.execute("SELECT body FROM archive_knowledge WHERE id=?", (kept["knowledge_id"],)).fetchone()[0]
             self.assertEqual(json.loads(stored)["content"], "Independent HTTP failure evidence")
             self.assertEqual(db.execute("SELECT outcome FROM archive_events WHERE id=?", (healthy["id"],)).fetchone(), ("failed",))
@@ -156,7 +163,7 @@ class ProjectArchiveTests(unittest.TestCase):
         for table, column, identity, fake in (("events", "payload", source["id"], encode({"text": wrong})),
                 ("work_memories", "body", summary["id"], encode({"summary": wrong})),
                 ("problems", "summary", case["id"], wrong),
-                ("knowledge", "body", derived["knowledge_id"], encode({"content": wrong, "evidence_refs": [detail["id"]]}))):
+                ("knowledge", "body", derived["knowledge_id"], encode({"content": wrong, "evidence_refs": [follow_up]}))):
             with self.subTest(table=table):
                 modified = self.root / f"old-{table}.sqlite3"
                 modified.write_bytes(database)
@@ -192,6 +199,52 @@ class ProjectArchiveTests(unittest.TestCase):
         self.replace_archive_db(json.loads(manifest_raw), restored)
         with self.assertRaisesRegex(ContractError, "invalidated evidence"):
             verify_project_archive(self.archive, require_private_projection=True)
+
+    def test_dense_legacy_feedback_uses_bounded_projection_in_both_archive_paths(self):
+        r, project, size = self.runtime, self.project, 320
+        earlier = self.event(project, "Feedback", {"resolution": "before the retracted evidence"})
+        source = self.event(project, "PostToolUse", {"text": "retracted archive fixture"})
+        case = r._problem(project, "sample", "Synthetic archive case", "operation", [source["id"]])["id"]
+        independent = self.event(project, "Feedback", {"source_event_refs": [], "resolution": "independent"})
+        evidence_ids = [digest(["archive-source", n]) for n in range(size)]
+        legacy_ids = [digest(["archive-legacy", n]) for n in range(size)]
+        with r.transaction():
+            insert = "INSERT INTO events(id,project,conversation,type,outcome,payload,created) VALUES(?,?,?,?,?,?,?)"
+            r.db.executemany(insert, ((event, project, "sample", "PostToolUse", "failed", '{}', n)
+                                      for n, event in enumerate(evidence_ids)))
+            r.db.executemany(insert, ((event, project, "sample", "Feedback", "reported",
+                                       '{"resolution":"derived obsolete note"}', n)
+                                      for n, event in enumerate(legacy_ids, size)))
+            r.db.executemany("INSERT INTO problem_events(problem,event,role) VALUES(?,?,?)",
+                             [(case, event, "attempt") for event in evidence_ids] +
+                             [(case, event, "feedback") for event in (*legacy_ids, earlier["id"], independent["id"])])
+            # On an older deployment the correction may have revised the root
+            # without marking every dependent Feedback row physically.
+            r.db.execute("UPDATE events SET outcome='invalidated' WHERE id=?", (source["id"],))
+
+        paths = []
+
+        def bounded_projection(db, identity, *, archive=False):
+            calls = 0
+
+            def check():
+                nonlocal calls
+                calls += 1
+                return calls > 300  # Check query work rather than machine time.
+
+            db.set_progress_handler(check, 1000)
+            try:
+                result = affected_archive_rows(db, identity, archive=archive)
+            finally:
+                db.set_progress_handler(None, 0)
+            self.assertEqual(result["events"], {source["id"], *legacy_ids})
+            paths.append(archive)
+            return result
+
+        with patch("agent_learning.storage_project_archive.affected_archive_rows", side_effect=bounded_projection):
+            self.export()
+            self.assertEqual(verify_project_archive(self.archive, require_private_projection=True)["status"], "verified")
+        self.assertEqual(paths, [False, True])
 
     def test_reference_feedback_keeps_exact_versions_states_and_same_project_case_links(self):
         local = self.reported_counterexample(self.project, "unresolved")

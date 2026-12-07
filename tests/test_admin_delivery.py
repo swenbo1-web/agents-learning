@@ -66,7 +66,7 @@ class AdminDeliveryTests(unittest.TestCase):
 
     def test_correction_during_executor_startup_stops_before_sending_input(self):
         event, problem, operator = self.correction_fixture()
-        proc = Mock(pid=123, returncode=None)
+        proc = Mock(pid=123, returncode=None, stdin=None)
         proc.poll.return_value = None
 
         def launch(*args, **kwargs):
@@ -157,13 +157,41 @@ class AdminDeliveryTests(unittest.TestCase):
         self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0)
 
     def test_actual_reviewer_pipe_releases_lock_before_process_wait(self):
+        from agent_learning import admin_handoff
+
+        observations = []
+        real_writer = admin_handoff._nonblocking_pipe_writer
+
+        def track(fd):
+            write = real_writer(fd)
+
+            def recorded(data):
+                if not observations:
+                    with closing(sqlite3.connect(self.home / "runtime.sqlite3", timeout=0)) as peer:
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                            peer.execute("BEGIN IMMEDIATE")
+                written = write(data)
+                if written:
+                    observations.append((len(data), self.r.db.in_transaction))
+                return written
+
+            return recorded
+
+        def first_write(write):
+            with self.r.transaction():
+                return write()
+
         with subprocess.Popen([sys.executable, "-B", "-c", "import sys; print(len(sys.stdin.buffer.read()))"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child, ExitStack() as handoff:
             handoff.enter_context(review_input_lock(self.home, self.p))
-            submit_review_input(child, b"x" * 200000, time.monotonic() + 5, handoff.pop_all())
+            with patch.object(admin_handoff, "_nonblocking_pipe_writer", side_effect=track):
+                submit_review_input(child, b"x" * 200000, time.monotonic() + 5, handoff.pop_all(), first_write=first_write)
             with review_input_lock(self.home, self.p, deadline=time.monotonic()):
                 output, _ = child.communicate(timeout=5)
         self.assertEqual(int(output), 200000)
+        self.assertEqual(observations[0], (4096, True))
+        self.assertTrue(observations[1:])
+        self.assertFalse(any(in_transaction for _, in_transaction in observations[1:]))
 
     def test_blocked_reviewer_pipe_releases_lock_at_input_timeout(self):
         with subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(20)"],

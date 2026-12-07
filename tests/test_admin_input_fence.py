@@ -1,8 +1,10 @@
 """Freeze review authorization and case revisions through executor startup."""
 
 import json
+import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_learning.admin import admin_once
 from agent_learning.admin_control import apply_control
@@ -105,6 +107,50 @@ class AdminInputFenceTests(unittest.TestCase):
             result = admin_once(self.r, self.p, case["id"])
         self.assertEqual(result["status"], "skip", result)
         self.assertEqual(seen, [case["id"]])
+
+    def test_revision_committed_while_preparing_pipe_blocks_the_first_byte(self):
+        case = self.r.feedback(self.p, "root", "Open correction boundary", "project")
+        process = Mock(pid=4242, returncode=None)
+        process.wait.return_value = 0
+        process.poll.return_value = None
+        writer = Mock()
+
+        def prepare(_):
+            with self.r.transaction():
+                self.r.db.execute("UPDATE problems SET revision=revision+1 WHERE project=? AND id=?", (self.p, case["id"]))
+            return writer
+
+        with (patch("agent_learning.admin.subprocess.Popen", return_value=process),
+              patch("agent_learning.admin_handoff._nonblocking_pipe_writer", side_effect=prepare)):
+            result = admin_once(self.r, self.p, case["id"])
+        writer.assert_not_called()
+        process.communicate.assert_not_called()
+        self.assertEqual(result["usage"]["execution"]["reason_code"], "review_context_changed")
+        self.assertFalse(result["usage"]["execution"]["input_submission_attempted"])
+
+    def test_pipe_backpressure_rechecks_pause_after_waiting_outside_sqlite(self):
+        case = self.r.feedback(self.p, "root", "Backpressure boundary", "project")
+        process = Mock(pid=4242, returncode=None)
+        process.wait.return_value = 0
+        process.poll.return_value = None
+
+        def write(_):
+            self.assertTrue(self.r.db.in_transaction)
+            raise BlockingIOError
+
+        def wait(_):
+            self.assertFalse(self.r.db.in_transaction)
+            apply_control(self.r, self.p, self.control(enabled=False), details=False)
+
+        writer = Mock(side_effect=write)
+        with (patch("agent_learning.admin.subprocess.Popen", return_value=process),
+              patch("agent_learning.admin_handoff._nonblocking_pipe_writer", return_value=writer),
+              patch("agent_learning.admin_handoff.time", SimpleNamespace(monotonic=time.monotonic, sleep=wait))):
+            result = admin_once(self.r, self.p, case["id"])
+        writer.assert_called_once()
+        process.communicate.assert_not_called()
+        self.assertEqual(result["usage"]["execution"]["reason_code"], "review_context_changed")
+        self.assertFalse(result["usage"]["execution"]["input_submission_attempted"])
 
 
 class PhaseInputFenceTests(unittest.TestCase):

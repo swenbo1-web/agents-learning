@@ -59,6 +59,20 @@ def legacy_feedback_descendants():
             f"WHERE child.type='Feedback' AND NOT ({_EXACT_SOURCES})")
 
 
+def feedback_case_memberships(db, project, *, archive, legacy):
+    """Read the members of one side of the legacy provenance relationship."""
+    prefix = "archive_" if archive else ""
+    sequence = "archive_sequence" if archive else "rowid"
+    same_project = " AND pe.project=child.project" if archive else ""
+    condition = (f"pe.role='feedback' AND child.type='Feedback' AND NOT ({_EXACT_SOURCES})"
+                 if legacy else "pe.role NOT IN ('feedback','history_related')")
+    return db.execute(
+        f"SELECT child.id,child.{sequence},pe.problem,child.conversation,child.task_id,child.task_revision "
+        f"FROM {prefix}problem_events pe JOIN {prefix}events child ON child.id=pe.event{same_project} "
+        f"WHERE child.project=? AND pe.problem IS NOT NULL AND child.conversation IS NOT NULL AND {condition}",
+        (project,))
+
+
 def feedback_available_sql(event, base_event_available):
     """Recheck old feedback from before withdrawal propagated to descendants."""
     children = ("feedback_ancestors CROSS JOIN events child ON child.id=feedback_ancestors.id "

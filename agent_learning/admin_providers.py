@@ -481,14 +481,21 @@ def collect_antigravity_stream(stream, destination, terminate=None, expected_mod
             except OSError:
                 pass
 
-    def mark_input_sent():
+    def start_input(write):
         with lock:
             if state["error"] or not state["init_safe"] or state["input_sent"] or state["terminal"]:
                 raise _error("administrator input cannot be sent in the current protocol state")
-            state["input_sent"] = True
-            emit({"event": "adapter_input_sent"})
+            written = write()
+            if written:
+                state["input_sent"] = True
+                emit({"event": "adapter_input_sent"})
+            return written
+
+    def mark_input_sent():
+        start_input(lambda: 1)
 
     state["mark_input_sent"] = mark_input_sent
+    state["start_input"] = start_input
 
     def collect():
         try:

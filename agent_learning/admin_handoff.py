@@ -74,7 +74,7 @@ def _nonblocking_pipe_writer(fd):
     return write
 
 
-def submit_review_input(process, data, deadline, lock):
+def submit_review_input(process, data, deadline, lock, *, first_write=None):
     """Use deadline-bounded raw writes without leaving work in a background thread."""
     stream = process.stdin
     with lock:
@@ -91,16 +91,24 @@ def submit_review_input(process, data, deadline, lock):
                 # The caller stops the direct process before closing stdin.
                 # Bytes already accepted by the pipe cannot be withdrawn.
                 raise subprocess.TimeoutExpired("administrator input", 0)
-            try:
-                written = write(data[offset:offset + 65536])
-            except BlockingIOError:
-                written = 0
+            if offset == 0 and first_write is not None:
+                # Only a small, nonblocking write belongs to the admission transaction.
+                written = first_write(partial(_write_available, write, data[:4096]))
+            else:
+                written = _write_available(write, data[offset:offset + 65536])
             if written:
                 offset += written
             else:
                 time.sleep(min(0.01, remaining))
         stream.close()
         process.stdin = None
+
+
+def _write_available(write, data):
+    try:
+        return write(data)
+    except BlockingIOError:
+        return 0
 
 
 def stop_review_process(process, *, timed_out=False):

@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 import time
 import uuid
 
@@ -950,6 +949,7 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
     from .history_response_recovery import assert_no_model_work
     assert_no_model_work(runtime)
     from .admin_handoff import review_input_lock, stop_review_process, submit_review_input
+    from .admin_review_directory import ReviewDirectory
     from .admin_lifecycle import mark_launch_intent, mark_started
     from .admin_providers import build_execution, collect_antigravity_stream, read_response, resolve_command, launch_error, executor_capability
     from .admin_queue import record_executor_failure, clear_executor_failure, record_dispatch_diagnostic
@@ -986,11 +986,8 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
                             execution=execution_state)
             return {"status": "not_started", "reason": capability["reason"], "call_id": call_id, "usage": usage, **context}
         execution_state["phase"] = "build_execution"
-        # Windows descendants can temporarily retain a redirected log handle.
-        # Cleanup must not replace a recorded timeout or skip a history refund.
-        temporary = tempfile.TemporaryDirectory(prefix="agent-learning-review-", ignore_cleanup_errors=True)
-        temp = temporary.name
-        directory = Path(temp)
+        temporary = ReviewDirectory(runtime.home)
+        directory = temporary.path
         schema_path, output, log_path = directory / "response.schema.json", directory / "result.json", directory / "events.log"
         if reserved.get("phase_context"):
             from .phase_review import response_schema
@@ -1071,23 +1068,39 @@ def admin_once(runtime, project, problem_id=None, *, expected_epoch=None, _deadl
                         raise ContractError("administrator did not confirm a tool-free initialization")
                 execution_state["phase"] = "input_preflight"
                 data = execution["stdin_data"]
+
+                def authorize_first_write(write):
+                    # Model, case and admission changes are SQLite writes. Order
+                    # them against the first accepted bytes, including if the pipe
+                    # initially has no capacity. Never wait for the pipe in SQLite.
+                    with runtime.transaction():
+                        with _review_state_guard():
+                            _assert_review_handoff(runtime, project, reserved)
+                        if time.monotonic() >= process_deadline:
+                            raise subprocess.TimeoutExpired(args, timeout)
+                        written = write()
+                        if written:
+                            execution_state.update(phase="execution", input_submission_attempted=True)
+                        return written
+
+                def first_write(write):
+                    authorized = lambda: authorize_first_write(write)
+                    return output_state["start_input"](authorized) if output_thread else authorized()
+
                 with contextlib.ExitStack() as handoff:
                     # A correction and the actual pipe transfer share this
-                    # project lock. SQLite is free during pipe I/O and inference.
+                    # project lock. Remaining writes and inference run outside SQLite.
                     with _review_state_guard():
                         handoff.enter_context(review_input_lock(runtime.home, project, deadline=process_deadline))
-                        with runtime.transaction():
-                            _assert_review_handoff(runtime, project, reserved)
-                    if time.monotonic() >= process_deadline:
-                        raise subprocess.TimeoutExpired(args, timeout)
-                    if output_thread:
-                        output_state["mark_input_sent"]()
-                    execution_state.update(phase="execution", input_submission_attempted=True)
                     # A subprocess launched with stdin=PIPE always has a pipe.
                     # In-memory executors can implement the transport in communicate.
                     if getattr(process, "stdin", None) is not None:
-                        submit_review_input(process, data, process_deadline, handoff.pop_all())
+                        submit_review_input(process, data, process_deadline, handoff.pop_all(), first_write=first_write)
                         data = None
+                    else:
+                        authorize_first_write(lambda: 1)
+                        if output_thread:
+                            output_state["mark_input_sent"]()
                 process.communicate(data, timeout=max(0.001, process_deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 stop_review_process(process, timed_out=True)

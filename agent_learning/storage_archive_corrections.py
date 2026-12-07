@@ -3,7 +3,7 @@ from collections import defaultdict
 import json
 import re
 
-from .feedback_evidence import feedback_parent_queries
+from .feedback_evidence import feedback_case_memberships, feedback_parent_queries
 
 
 _EVENT_PARENT = {"PublicMessageSegment": "public_message_id", "Stop": "proven_public_response_event",
@@ -37,6 +37,22 @@ def _review_candidates(body):
     return _references([item.get("candidate_id") for item in results if isinstance(item, dict)]) if isinstance(results, list) else []
 
 
+def _legacy_feedback(db, project, archive):
+    """Index case descendants by scope and capture order, without expanding pairs."""
+    descendants = defaultdict(list)
+    for identity, sequence, *scope in feedback_case_memberships(db, project, archive=archive, legacy=True):
+        descendants[tuple(scope)].append((sequence, identity))
+    sources = defaultdict(list)
+    if descendants:
+        for members in descendants.values():
+            members.sort(key=lambda item: item[0])
+        for identity, sequence, *scope in feedback_case_memberships(db, project, archive=archive, legacy=False):
+            scope = tuple(scope)
+            if isinstance(identity, str) and identity and scope in descendants:
+                sources[identity].append((scope, sequence))
+    return sources, descendants
+
+
 def affected_archive_rows(db, project, *, archive=False):
     """Follow exact stored dependencies in the source or the detached archive."""
     prefix = "archive_" if archive else ""
@@ -67,9 +83,10 @@ def affected_archive_rows(db, project, *, archive=False):
                 link("candidates", candidate, "events", identity)
                 link("redirects", candidate, "events", identity)
     feedback = f"(SELECT {'archive_sequence' if archive else 'rowid'},* FROM {prefix}events WHERE project=?) child"
-    for query in feedback_parent_queries(feedback, archive=archive):
-        for identity, parent in db.execute(query, (project,)):
-            link("events", parent, "events", identity)
+    exact_feedback, _ = feedback_parent_queries(feedback, archive=archive, ordered=True)
+    for identity, parent in db.execute(exact_feedback, (project,)):
+        link("events", parent, "events", identity)
+    legacy_sources, legacy_descendants = _legacy_feedback(db, project, archive)
     for identity, event, raw in rows("work_memories", "id,event_id,body"):
         link("events", event, "work_memories", identity)
         body = _object(raw)
@@ -125,6 +142,13 @@ def affected_archive_rows(db, project, *, archive=False):
             continue
         affected[table].add(key)
         pending.extend(edges.pop((table, *identity), ()))
+        if table == "events":
+            for scope, sequence in legacy_sources.pop(key, ()):
+                descendants = legacy_descendants[scope]
+                # Once reached, a descendant can be removed from this case's
+                # range. A newly reached earlier source can still add more.
+                while descendants and descendants[-1][0] > sequence:
+                    pending.append(("events", descendants.pop()[1]))
     return affected
 
 
