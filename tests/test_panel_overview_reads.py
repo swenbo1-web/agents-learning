@@ -44,7 +44,7 @@ class PanelOverviewReadTests(unittest.TestCase):
             result = self.action(opened, "debug")
         read.assert_called_once_with(self.runtime, self.project)
         routing.assert_called_once_with(self.project)
-        self.assertEqual(result["diagnostics"]["project"]["storage_schema"], 26)
+        self.assertEqual(result["diagnostics"]["project"]["storage_schema"], 27)
         self.assertEqual(result["diagnostics"]["project"]["index_version"], INDEX_VERSION)
         self.assertFalse(result["summary"]["administrator_readiness"]["authentication_checked"])
 

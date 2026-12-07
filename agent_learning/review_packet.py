@@ -407,14 +407,16 @@ class ReviewPacketMixin:
         result["active_revision"] = active[0] if active else None
         return True, result
 
-    @staticmethod
-    def _review_event(row):
+    def _review_event(self, row):
         from .event_capture import projected_evidence
+        from .tool_event_input import logical_payload
+
         missing = row["id"] is None
         health = "missing" if missing else "conflicted" if row["operation_conflict"] else (
             "denied" if row["operation_decision"] == "denied" else "valid")
+        payload = logical_payload(self.db, row["project"], row["id"], row["payload"]) if not missing else None
         result = {"id": row["linked_id"], "type": row["type"] or "missing", "outcome": row["outcome"] or "missing",
-                  "payload": json.loads(row["payload"]) if row["payload"] else {}, "role": row["role"],
+                  "payload": json.loads(payload) if payload else {}, "role": row["role"],
                   "created": row["created"], "health": health,
                   "current_tool_success": health == "valid" and row["type"] == "PostToolUse" and row["outcome"] == "succeeded"}
         if row["type"] == "Feedback":

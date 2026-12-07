@@ -361,6 +361,21 @@ def _targets_compatible(first, second):
 
 
 class CaseCaptureMixin:
+    def _recorded_tool_input(self, event):
+        from .runtime import ContractError
+        from .tool_event_input import logical_payload
+
+        try:
+            text = logical_payload(self.db, event["project"], event["id"], event["payload"], strict=True)
+        except ContractError:
+            return None
+        value = _payload(text).get("tool_input")
+        if value is None:
+            attempts = self._operation_attempts(event["project"], event["operation"])
+            if attempts:
+                return _payload(attempts[0]).get("tool_input")
+        return value
+
     def _operation_attempts(self, project, operation, *, before=None):
         if not operation:
             return []
@@ -404,11 +419,7 @@ class CaseCaptureMixin:
             problem = None
             for prior_row in prior_recovered:
                 prior_dict = dict(prior_row)
-                prior_input = _payload(prior_dict).get("tool_input")
-                if prior_input is None:
-                    prior_attempts = self._operation_attempts(project, prior_dict["operation"])
-                    if prior_attempts:
-                        prior_input = _payload(prior_attempts[0]).get("tool_input")
+                prior_input = self._recorded_tool_input(prior_dict)
                 if _targets_compatible(prior_input, failure_input):
                     regressed_refs = [(item["id"], "attempt") for item in attempts] + [
                         (event["id"], "conflict" if outcome == "conflict" else "failure")
@@ -443,10 +454,7 @@ class CaseCaptureMixin:
             success_input = _payload(attempts[0]).get("tool_input")
         for failure in failures:
             failure = dict(failure)
-            failure_input = _payload(failure).get("tool_input")
-            prior = self._operation_attempts(project, failure["operation"])
-            if failure_input is None and prior:
-                failure_input = _payload(prior[0]).get("tool_input")
+            failure_input = self._recorded_tool_input(failure)
             if not _targets_compatible(failure_input, success_input):
                 continue
             recoveries = self.db.execute(
@@ -461,11 +469,7 @@ class CaseCaptureMixin:
             latest_recovery_time = None
             for recovery in recoveries:
                 recovery = dict(recovery)
-                recovery_input = _payload(recovery).get("tool_input")
-                if recovery_input is None:
-                    recovery_attempts = self._operation_attempts(project, recovery["operation"])
-                    if recovery_attempts:
-                        recovery_input = _payload(recovery_attempts[0]).get("tool_input")
+                recovery_input = self._recorded_tool_input(recovery)
                 if _targets_compatible(failure_input, recovery_input):
                     related = True
                     latest_recovery_time = recovery["created"]

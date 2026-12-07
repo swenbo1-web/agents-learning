@@ -233,12 +233,15 @@ def _attach(runtime, project, phase, task, stop, cases):
     excluded = {"existing_case": 0, "partial_source": 0, "budget": 0, "duplicate": 0}
     candidates, scanned, seen, operations, used = [], 0, set(), set(), 0
     scan_limited = len(rows) > SCAN_LIMIT or public_limited
+    from .tool_event_input import logical_payload
+
     for event in rows[:SCAN_LIMIT]:
-        scanned += len(event["payload"])
+        text = logical_payload(runtime.db, project, event["id"], event["payload"])
+        scanned += len(text)
         if scanned > SCAN_CHARS:
             scan_limited = True
             break
-        body = json.loads(event["payload"])
+        body = json.loads(text)
         if body.get("host_epoch") != phase["session_epoch"]:
             continue
         if event["operation"] in operations:
@@ -273,7 +276,7 @@ def _attach(runtime, project, phase, task, stop, cases):
             excluded["duplicate"] += 1
             continue
         seen.add(signature)
-        candidates.append({"event": dict(event), "problem_id": problem_id, "public_event_id": identity,
+        candidates.append({"event": dict(event, payload=text), "problem_id": problem_id, "public_event_id": identity,
                            "anchors": anchors[:8], "score": len(anchors)})
     # Payload cap and complete-request admission are independent. Avoid shrinking
     # evidence twice using character guesses; each full observation is checked below.

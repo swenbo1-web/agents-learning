@@ -527,7 +527,7 @@ class DshAdapterAndV1FeaturesTests(unittest.TestCase):
         self.r.db.execute("UPDATE runtime_storage_receipt SET signature=?,schema_cookie=?", (prior, cookie))
         reopened = Runtime(self.home, config={}, host="dsh")
         self.addCleanup(reopened.close)
-        self.assertEqual(reopened.db.execute("PRAGMA user_version").fetchone()[0], 26)
+        self.assertEqual(reopened.db.execute("PRAGMA user_version").fetchone()[0], 27)
         self.assertEqual(reopened.read(self.p, knowledge)["knowledge_id"], knowledge)
         adapter = DshAdapter(reopened, self.workspace)
         result = adapter.handle("SessionStart", {"sessionId": "legacy-schema26", "source": "resume"})

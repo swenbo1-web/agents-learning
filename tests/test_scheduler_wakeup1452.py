@@ -195,7 +195,7 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
 
     def test_schema25_reopen_installs_missing_derived_wake_table(self):
         r, p, send, c, spawn = self.start()
-        self.assertEqual(r.db.execute("PRAGMA user_version").fetchone()[0], 26)
+        self.assertEqual(r.db.execute("PRAGMA user_version").fetchone()[0], 27)
         r.db.execute("DROP TABLE scheduler_wake_requests")
         # Previous-version receipts must not claim new derived storage exists.
         r.db.execute("UPDATE runtime_storage_receipt SET signature='1.4.51:schema25:old-startup'")
@@ -203,7 +203,7 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
         r.close()
         reopened = Runtime(home, config=config)
         self.addCleanup(reopened.close)
-        self.assertEqual(reopened.db.execute("PRAGMA user_version").fetchone()[0], 26)
+        self.assertEqual(reopened.db.execute("PRAGMA user_version").fetchone()[0], 27)
         self.assertIsNotNone(reopened.db.execute("SELECT 1 FROM sqlite_master WHERE name='scheduler_wake_requests'").fetchone())
         self.assertIsNotNone(reopened.task(p, c))
 

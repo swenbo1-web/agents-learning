@@ -260,9 +260,9 @@ class AuditEvidenceTests(unittest.TestCase):
         self.tool("retry", 0, inputs)
         current = self.r.problems(self.p)[0]
         self.assertGreater(current["revision"], problem["revision"])
-        commands = [json.loads(row[0])["tool_input"]["command"] for row in self.r.db.execute(
-            "SELECT e.payload FROM problem_events pe JOIN events e ON e.id=pe.event "
-            "WHERE pe.problem=? AND pe.role='potential_recovery'", (problem["id"],))]
+        commands = [event["payload"]["tool_input"]["command"]
+                    for event in self.r.review_packet(self.p, problem["id"])["events"]
+                    if event["role"] == "potential_recovery"]
         self.assertEqual(commands, ["build"])
 
     def test_legacy_unrelated_recovery_does_not_prevent_related_new_evidence(self):
@@ -328,10 +328,10 @@ class AuditEvidenceTests(unittest.TestCase):
         self.assertEqual(rows[full["id"]]["business_digest"], full["business_digest"])
         self.assertIsNone(rows[clipped["id"]]["business_digest"])
         self.assertEqual(rows[clipped["id"]]["capture_digest"], clipped["capture_digest"])
-        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0], 26)
+        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0], 27)
         self.r.close()
         self.r = Runtime(self.home, config={})
-        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0], 26)
+        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0], 27)
 
     def test_schema11_migration_rolls_back_on_digest_failure(self):
         self.r.record_event(self.p, "chat", "Feedback", {"summary": "Full observation"})
@@ -343,7 +343,7 @@ class AuditEvidenceTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 10)
             self.assertNotIn("business_digest", {row[1] for row in db.execute("PRAGMA table_info(events)")})
         self.r = Runtime(self.home, config={})
-        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0], 26)
+        self.assertEqual(self.r.db.execute("PRAGMA user_version").fetchone()[0], 27)
 
 
 if __name__ == "__main__":

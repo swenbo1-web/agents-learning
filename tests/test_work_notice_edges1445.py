@@ -68,10 +68,11 @@ class WorkNoticeEdgeTests(unittest.TestCase):
             memory = self.r._work_capture_event(self.p, event["id"], self.workspace, raw=payload)
         return {"event": event, "memory_id": memory["memory_id"]}
 
-    def context(self, seconds=0):
+    def context(self, seconds=0, *, delivery="persistent", compact=False, tool_only=False):
         with patch("agent_learning.work_notice_delivery.time.time", return_value=self.now + seconds):
             return self.r._context(self.p, self.conversation, query="edgefocus", context_handle=self.handle,
-                                   workspace=self.workspace)
+                                   workspace=self.workspace, delivery=delivery, compact=compact, tool_only=tool_only,
+                                   raw={"tool_name": "Read", "tool_input": {"file_path": "alpha.py"}} if tool_only else None)
 
     @staticmethod
     def cards(text):
@@ -103,10 +104,10 @@ class WorkNoticeEdgeTests(unittest.TestCase):
         self.context()
         self.change("alpha.py", "alpha first change\n")
         self.assertIn(source["memory_id"], self.context())
-        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM work_notice_delivery WHERE path_key NOT LIKE 'version:%'").fetchone()[0], 1)
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM work_notice_delivery WHERE length(path_key)=64").fetchone()[0], 1)
         self.change("beta.py", "beta first change\n")
         self.assertIn(source["memory_id"], self.context(1))
-        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM work_notice_delivery WHERE path_key NOT LIKE 'version:%'").fetchone()[0], 2)
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM work_notice_delivery WHERE length(path_key)=64").fetchone()[0], 2)
         self.change("alpha.py", "alpha second change\n")
         self.assertNotIn(source["memory_id"], self.context(2))
 
@@ -122,6 +123,43 @@ class WorkNoticeEdgeTests(unittest.TestCase):
         self.change("beta.py", "beta changed a third time\n")
         self.assertNotIn(source["memory_id"], self.context(2))
         self.assertIn(source["memory_id"], self.context(31))
+
+    def test_verified_notice_is_not_repeated_when_the_file_baseline_remains_pending(self):
+        source = self.source(paths=("alpha.py",))
+        self.assertIn(source["memory_id"], self.context())
+        self.change("alpha.py", "first verified revision\n")
+        first = (self.workspace / "alpha.py").stat()
+        # An optional per-file receipt can fail after a notice has fitted. The
+        # output receipt still represents the verified card sent to this scope.
+        with patch.object(self.r, "work_record_exposure", return_value={"recorded": 0}):
+            card = self.cards(self.context())[0]
+            self.assertTrue(card["file_version_changed"])
+            # Drop the ordinary per-path rotation/coverage cache to exercise
+            # the exact rendered receipt on both prompt and tool entrypoints.
+            self.r.db.execute("DELETE FROM work_notice_delivery WHERE path_key NOT LIKE 'file-update:%'")
+            self.assertNotIn(source["memory_id"], self.context(31, tool_only=True))
+            self.change("alpha.py", "second verified revision, with different contents\n")
+            self.assertEqual(self.cards(self.context(62)), [card])
+            self.change("alpha.py", "first verified revision\n")
+            os.utime(self.workspace / "alpha.py", ns=(first.st_atime_ns, first.st_mtime_ns))
+            self.assertEqual(self.cards(self.context(93)), [card])
+
+    def test_verified_notice_receipt_is_limited_to_delivered_persistent_context(self):
+        source = self.source(paths=("alpha.py",))
+        self.context()
+        self.change("alpha.py", "verified revision\n")
+        with patch.object(self.r, "work_record_exposure", return_value={"recorded": 0}):
+            self.r.config["work_memory"]["max_context_chars"] = 100
+            self.assertNotIn(source["memory_id"], self.context())
+            self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM work_notice_delivery").fetchone()[0], 0)
+            self.r.config["work_memory"]["max_context_chars"] = 1800
+            self.assertIn(source["memory_id"], self.context(31))
+            self.assertIn(source["memory_id"], self.context(62, delivery="ephemeral"))
+            self.assertIn(source["memory_id"], self.context(93, compact=True))
+            old = self.r.task(self.p, self.conversation)
+            self.r.task_update(self.p, self.conversation, "edgefocus work with a new target",
+                               new_task=True, expected_task_id=old["id"], expected_write_version=old["write_version"])
+            self.assertIn(source["memory_id"], self.context(124))
 
     def test_sixty_multifile_edits_do_not_repeat_sixty_warnings(self):
         source = self.source(paths=("alpha.py", "beta.py"))
@@ -241,7 +279,7 @@ class WorkNoticeEdgeTests(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         identities = {warnings[0]["memory_id"], *[item["memory_id"] for item in warnings[0]["related_memories"]]}
         self.assertEqual(identities, {first["memory_id"], second["memory_id"]})
-        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM work_notice_delivery WHERE path_key NOT LIKE 'version:%'").fetchone()[0], 2)
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM work_notice_delivery WHERE length(path_key)=64").fetchone()[0], 2)
         self.change("alpha.py", "alpha changed again\n")
         self.assertFalse(any(card.get("file_state_changed") for card in self.cards(self.context(1))))
 

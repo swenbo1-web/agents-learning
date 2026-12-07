@@ -20,7 +20,8 @@ class GitWorktreeIdentityTests(unittest.TestCase):
         self.addCleanup(fixture.cleanup)
         self.base = Path(fixture.name).resolve()
         self.primary = self.base / "project main"
-        self.checkout = self.base / "worktree 子分支"
+        self.checkout = self.base / "worktree storage" / "worktree 子分支"
+        self.checkout.parent.mkdir()
         self.environment = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
         self.environment.update(GIT_CONFIG_SYSTEM=os.devnull, GIT_CONFIG_GLOBAL=os.devnull,
                                 GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Worktree Fixture",
@@ -64,6 +65,35 @@ class GitWorktreeIdentityTests(unittest.TestCase):
         spoof.mkdir()
         shutil.copyfile(self.checkout / ".git", spoof / ".git")
         self.assertIsNone(linked_worktree_identity(spoof))
+
+    @unittest.skipUnless(os.name == "nt", "directory junctions require Windows")
+    def test_registered_backlink_may_use_ancestor_junction(self):
+        alias = self.base / "worktree storage junction"
+        self._make_junction(alias, self.checkout.parent)
+        registered = alias / self.checkout.name
+        # Git versions may canonicalize this backlink when adding a worktree.
+        # Preserve the spelling emitted by Git when it registers the alias.
+        backlink = self.admin / "gitdir"
+        backlink.write_bytes(os.fsencode(str(registered / ".git")) + b"\n")
+
+        self.assertEqual(linked_worktree_identity(self.checkout), self.identity)
+        self.assertIsNone(linked_worktree_identity(registered))
+        spoof = self.base / "lookalike through junction"
+        spoof.mkdir()
+        shutil.copyfile(self.checkout / ".git", spoof / ".git")
+        self.assertIsNone(linked_worktree_identity(spoof))
+
+        direct_alias = self.base / "checkout itself is a junction"
+        self._make_junction(direct_alias, self.checkout)
+        backlink.write_bytes(os.fsencode(str(direct_alias / ".git")) + b"\n")
+        self.assertIsNone(linked_worktree_identity(self.checkout))
+
+    def _make_junction(self, alias, target):
+        command = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(target)],
+                                 capture_output=True, timeout=10)
+        if command.returncode:
+            self.skipTest("creating a directory junction requires host support")
+        self.addCleanup(os.rmdir, alias)
 
     def test_common_directory_must_match_the_registration(self):
         (self.admin / "commondir").write_text("..\n", encoding="utf-8")

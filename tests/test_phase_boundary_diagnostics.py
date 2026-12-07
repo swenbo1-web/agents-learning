@@ -156,7 +156,7 @@ class PhaseBoundaryDiagnosticsTests(unittest.TestCase):
         self.assertEqual(self.only(r, p)["reason"], "antigravity_stop_metadata_unavailable")
         upgraded = Runtime(r.home, host="antigravity", config={})
         self.addCleanup(upgraded.close)
-        self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 26)
+        self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 27)
         self.assertEqual({row[0] for row in upgraded.db.execute("SELECT name FROM sqlite_master WHERE name IN (?,?)",
             ("antigravity_stop_diagnostics", "antigravity_phase_stop_events"))},
             {"antigravity_stop_diagnostics", "antigravity_phase_stop_events"})

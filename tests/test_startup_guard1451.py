@@ -85,7 +85,7 @@ class StartupGuard1451Tests(unittest.TestCase):
             runtime = Runtime(self.root)
         try:
             self.assertEqual(initializers, [self.root])
-            self.assertEqual(runtime.db.execute("PRAGMA user_version").fetchone()[0], 26)
+            self.assertEqual(runtime.db.execute("PRAGMA user_version").fetchone()[0], 27)
             self.assertEqual(runtime.db.execute("SELECT count(*) FROM runtime_storage_receipt").fetchone()[0], 1)
             self.assertEqual(clock["releases"], 1)
         finally:
@@ -134,7 +134,7 @@ class StartupGuard1451Tests(unittest.TestCase):
 
         def legacy_ready():
             # Preserve the 1.4.71 reader and its exact singleton upsert shape.
-            return (new.db.execute("PRAGMA user_version").fetchone()[0] == 26
+            return (new.db.execute("PRAGMA user_version").fetchone()[0] == 27
                     and tuple(new.db.execute("SELECT signature,schema_cookie FROM runtime_storage_receipt WHERE id=1")
                               .fetchone()) == (old, cookie)
                     and new.db.execute("PRAGMA schema_version").fetchone()[0] == cookie

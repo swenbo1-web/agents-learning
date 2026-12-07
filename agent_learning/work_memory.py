@@ -603,7 +603,9 @@ class WorkMemoryMixin:
     def _work_file_projection(self, project, event, workspace, *, raw=None, observe_version=True):
         """Bounded file observations made once at the original callback boundary."""
         from .runtime import clean, ContractError
-        payload = json.loads(event["payload"])
+        from .tool_event_input import logical_payload
+
+        payload = json.loads(logical_payload(self.db, project, event["id"], event["payload"]))
         raw = clean(raw) if isinstance(raw, dict) else payload
         name, args = _tool(raw)
         stored_name, _ = _tool(payload)
@@ -658,7 +660,9 @@ class WorkMemoryMixin:
             from .runtime import ContractError
             raise ContractError("work capture checkout changed")
         self.db.execute("INSERT OR IGNORE INTO work_event_checkouts VALUES(?,?,?)", (project, event_id, current_checkout))
-        payload = json.loads(event["payload"])
+        from .tool_event_input import logical_payload
+
+        payload = json.loads(logical_payload(self.db, project, event_id, event["payload"]))
         raw = clean(raw) if isinstance(raw, dict) else payload
         name, args = _tool(raw)
         stored_name, stored_args = _tool(payload)
@@ -1342,6 +1346,8 @@ class WorkMemoryMixin:
 
     def _work_evidence_text(self, project, refs):
         from .runtime import clean
+        from .tool_event_input import logical_payload
+
         evidence = []
         for ref in refs:
             event = self.db.execute(f"SELECT id,type,outcome,payload,capture_digest FROM events e WHERE project=? AND id=? "
@@ -1350,7 +1356,8 @@ class WorkMemoryMixin:
             item = dict(event) if event else {"id": ref, "state": "missing"}
             if event:
                 try:
-                    item["payload"] = _json(clean(json.loads(item["payload"])))
+                    payload = logical_payload(self.db, project, ref, item["payload"])
+                    item["payload"] = _json(clean(json.loads(payload)))
                 except json.JSONDecodeError:
                     item["payload"] = clean(item["payload"])
             evidence.append(item)

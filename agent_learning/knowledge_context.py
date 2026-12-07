@@ -907,6 +907,9 @@ class KnowledgeContextMixin:
                         if file_notice(work_item) and not visible_paths.intersection(
                                 work_item.get("_changed_file_paths", work_item["file_state"])):
                             continue  # An omitted/clipped path cannot acknowledge a file fact.
+                        update_receipt = notices.update_receipt(work_item, card)
+                        if notices.update_repeated(update_receipt):
+                            continue
                         if not work_delivered:
                             lines.append(work_header)
                         lines.append(note)
@@ -916,6 +919,7 @@ class KnowledgeContextMixin:
                         work_delivered.append(dict(work_item, _visible_file_paths=visible_paths))
                         notices.record(work_item, card)
                         notices.record_index(work_item, card)
+                        notices.record_update(update_receipt)
                         if shortened_conclusion or (expanded and card.get("summary") == expanded):
                             conclusion_used = True
                         dedup.record(delivery_entry)

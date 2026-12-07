@@ -97,7 +97,7 @@ class StorageCleanupApplyTests(unittest.TestCase):
         self.assertEqual(self.restore()["status"], "already_restored")
         self.assertEqual(self.apply(plan["plan_id"])["status"], "already_restored")
         self.assertCountEqual(self.observations(), self.rows + [untouched])
-        self.assertEqual(self.db.execute("PRAGMA user_version").fetchone()[0], 26)
+        self.assertEqual(self.db.execute("PRAGMA user_version").fetchone()[0], 27)
 
     def test_changed_preview_never_removes_rows_or_creates_archive(self):
         earlier = self.plan()["plan_id"]

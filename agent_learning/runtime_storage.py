@@ -12,7 +12,7 @@ import time
 # finite and below the normal Hook's 10s outer deadline. Warm opens skip it.
 INITIALIZATION_LOCK_TIMEOUT = 5.0
 STORAGE_RECEIPT_LIMIT = 8
-STORAGE_SCHEMA = 26
+STORAGE_SCHEMA = 27
 
 
 @contextmanager

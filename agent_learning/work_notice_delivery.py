@@ -338,6 +338,78 @@ class FileNoticeGate:
         except (sqlite3.Error, ValueError, TypeError, KeyError):
             pass
 
+    @staticmethod
+    def _update_key(item, card):
+        """Identify a whole file-only notice and its current verified facts."""
+        from .runtime import digest
+        if (not item.get("file_state_changed") or not card.get("files")
+                or not visible_file_keys(card).issubset(item.get("file_state") or {})
+                or card.get("source_files_unverified")):
+            return None
+        identities = []
+        for member in item.get("_notice_members", [item]):
+            if (member.get("state") not in {"unknown", "reported", "model_reported", "succeeded", "call_completed"}
+                    or member.get("completion", "complete") != "complete" or member.get("source_changed")
+                    or member.get("_source_risk_kind") in SOURCE_RISK_KINDS
+                    or member.get("candidate_reference_risk") or member.get("published_knowledge_risk")
+                    or member.get("pending_counterexample_count") or member.get("file_projection_incomplete")
+                    or member.get("file_state_unverified") or not member.get("source_version")
+                    or not member.get("file_state")):
+                return None
+            facts = []
+            for file in member.get("files", ()):
+                if (file.get("current_version", {}).get("status") != "stat_observed"
+                        or file.get("version_unverified") or not file.get("checkout_key")):
+                    return None
+                key = file_state_key(file, member["file_state"])
+                version = member["file_state"].get(key)
+                if not version:
+                    return None
+                facts.append((file["checkout_key"], file["relative_path"], version))
+            if not facts:
+                return None
+            # Include observed companion files even if the output budget hides
+            # them. A new unshown fact must remain eligible for its own notice.
+            identities.append((member["memory_id"], member["revision"], member["source_version"],
+                               sorted(set(facts))))
+        return digest([card, identities])
+
+    def update_receipt(self, item, card):
+        """The persistent scope can cover only the identical verified notice."""
+        if (self.delivery != "persistent" or not self.observer_checkout
+                or card.get("reference_role") != "source_update"):
+            return None
+        from .runtime import digest
+        try:
+            scope = self._index_scope()
+            if scope is None:
+                return None
+            prefix = "file-update:" + digest(item["memory_id"]) + ":"
+            version = self._update_key(item, card)
+            return scope, prefix, prefix + version if version is not None else None
+        except (sqlite3.Error, ValueError, TypeError, KeyError):
+            return None
+
+    def update_repeated(self, receipt):
+        try:
+            return bool(receipt and receipt[2] and self._covered(receipt[2], receipt[0], time.time()))
+        except sqlite3.Error:
+            return False
+
+    def record_update(self, receipt):
+        if receipt is None:
+            return
+        scope, prefix, key = receipt
+        try:
+            # Keep the latest communicated state only. A restoration or a new
+            # invalidity notice allows a return to the earlier verified fact.
+            self.r.db.execute("DELETE FROM work_notice_delivery WHERE project=? AND scope=? AND path_key LIKE ?",
+                              (self.project, scope, prefix + "%"))
+            if key is not None:
+                self._record_keys([key], scope)
+        except sqlite3.Error:
+            pass  # Optional cache failure keeps normal warnings available.
+
     def annotate(self, item):
         """Use the trusted context owner, never an identity from a recall item."""
         previous = self.r.db.execute("SELECT source_version,file_state FROM work_exposures "

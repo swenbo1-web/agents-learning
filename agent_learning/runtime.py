@@ -866,7 +866,12 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
     def _event(self, project, conversation, kind, payload, event_id=None, task_id=None,
                task_revision=None, agent_id=None, operation_id=None, outcome="unknown",
                task_write_version=None, execution_epoch=None, assignment_id=None, task_status=None, capture_digest=None,
-               _capture_original=None, _public_segment_text=None, _native_replay_epoch=None, _feedback_refs=None):
+               _capture_original=None, _public_segment_text=None, _native_replay_epoch=None, _feedback_refs=None,
+               _input_source=None):
+        from .tool_event_input import SOURCE_FIELD, compact_payload, logical_payload
+
+        if isinstance(payload, dict) and SOURCE_FIELD in payload:
+            raise ContractError("reserved tool input source field")
         budget = self.config["event_max_chars"]
         if _feedback_refs is None:
             text, payload_digest = prepare_event(payload, budget,
@@ -896,11 +901,12 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         old = self.db.execute("SELECT * FROM events WHERE id=?", (ident,)).fetchone()
         if old:
             old_digest = old["capture_digest"]
-            equivalent = old["payload"] in (text, ordinary_text) and old_digest == capture_digest
+            old_payload = logical_payload(self.db, project, ident, old["payload"], strict=True)
+            equivalent = old_payload in (text, ordinary_text) and old_digest == capture_digest
             if not equivalent and (not old_digest or old_digest == capture_digest):
                 # Use the prior projection for historical rows. An unsigned
                 # row cannot prove replay using only newly masked text.
-                equivalent = old["payload"] == prepare_event(
+                equivalent = old_payload == prepare_event(
                     payload, self.config["event_max_chars"], _clean=clean)[0]
             if not equivalent and old_digest:
                 from .capture_compat import legacy_clean, legacy_digest
@@ -909,7 +915,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                 # fields hidden by today's stronger presentation masking.
                 original = payload if _capture_original is None else _capture_original
                 if old_digest == legacy_digest(original):
-                    equivalent = old["payload"] == prepare_event(
+                    equivalent = old_payload == prepare_event(
                         payload, self.config["event_max_chars"], _clean=legacy_clean)[0]
             if not equivalent or old["type"] != kind or old["conversation"] != conversation:
                 raise ContractError("event id reused with different content")
@@ -923,6 +929,10 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                 state = self.db.execute("SELECT status FROM task_states WHERE project=? AND id=? AND write_version=?",
                                         (project, task_id, task_write_version)).fetchone()
                 task_status = state[0] if state else None
+        if kind == "PostToolUse" and _input_source:
+            text = compact_payload(self.db, text, input_digest, _input_source,
+                                   (project, conversation, operation_id, agent_id, task_id, task_revision,
+                                    task_write_version, execution_epoch, assignment_id))
         self.db.execute("INSERT INTO events(id,project,conversation,task_id,task_revision,agent,operation,type,outcome,payload,created,"
                         "task_write_version,execution_epoch,assignment_id,task_status,capture_digest,tool_input_digest,business_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (ident, project, conversation, task_id, task_revision, agent_id,
@@ -1439,13 +1449,17 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             if obsolete_operation:
                 outcome = "unknown"
                 payload["account_context_changed"] = True
+            input_source = (binding["last_event"] if kind == "PostToolUse" and binding and not conflict
+                            and not obsolete_operation and binding["decision"] in {"allowed", "observed"}
+                            else None)
             identity = [epoch, event_key, decision, task["execution_epoch"] if task else None] if event_key and kind == "PreToolUse" else [epoch, event_key] if event_key else None
             event, fresh = self._event(project, conversation, kind, payload, event_id=identity,
                                        task_id=task_id, task_revision=task_revision,
                                        agent_id=agent_id, operation_id=operation, outcome=outcome,
                                        task_write_version=task_write_version, execution_epoch=execution_epoch, assignment_id=assignment_id,
                                        capture_digest=capture_digest, _capture_original=capture_original,
-                                       _native_replay_epoch=epoch if native_replay else None)
+                                       _native_replay_epoch=epoch if native_replay else None,
+                                       _input_source=input_source)
             if not fresh and event["outcome"] == "invalidated":
                 return retired_replay()
             if fresh and current_prompt and not agent_id and kind == "UserPromptSubmit":

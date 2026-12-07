@@ -1,22 +1,23 @@
-"""Sample the duplicated portion of tool parameters without altering events."""
+"""Sample repeated and reused tool parameters without altering events."""
 
 import json
 import sqlite3
 
 from .event_capture import projected_evidence
 from .runtime import encode
+from .tool_event_input import SOURCE_FIELD, logical_payload
 
 
 _TOOL_PAIRS = """
 WITH recent AS (
-    SELECT rowid AS position, project, conversation, operation, created, agent,
+    SELECT rowid AS position, id, project, conversation, operation, created, agent,
            assignment_id, task_id, task_revision, task_write_version, execution_epoch,
            outcome, payload
     FROM events INDEXED BY events_project_type
     WHERE project = ? AND type = 'PostToolUse'
     ORDER BY rowid DESC LIMIT ?
 )
-SELECT post.payload, pre.payload, operation.host_epoch, operation.tool_name
+SELECT post.id, pre.id, post.payload, pre.payload, operation.host_epoch, operation.tool_name
 FROM recent post
 LEFT JOIN operations operation
     ON operation.project = post.project AND operation.id = post.operation
@@ -54,13 +55,13 @@ def _read_body(text, epoch):
     return body
 
 
-def _input_bytes(body, stored_text):
+def _input_bytes(body, stored_text, *, full_payload=True):
     """Count byte equality only when the stored JSON uses the current codec."""
     value = body.get("tool_input")
     if not isinstance(value, (dict, list, str)):
         return None
     try:
-        if projected_evidence(body) or encode(body) != stored_text:
+        if projected_evidence(body if full_payload else value) or encode(body) != stored_text:
             return None
         return encode(value).encode("utf-8")
     except (ValueError, RecursionError):
@@ -72,13 +73,14 @@ def sample_tool_parameters(db, project, sample_limit):
     if type(sample_limit) is not int or not 0 <= sample_limit <= 2000:
         raise ValueError("tool sample limit must be an integer from 0 to 2000")
     sample = {"status": "ok", "sampled_post": 0, "paired": 0,
-              "equal_input_pairs": 0, "repeated_input_bytes": 0, "paired_payload_bytes": 0}
+              "equal_input_pairs": 0, "repeated_input_bytes": 0, "paired_payload_bytes": 0,
+              "reused_input_pairs": 0, "saved_input_bytes": 0}
     if sample_limit == 0:
         return sample
     try:
         # The project/type index supplies a rowid-ordered slice without sorting
         # past callbacks. Pairing stays inside that operation and conversation.
-        for post_text, pre_text, epoch, tool_name in db.execute(_TOOL_PAIRS, (project, sample_limit)):
+        for post_id, pre_id, post_text, pre_text, epoch, tool_name in db.execute(_TOOL_PAIRS, (project, sample_limit)):
             sample["sampled_post"] += 1
             if pre_text is None:
                 continue
@@ -90,15 +92,29 @@ def sample_tool_parameters(db, project, sample_limit):
                     or (tool_name is not None and pre_name != tool_name)):
                 continue
             try:
-                pair_bytes = len(pre_text.encode("utf-8")) + len(post_text.encode("utf-8"))
+                post_bytes = len(post_text.encode("utf-8"))
+                pair_bytes = len(pre_text.encode("utf-8")) + post_bytes
             except UnicodeError:
                 continue
             sample["paired"] += 1
             sample["paired_payload_bytes"] += pair_bytes
-            pre_input = _input_bytes(pre, pre_text)
-            if pre_input is not None and pre_input == _input_bytes(post, post_text):
-                sample["equal_input_pairs"] += 1
-                sample["repeated_input_bytes"] += len(pre_input)
+            if SOURCE_FIELD in post:
+                if post[SOURCE_FIELD] != pre_id or "tool_input" in post:
+                    continue
+                hydrated = logical_payload(db, project, post_id, post_text)
+                logical_body = _read_body(hydrated, epoch)
+                pre_input = _input_bytes(pre, pre_text, full_payload=False)
+                if (pre_input is not None and logical_body is not None
+                        and _input_bytes(logical_body, hydrated, full_payload=False) == pre_input):
+                    saved = len(hydrated.encode("utf-8")) - post_bytes
+                    if saved > 0:
+                        sample["reused_input_pairs"] += 1
+                        sample["saved_input_bytes"] += saved
+            else:
+                pre_input = _input_bytes(pre, pre_text)
+                if pre_input is not None and pre_input == _input_bytes(post, post_text):
+                    sample["equal_input_pairs"] += 1
+                    sample["repeated_input_bytes"] += len(pre_input)
     except sqlite3.OperationalError as error:
         if str(error).lower().startswith(("no such table:", "no such index:", "no such column:")):
             return {"status": "unavailable", "reason": "schema_unavailable"}

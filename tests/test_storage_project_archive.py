@@ -16,6 +16,7 @@ from agent_learning.candidate_review import commit_review, prepare_review
 from agent_learning.runtime import ContractError, Runtime, digest, encode
 from agent_learning.storage_archive_corrections import affected_archive_rows
 from agent_learning.storage_project_archive import FORMAT, export_project_archive, restore_project_archive, verify_project_archive
+from agent_learning.tool_event_input import SOURCE_FIELD
 
 
 class ProjectArchiveTests(unittest.TestCase):
@@ -503,6 +504,75 @@ class ProjectArchiveTests(unittest.TestCase):
         self.assertEqual({"tool_name": "legacy_host_wrapper_task_update"}, json.loads(evidence[legacy["id"]]))
         self.assertTrue(any("public evidence" in payload for payload in evidence.values()))
         self.assertTrue(any("unknown server" in payload for payload in evidence.values()))
+
+    def test_compacted_independent_inputs_are_restored_before_archive_projection(self):
+        runtime = self.runtime
+        args = {"path": "public path " * 20, SOURCE_FIELD: "ordinary nested value"}
+        private_args = {"server": "agent_learning", "tool": "session_context",
+                        "arguments": {"opaque": "private normalized scope " * 12}}
+        calls = []
+        with runtime.transaction():
+            for operation, tool, inputs, output in (
+                    ("public-operation", "read", args, "visible result"),
+                    ("private-operation", "mcpServer/tool/call", private_args, "private normalized result")):
+                base = {"tool_name": tool, "tool_input": inputs, "host_epoch": 4}
+                pre, _ = runtime._event(self.project, "sample", "PreToolUse",
+                    {**base, "control_decision": {"decision": "observed"}}, operation_id=operation)
+                post, _ = runtime._event(self.project, "sample", "PostToolUse",
+                    {**base, "tool_response": {"isError": False, "text": output}},
+                    operation_id=operation, outcome="call_completed", _input_source=pre["id"])
+                self.assertEqual(pre["id"], json.loads(post["payload"])[SOURCE_FIELD])
+                self.assertNotIn("tool_input", json.loads(post["payload"]))
+                calls.append((pre["id"], post["id"], post["capture_digest"]))
+        _, public_post, public_digest = calls[0]
+        _, private_post, private_digest = calls[1]
+        self.export()
+        self.assertEqual("verified", verify_project_archive(self.archive, require_private_projection=True)["status"])
+        destination = self.root / "compacted-evidence.sqlite3"
+        restore_project_archive(self.archive, destination)
+        with closing(sqlite3.connect(destination.as_uri() + "?mode=ro", uri=True)) as db:
+            evidence = {identity: (digest, redacted, json.loads(body)) for identity, digest, redacted, body
+                        in db.execute("SELECT id,capture_digest,redacted,payload FROM archive_events")}
+        self.assertEqual((public_digest, 0, {"tool_name": "read", "tool_input": args,
+                         "host_epoch": 4, "tool_response": {"isError": False, "text": "visible result"}}),
+                         evidence[public_post])
+        self.assertEqual((private_digest, 1, {"tool_name": "mcpServer/tool/call", "host_epoch": 4,
+                                              "tool_response": {"isError": False}}), evidence[private_post])
+
+    def test_export_rejects_broken_reference_but_preserves_a_correction_tombstone(self):
+        event = self.event(self.project, "PostToolUse", {"tool_name": "read", "tool_input": {"path": "public"}})
+        self.runtime.db.execute("UPDATE events SET payload=? WHERE id=?",
+                                (encode({"tool_name": "read", SOURCE_FIELD: "missing input"}), event["id"]))
+        with self.assertRaisesRegex(ContractError, "tool input reference could not be verified"):
+            self.export()
+        self.assertFalse(self.archive.exists())
+        self.runtime.invalidate_event(self.project, event["id"], "Fixture observation was invalid")
+        self.export()
+        self.assertEqual("verified", verify_project_archive(self.archive, require_private_projection=True)["status"])
+        destination = self.root / "invalidated-evidence.sqlite3"
+        restore_project_archive(self.archive, destination)
+        with closing(sqlite3.connect(destination.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(("invalidated", "{}"), db.execute(
+                "SELECT outcome,payload FROM archive_events WHERE id=?", (event["id"],)).fetchone())
+
+    def test_strict_verification_rejects_an_unresolved_storage_marker(self):
+        event = self.event(self.project, "PostToolUse", {"tool_name": "read", "tool_input": {"path": "public"}})
+        self.export()
+        destination = self.root / "incomplete-evidence.sqlite3"
+        restore_project_archive(self.archive, destination)
+        header, _ = gzip.decompress(self.archive.read_bytes()).split(b"\n", maxsplit=1)
+        with closing(sqlite3.connect(destination)) as db, db:
+            db.execute("UPDATE archive_events SET payload=? WHERE id=?",
+                       (encode({"tool_name": "read", SOURCE_FIELD: "missing input"}), event["id"]))
+        self.replace_archive_db(json.loads(header), destination)
+        with self.assertRaisesRegex(ContractError, "unresolved tool input reference"):
+            verify_project_archive(self.archive, require_private_projection=True)
+
+    def test_current_reader_accepts_archive_from_schema_26(self):
+        self.runtime.db.execute("PRAGMA user_version=26")
+        self.export()
+        verified = verify_project_archive(self.archive, require_private_projection=True)
+        self.assertEqual(26, verified["source_schema"])
 
     def test_strict_verification_rejects_legacy_unprojected_private_events(self):
         with self.runtime.transaction():

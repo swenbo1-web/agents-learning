@@ -238,8 +238,18 @@ class ProjectAdmissionTests(unittest.TestCase):
         git("init")
         git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
             "commit", "--allow-empty", "-m", "fixture")
-        linked = self.root / "linked project"
+        storage = self.root / "worktree storage"
+        storage.mkdir()
+        linked = storage / "linked project"
         git("worktree", "add", "--detach", str(linked))
+        if os.name == "nt":
+            alias = self.root / "junction storage"
+            junction = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(storage)],
+                                      capture_output=True, timeout=10)
+            if junction.returncode == 0:
+                self.addCleanup(os.rmdir, alias)
+                git_dir = Path(os.fsdecode((linked / ".git").read_bytes().strip().removeprefix(b"gitdir: ")))
+                (git_dir / "gitdir").write_bytes(os.fsencode(str(alias / linked.name / ".git")) + b"\n")
         legacy_home = self.root / "worktree home"
         room = Runtime(legacy_home, config={})
         try:

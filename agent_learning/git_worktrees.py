@@ -67,6 +67,32 @@ def _metadata_path(base: Path, data: bytes) -> Path:
     return safe_path(candidate)
 
 
+def _registered_backlink(registration: Path, marker: Path) -> bool:
+    pointer = _read_line(registration / "gitdir")
+    try:
+        return _metadata_path(registration, pointer) == marker
+    except ValueError:
+        if os.name != "nt":
+            return False
+
+    # Git can record a worktree under a junction while the host supplies the
+    # physical checkout path. Only the registered backlink may use that alias.
+    alias = Path(os.fsdecode(pointer))
+    if not alias.is_absolute() or ".." in alias.parts or alias.name != marker.name:
+        return False
+    for entry in (alias, *alias.parents):
+        info = filesystem_path(entry).lstat()
+        if stat.S_ISLNK(info.st_mode):
+            return False
+        if not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            continue
+        if (entry in (alias, alias.parent) or not stat.S_ISDIR(info.st_mode)
+                or getattr(info, "st_reparse_tag", 0) != stat.IO_REPARSE_TAG_MOUNT_POINT):
+            return False
+    physical = alias.resolve(strict=True)
+    return physical == marker and filesystem_path(physical).samefile(filesystem_path(marker))
+
+
 def _checkout_configuration(path: Path) -> None:
     """Accept ordinary local config and reject checkout indirection."""
     data = _read_regular(path, _MAX_GIT_CONFIG).decode("utf-8-sig")
@@ -131,7 +157,7 @@ def linked_worktree_identity(workspace: str | Path) -> LinkedWorktree | None:
             return None
         if (common.parent == checkout or not filesystem_path(common).is_dir()
                 or _metadata_path(registration, _read_line(registration / "commondir")) != common
-                or _metadata_path(registration, _read_line(registration / "gitdir")) != marker):
+                or not _registered_backlink(registration, marker)):
             return None
         if (not _HEAD.fullmatch(_read_line(registration / "HEAD"))
                 or not _HEAD.fullmatch(_read_line(common / "HEAD"))

@@ -250,7 +250,9 @@ def restore(runtime, project, event_id, workspace, *, raw=None, reindex=False):
         complete(runtime, project, event_id)
         return {"status": "completed", "memory_id": existing["id"], "indexed": False,
                 "already_captured": True, "reindexed": reindex}
-    payload = json.loads(event["payload"])
+    from .tool_event_input import logical_payload
+
+    payload = json.loads(logical_payload(runtime.db, project, event_id, event["payload"]))
     observed = dict(payload)
     if isinstance(raw, dict):
         # Only trusted public capture is supplied by the phase recovery queue.

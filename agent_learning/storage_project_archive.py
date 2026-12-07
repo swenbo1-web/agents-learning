@@ -20,13 +20,14 @@ from .runtime import ContractError, clean, encode
 from .storage_archive_corrections import affected_archive_rows, correction_projection
 from .runtime_storage import STORAGE_SCHEMA
 from .storage_paths import require_no_sqlite_companions
+from .tool_event_input import SOURCE_FIELD, logical_payload
 from .workspace_links import open_workspace_link_view, workspace_project
 
 
 FORMAT = "agent-learning-project-archive-v2"
 _ARCHIVE_VERSIONS = {"agent-learning-project-archive-v1": 1, FORMAT: 2}
 _APPLICATION_ID = 0x414C5041
-_SOURCE_SCHEMAS = frozenset({25, STORAGE_SCHEMA})
+_SOURCE_SCHEMAS = frozenset({25, 26, STORAGE_SCHEMA})
 _MAX_HEADER = 32768
 _MAX_DATABASE = 8 * 1024 ** 3
 _CHUNK = 1024 * 1024
@@ -285,12 +286,17 @@ def _snapshot(home, workspace, path, host, host_instance):
                 placeholders = ",".join("?" for _ in range(len(columns) + 2))
                 statement = f"INSERT INTO archive_{table} VALUES({placeholders})"
                 event_index = columns.index("type") if table == "events" else None
+                if event_index is not None:
+                    event_id_index, payload_index = columns.index("id"), columns.index("payload")
                 count = 0
                 while batch := cursor.fetchmany(_BATCH):
                     converted = []
                     for sequence, *original in batch:
                         event_kind = original[event_index] if event_index is not None else None
                         masked = correction_projection(table, dict(zip(columns, original)), corrections) if corrections else {}
+                        if event_kind == "PostToolUse" and "payload" not in masked:
+                            original[payload_index] = logical_payload(
+                                source.db, project, original[event_id_index], original[payload_index], strict=True)
                         values = [masked[column] if column in masked else
                                   _archived_value(column, value, event_kind, known_handles=known_handles)
                                   for column, value in zip(columns, original)]
@@ -361,10 +367,11 @@ def _check_private_projection(db, version):
     placeholders = ",".join("?" for _ in _PRIVATE_EVENTS)
     query = (f"SELECT type,payload FROM archive_events WHERE type IN ({placeholders}) "
              "OR instr(payload, '\"tool_name\"') OR instr(payload, '\"toolCall\"') "
-             "OR instr(lower(payload), 'handle') OR instr(payload, ?)")
+             "OR instr(lower(payload), 'handle') OR instr(payload, ?) "
+             "OR (type='PostToolUse' AND instr(payload, ?))")
     # Finalize the statement even when the first row is rejected. Otherwise
     # Windows can retain a lock on the temporary SQLite file during cleanup.
-    with closing(db.execute(query, (*_PRIVATE_EVENTS, _CLIP_MARKER))) as rows:
+    with closing(db.execute(query, (*_PRIVATE_EVENTS, _CLIP_MARKER, encode(SOURCE_FIELD)))) as rows:
         for event_kind, payload in rows:
             if _exposed_handle("payload", payload):
                 raise ContractError(handle_error)
@@ -378,6 +385,8 @@ def _check_private_projection(db, version):
                     continue
                 if not isinstance(original, dict):
                     continue
+                if event_kind == "PostToolUse" and SOURCE_FIELD in original:
+                    raise ContractError("project archive contains an unresolved tool input reference; export it again before sharing")
                 projected = original.copy()
                 _project_tool_evidence(projected)
                 matches = projected == original
