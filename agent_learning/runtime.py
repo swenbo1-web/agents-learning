@@ -1302,6 +1302,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         current_stop, current_prompt, stop_phase = True, True, None
         prompt_origin = None
         staged_stop = None
+        staged_seal = False
         with self.transaction():
             epoch = self.assert_session_epoch(expected_epoch)
             if _phase_guard:
@@ -1538,7 +1539,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                 self._execution_fence(project, conversation, "context_cleared", pause=True)
             if fresh and stop_phase:
                 # Commit the native event and recovery request before derived evidence.
-                self._register_stop_requests(project, event["id"], raw["cwd"], conversation, raw)
+                staged_seal = self._register_stop_requests(project, event["id"], raw["cwd"], conversation, raw)
                 staged_stop = self.host_epoch()
             elif fresh and root_stop and current_stop:
                 self._capture_delivery(project, conversation, task, event, raw)
@@ -1552,6 +1553,25 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                 self._work_repair_safely(project)
         if not current_stop or (not current_prompt and not prompt_origin):
             return {}
+        from .scheduler_wakeup import pending as pending_scheduler_wake
+        wake_request = None
+        if not agent_id and kind in {"UserPromptSubmit", "Stop", "SessionStart"}:
+            try:
+                wake_request = pending_scheduler_wake(self, project)
+            except (ValueError, TypeError, sqlite3.Error):
+                pass  # Optional recovery cannot discard this event or context.
+        schedule_warning = None
+        early_wake = staged_seal and wake_request is not None and wake_request["event_id"] == event["id"]
+        if early_wake:
+            def stop_guard():
+                self.assert_session_epoch(epoch)
+                if _phase_guard:
+                    _phase_guard()
+
+            # The original Stop and both recovery requests are already visible
+            # to the finite runner even if the host interrupts local capture.
+            schedule_warning = self._dispatch_scheduler_wake(
+                project, project_workspace, expected_epoch=staged_stop, _phase_guard=stop_guard, event_id=event["id"])
         if staged_stop is not None:
             try:
                 with self.transaction():
@@ -1567,39 +1587,15 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             except (OSError, ValueError, TypeError, sqlite3.Error, ContractError):
                 # The committed Stop remains recoverable by the exact phase receipt.
                 pass
-        schedule_warning = None
         update_notice_event = (fresh and current_prompt and not agent_id and self.config["software_updates"]["enabled"]
                               and (kind == "UserPromptSubmit" or kind == "SessionStart"
                                    and raw.get("source") in {None, "startup", "resume"}))
         if update_notice_event and kind == "SessionStart":
             schedule_warning = self._schedule_software_update(raw["cwd"])
-        from .scheduler_wakeup import pending as pending_scheduler_wake
-        recover_wake = False
-        if not agent_id and kind in {"UserPromptSubmit", "Stop", "SessionStart"}:
-            try:
-                recover_wake = pending_scheduler_wake(self, project) is not None
-            except (ValueError, TypeError, sqlite3.Error):
-                pass  # Optional recovery cannot discard this event or context.
-        if ((fresh and kind in {"Stop", "SessionStart"} or recover_wake)
+        if (not early_wake and (fresh and kind in {"Stop", "SessionStart"} or wake_request is not None)
                 and self.config["scheduler"]["enabled"]):
-            token = None
-            try:
-                if self.scheduler_wake(project):
-                    token = self.claim_scheduler_worker()
-                    if token:
-                        self._launch_scheduler(project_workspace, token)
-            except (OSError, ValueError, TypeError, sqlite3.Error):
-                if token:
-                    try:
-                        self.release_scheduler_worker(token)
-                    except sqlite3.Error:
-                        pass
-                try:
-                    self._metric(project, "scheduler_schedule_failed")
-                except sqlite3.Error:
-                    pass
-                warning = "Agent Learning: 事件已保存，后台调度未确认启动；待办保留。"
-                schedule_warning = "\n".join(filter(None, (schedule_warning, warning)))
+            warning = self._dispatch_scheduler_wake(project, project_workspace)
+            schedule_warning = "\n".join(filter(None, (schedule_warning, warning))) or None
         if fresh and kind == "SessionStart" and not agent_id and raw.get("source") in {None, "startup", "resume"} and self.admin_policy(project)["enabled"] and not self.config["scheduler"]["enabled"]:
             token = None
             try:
@@ -1699,6 +1695,25 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
     def _launch_scheduler(self, workspace, worker_token):
         self._launch_background(workspace, "scheduler-run", ["--all", "--worker-token", worker_token])
 
+    def _dispatch_scheduler_wake(self, project, workspace, *, event_id=None, expected_epoch=None, _phase_guard=None):
+        token = None
+        try:
+            if self.scheduler_wake(project, expected_epoch=expected_epoch, _phase_guard=_phase_guard, event_id=event_id):
+                token = self.claim_scheduler_worker(expected_epoch=expected_epoch, _phase_guard=_phase_guard)
+                if token:
+                    self._launch_scheduler(workspace, token)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            if token:
+                try:
+                    self.release_scheduler_worker(token)
+                except sqlite3.Error:
+                    pass
+            try:
+                self._metric(project, "scheduler_schedule_failed")
+            except sqlite3.Error:
+                pass
+            return "Agent Learning: 事件已保存，后台调度未确认启动；待办保留。"
+
     def _schedule_software_update(self, workspace):
         """Hook 只读缓存及预留一次派发，网络检查在独立短进程中执行。"""
         from .software_updates import reserve_automatic_check, cancel_reserved_check
@@ -1750,17 +1765,21 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         from .scheduler_wakeup import request as request_wake
         from .phase_seal_recovery import request as request_seal
 
+        seal = None
         for name, callback, args in (
                 ("scheduler_wake_registration", request_wake, ()),
                 ("phase_seal_registration", request_seal, (raw,))):
             self.db.execute("SAVEPOINT " + name)
             try:
-                callback(self, project, event_id, workspace, conversation, *args)
+                result = callback(self, project, event_id, workspace, conversation, *args)
+                if name == "phase_seal_registration":
+                    seal = result
             except (OSError, ValueError, TypeError, sqlite3.Error, ContractError):
                 self.db.execute("ROLLBACK TO " + name)
                 self._metric(project, name + "_failed")
             finally:
                 self.db.execute("RELEASE " + name)
+        return seal is not None and seal["event_id"] == event_id
 
     def _work_capture_safely(self, project, event_id, workspace, *, raw=None, summarize=False, conversation=None,
                               native_context_hint=False, stop_requests_recorded=False):

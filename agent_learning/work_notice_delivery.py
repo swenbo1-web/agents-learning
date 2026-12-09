@@ -278,6 +278,8 @@ class FileNoticeGate:
         self.scope, self.delivery = scope, delivery
         self.observer_checkout = checkout_key(workspace) if workspace else None
         self._index_scope_computed, self._index_scope_value = False, None
+        self._unverified_update_keys = None
+        self._resolved_unverified_updates = []
 
     def _index_scope(self):
         """File-index frequency is not proof of persistent model coverage."""
@@ -374,8 +376,34 @@ class FileNoticeGate:
                                sorted(set(facts))))
         return digest([card, identities])
 
+    @staticmethod
+    def _unverified_update_key(item, card):
+        """Remember a displayed recheck, without acknowledging omitted file observations."""
+        from .runtime import digest
+        paths = item.get("_unverified_file_paths")
+        if (not paths or not card.get("source_files_unverified") or card.get("read_required") is not True
+                or item.get("source_changed") or item.get("_source_risk_kind") in SOURCE_RISK_KINDS
+                or item.get("candidate_reference_risk") or item.get("published_knowledge_risk")
+                or item.get("pending_counterexample_count") or item.get("file_projection_incomplete")
+                or item.get("completion", "complete") != "complete" or not item.get("source_version")
+                or set(paths) != set(item.get("_changed_file_paths", ()))
+                or visible_file_keys(card).intersection(paths)):
+            return None
+        states = item.get("file_state") or {}
+        facts = {}
+        for file in item.get("files", ()):
+            path = file_state_key(file, states)
+            if path in paths:
+                status = file.get("current_version", {}).get("status")
+                if status not in {"outside_workspace", "unavailable"} or not file.get("checkout_key") or not states.get(path):
+                    return None
+                facts[path] = [file["checkout_key"], states[path]]
+        if set(facts) != set(paths):
+            return None
+        return "unverified:" + digest([card, item["revision"], item["source_version"], facts])
+
     def update_receipt(self, item, card):
-        """The persistent scope can cover only the identical verified notice."""
+        """Keep only the identical verified fact or read-required warning."""
         if (self.delivery != "persistent" or not self.observer_checkout
                 or card.get("reference_role") != "source_update"):
             return None
@@ -385,7 +413,7 @@ class FileNoticeGate:
             if scope is None:
                 return None
             prefix = "file-update:" + digest(item["memory_id"]) + ":"
-            version = self._update_key(item, card)
+            version = self._update_key(item, card) or self._unverified_update_key(item, card)
             return scope, prefix, prefix + version if version is not None else None
         except (sqlite3.Error, ValueError, TypeError, KeyError):
             return None
@@ -409,6 +437,37 @@ class FileNoticeGate:
                 self._record_keys([key], scope)
         except sqlite3.Error:
             pass  # Optional cache failure keeps normal warnings available.
+
+    def resolve_unverified_update(self, memory_id):
+        """Queue the receipt resolved by a complete fresh observation."""
+        if self.delivery != "persistent" or not self.observer_checkout:
+            return
+        from .runtime import digest
+        try:
+            scope = self._index_scope()
+            if scope is None:
+                return
+            if self._unverified_update_keys is None:
+                self._unverified_update_keys = {row[0].rsplit(":", 1)[0]: (row[0], row[1]) for row in self.r.db.execute(
+                    "SELECT path_key,created FROM work_notice_delivery WHERE project=? AND scope=? "
+                    "AND path_key GLOB 'file-update:*:unverified:*'", (self.project, scope))}
+            prefix = "file-update:" + digest(memory_id) + ":unverified"
+            receipt = self._unverified_update_keys.pop(prefix, None)
+            if receipt is not None:
+                self._resolved_unverified_updates.append((self.project, scope, *receipt))
+        except sqlite3.Error:
+            pass
+
+    def record_resolved_updates(self):
+        if not self._resolved_unverified_updates:
+            return
+        try:
+            # Recall uses a read snapshot. Apply resolution in the checked
+            # delivery transaction, preserving receipts written since recall.
+            self.r.db.executemany("DELETE FROM work_notice_delivery WHERE project=? AND scope=? AND path_key=? AND created=?",
+                                  self._resolved_unverified_updates)
+        except sqlite3.Error:
+            pass
 
     def annotate(self, item):
         """Use the trusted context owner, never an identity from a recall item."""

@@ -1585,6 +1585,8 @@ class WorkMemoryMixin:
                     finally:
                         self.db.execute("RELEASE work_file_check_rotation")
                 mark_file_transition(item, old_files)
+                if _notice_gate is not None and item.get("file_observation", {}).get("complete"):
+                    _notice_gate.resolve_unverified_update(row["id"])
                 if item.get("file_observation", {}).get("reason") == "file_identity_unavailable":
                     covered = {key[65:] if stored.get("primary_checkout") and key.startswith(stored["primary_checkout"] + ":")
                                else key for key in states}

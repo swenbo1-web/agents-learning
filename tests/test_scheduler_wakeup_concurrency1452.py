@@ -15,11 +15,11 @@ class WakeupConcurrencyTests(unittest.TestCase):
     deliver = fixtures.SchedulerWakeup1452Tests.deliver
     start = fixtures.SchedulerWakeup1452Tests.start
     intent = fixtures.SchedulerWakeup1452Tests.intent
-    interrupt_after_capture = fixtures.SchedulerWakeup1452Tests.interrupt_after_capture
+    interrupt_before_wake = fixtures.SchedulerWakeup1452Tests.interrupt_before_wake
 
     def test_late_stop_survives_another_connections_refresh_commit(self):
         r, project, send, conversation, _ = self.start()
-        self.interrupt_after_capture(r, send)
+        self.interrupt_before_wake(r, send)
         old_event = self.intent(r, project)["event_id"]
         ready, begin_write, writing = threading.Event(), threading.Event(), threading.Event()
         failures = []
@@ -74,7 +74,7 @@ class WakeupConcurrencyTests(unittest.TestCase):
 
     def test_paused_hint_remains_recoverable_under_the_current_control(self):
         r, project, send, _, launch = self.start()
-        self.interrupt_after_capture(r, send)
+        self.interrupt_before_wake(r, send)
         original = dict(self.intent(r, project))
         r.admin_configure(project, False)
         send("prompt", turn=3)

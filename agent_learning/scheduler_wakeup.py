@@ -17,9 +17,10 @@ def _enabled(runtime, project):
     if not cfg["enabled"]:
         return False
     from .admin_control import admission_enabled
+    from .phase_review import scope
     # A local hint only needs switches. Resolving executors here would repeat
     # filesystem/CLI checks inside every prompt and the read-only status view.
-    return (cfg["auto_release"] or cfg["sync_enabled"]
+    return scope(runtime, project) is not None and (cfg["auto_release"] or cfg["sync_enabled"]
         or runtime.admin_policy(project)["enabled"] and admission_enabled(runtime, project))
 
 
@@ -51,18 +52,25 @@ def request(runtime, project, event_id, workspace, conversation):
 
 
 def pending(runtime, project):
-    if not _enabled(runtime, project):
+    if not runtime.config["scheduler"]["enabled"]:
         return None
-    return runtime.db.execute("SELECT * FROM scheduler_wake_requests WHERE project=? AND host_scope=? "
+    row = runtime.db.execute("SELECT * FROM scheduler_wake_requests WHERE project=? AND host_scope=? "
         "AND session_epoch=? AND governance_epoch=?", (project, runtime._session_scope(),
         runtime.session_epoch(), runtime.host_epoch())).fetchone()
+    return row if row is not None and _enabled(runtime, project) else None
 
 
-def reserve_attempt(runtime, project):
+def reserve_attempt(runtime, project, *, event_id=None):
     """A finite cooldown also covers a launcher dying before worker acknowledgement."""
     row = pending(runtime, project)
     if row is None:
         return None
+    if event_id is not None:
+        from .review_evidence import available_event_sql
+        if row["event_id"] != event_id or not runtime.db.execute(
+                "SELECT 1 FROM events e WHERE project=? AND id=? AND " + available_event_sql("e"),
+                (project, event_id)).fetchone():
+            return False
     now = time.time()
     if row["next_try"] > now:
         return False
@@ -77,7 +85,20 @@ def reserve_attempt(runtime, project):
 
 
 def acknowledge(runtime, project):
-    """Only a successful local refresh transaction covers this exact host boundary."""
-    runtime.db.execute("DELETE FROM scheduler_wake_requests WHERE project=? AND host_scope=? "
-        "AND session_epoch=? AND governance_epoch=?", (project, runtime._session_scope(),
-        runtime.session_epoch(), runtime.host_epoch()))
+    """Keep the coalesced wake available while a Stop in this scope is unresolved."""
+    from .review_evidence import available_event_sql
+    identity = (project, runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch())
+    key = "project=? AND host_scope=? AND session_epoch=? AND governance_epoch=?"
+    if not runtime.db.execute("SELECT 1 FROM scheduler_wake_requests WHERE " + key, identity).fetchone():
+        return
+    remaining = runtime.db.execute("SELECT q.event_id,q.workspace FROM phase_seal_requests q "
+        "JOIN review_phases p ON p.id=q.phase_id AND p.project=q.project "
+        "JOIN events e ON e.project=q.project AND e.id=q.event_id "
+        "WHERE q.project=? AND q.host_scope=? AND q.session_epoch=? AND q.governance_epoch=? "
+        "AND p.state='awaiting_stop' AND " + available_event_sql("e") +
+        " ORDER BY q.next_try,q.created LIMIT 1", identity).fetchone()
+    if remaining:
+        runtime.db.execute("UPDATE scheduler_wake_requests SET event_id=?,workspace=? WHERE " + key +
+                           " AND event_id!=?", (remaining["event_id"], remaining["workspace"], *identity, remaining["event_id"]))
+    else:
+        runtime.db.execute("DELETE FROM scheduler_wake_requests WHERE " + key, identity)

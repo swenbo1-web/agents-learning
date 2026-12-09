@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_learning.phase_review import configure
+from agent_learning.phase_review import configure, policy
 from agent_learning.runtime import Runtime
 from tests import test_phase_host_integration as fixtures
 
@@ -39,7 +39,7 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
         spawn = patch.object(r, "_launch_scheduler").start()
         return r, p, send, c, spawn
 
-    def interrupt_after_capture(self, r, send):
+    def interrupt_before_wake(self, r, send):
         with patch.object(r, "scheduler_wake", side_effect=KeyboardInterrupt("before wake transaction")):
             with self.assertRaises(KeyboardInterrupt):
                 send("stop", turn=1, text="Delivered a reusable project constraint")
@@ -51,17 +51,128 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
     def test_stop_commits_stage_without_preparing_inside_sync_hook(self):
         r, p, send, c, spawn = self.start()
         with patch("agent_learning.phase_review.prepare", side_effect=AssertionError("expensive synchronous scan")):
-            self.interrupt_after_capture(r, send)
+            self.interrupt_before_wake(r, send)
         phase = r.db.execute("SELECT state,event_id FROM review_phases WHERE project=?", (p,)).fetchone()
-        self.assertEqual(phase["state"], "sealed")
-        self.assertIsNotNone(phase["event_id"])
+        self.assertEqual(phase["state"], "awaiting_stop")
+        self.assertIsNone(phase["event_id"])
         self.assertIsNotNone(self.intent(r, p))
         self.assertEqual(r.db.execute("SELECT COUNT(*) FROM phase_review_batches").fetchone()[0], 0)
         spawn.assert_not_called()
 
+    def test_codex_and_dsh_wake_before_capture_and_recover_the_original_delivery(self):
+        for host in ("codex", "dsh"):
+            with self.subTest(host=host):
+                r, p, send, c, spawn = self.start(host)
+
+                def cut_off_capture(*args, **kwargs):
+                    spawn.assert_called_once()
+                    raise KeyboardInterrupt("host ran out of Hook time during delivery capture")
+
+                public_text = "Delivered the sourced convention with verified examples"
+                with patch.object(r, "_capture_delivery", side_effect=cut_off_capture), \
+                     patch.object(r, "_scheduler_refresh", side_effect=AssertionError("sync scan")), \
+                     self.assertRaises(KeyboardInterrupt):
+                    send("stop", turn=1, text=public_text)
+
+                runner = Runtime(r.home, host=host, config=r.config)
+                self.addCleanup(runner.close)
+                request = self.intent(runner, p)
+                self.assertEqual(request["attempts"], 1)
+                event = request["event_id"]
+                self.assertEqual(runner.db.execute("SELECT type FROM events WHERE id=?", (event,)).fetchone()[0], "Stop")
+                self.assertEqual(runner.db.execute("SELECT event_id FROM phase_seal_requests WHERE project=?",
+                                                   (p,)).fetchone()[0], event)
+                self.assertEqual(runner.db.execute("SELECT COUNT(*) FROM delivery_rounds").fetchone()[0], 0)
+                with runner.transaction():
+                    runner._scheduler_refresh(p, runner._scheduler_config(), acknowledge_wakeups=True)
+                self.assertIsNone(self.intent(runner, p))
+                rounds = runner.db.execute("SELECT event_id FROM delivery_rounds WHERE project=?", (p,)).fetchall()
+                self.assertEqual([row[0] for row in rounds], [event])
+                self.assertEqual(runner.db.execute("SELECT COUNT(*) FROM phase_review_batches").fetchone()[0], 1)
+                self.assertEqual(runner.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
+
+    def test_worker_can_seal_before_hook_projects_without_duplicating_delivery(self):
+        r, p, send, c, spawn = self.start()
+        runner = Runtime(r.home, config=r.config)
+        self.addCleanup(runner.close)
+
+        def run_local_refresh(workspace, token):
+            with runner.transaction():
+                runner._scheduler_refresh(p, runner._scheduler_config(), acknowledge_wakeups=True)
+            self.assertIsNotNone(runner.db.execute("SELECT 1 FROM delivery_rounds").fetchone())
+            self.assertIsNone(self.intent(runner, p))
+
+        spawn.side_effect = run_local_refresh
+        for _ in range(2):
+            send("stop", turn=1, text="Delivered the sourced convention with verified examples")
+        spawn.assert_called_once()
+        for table in ("delivery_rounds", "review_phases", "phase_review_batches"):
+            self.assertEqual(runner.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 1)
+        self.assertEqual(runner.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
+
+    def test_exact_stop_wake_does_not_fall_back_to_synchronous_refresh(self):
+        r, p, send, c, spawn = self.start()
+        self.interrupt_before_wake(r, send)
+        with patch.object(r, "_scheduler_refresh", side_effect=AssertionError("sync scan")):
+            self.assertFalse(r.scheduler_wake(p, event_id="different-stop"))
+            self.assertEqual(self.intent(r, p)["attempts"], 0)
+            event = self.intent(r, p)["event_id"]
+            r.invalidate_event(p, event, "The recorded public response was erroneous")
+            self.assertFalse(r.scheduler_wake(p, event_id=event))
+            self.assertEqual(self.intent(r, p)["attempts"], 0)
+            r.db.execute("DELETE FROM scheduler_wake_requests")
+            self.assertFalse(r.scheduler_wake(p, event_id="already-acknowledged-stop"))
+
+    def test_refresh_preserves_wake_when_the_exact_seal_must_retry(self):
+        r, p, send, c, spawn = self.start()
+        self.interrupt_before_wake(r, send)
+        with patch("agent_learning.work_recovery.restore", side_effect=sqlite3.OperationalError("local capture failure")), \
+             r.transaction():
+            r._scheduler_refresh(p, r._scheduler_config(), acknowledge_wakeups=True)
+        self.assertIsNotNone(self.intent(r, p))
+        self.assertEqual(r.db.execute("SELECT attempts FROM phase_seal_requests").fetchone()[0], 1)
+        r.db.execute("UPDATE phase_seal_requests SET next_try=0")
+        with r.transaction():
+            r._scheduler_refresh(p, r._scheduler_config(), acknowledge_wakeups=True)
+        self.assertIsNone(self.intent(r, p))
+        self.assertEqual(r.db.execute("SELECT COUNT(*) FROM phase_review_batches").fetchone()[0], 1)
+
+    def test_refresh_hands_wake_back_to_an_older_unresolved_stop(self):
+        r, p, send, c, spawn = self.start()
+        self.interrupt_before_wake(r, send)
+        old_event = self.intent(r, p)["event_id"]
+        r.db.execute("UPDATE phase_seal_requests SET next_try=1e12 WHERE event_id=?", (old_event,))
+
+        other, conversation = self.host_events(r, native="other-chat")
+        other("start", turn=0)
+        r.task_update(p, conversation, "Deliver a second independent reusable decision", new_task=True)
+        other("prompt", turn=1, text="Deliver the second independently sourced project convention")
+        self.deliver(r, p, conversation)
+        self.interrupt_before_wake(r, other)
+        newest = self.intent(r, p)["event_id"]
+        self.assertNotEqual(newest, old_event)
+
+        with r.transaction():
+            r._scheduler_refresh(p, r._scheduler_config(), acknowledge_wakeups=True)
+        self.assertEqual(self.intent(r, p)["event_id"], old_event)
+        self.assertIsNotNone(r.db.execute("SELECT 1 FROM delivery_rounds WHERE event_id=?", (newest,)).fetchone())
+        self.assertIsNone(r.db.execute("SELECT 1 FROM delivery_rounds WHERE event_id=?", (old_event,)).fetchone())
+
+    def test_legacy_mode_pauses_existing_phase_wake(self):
+        r, p, send, c, spawn = self.start()
+        self.interrupt_before_wake(r, send)
+        version = policy(r, p)["version"]
+        configure(r, p, {"mode": "legacy"}, version)
+        send("prompt", turn=3)
+        spawn.assert_not_called()
+        self.assertEqual(self.intent(r, p)["attempts"], 0)
+        configure(r, p, {"mode": "phase"}, policy(r, p)["version"])
+        send("prompt", turn=4)
+        spawn.assert_called_once()
+
     def test_reopen_prompt_recovers_once_without_sync_queue_scan(self):
         r, p, send, c, spawn = self.start()
-        self.interrupt_after_capture(r, send)
+        self.interrupt_before_wake(r, send)
         home, config = r.home, r.config
         r.close()
         reopened = Runtime(home, config=config)
@@ -94,7 +205,7 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
 
     def test_worker_reservation_cannot_ack_or_duplicate_a_launch(self):
         r, p, send, c, spawn = self.start()
-        self.interrupt_after_capture(r, send)
+        self.interrupt_before_wake(r, send)
         first = r.claim_scheduler_worker()
         before = self.intent(r, p)["next_try"]
         send("prompt", turn=3)
@@ -111,7 +222,7 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
 
     def test_refresh_acknowledgement_rolls_back_with_derived_jobs(self):
         r, p, send, c, spawn = self.start()
-        self.interrupt_after_capture(r, send)
+        self.interrupt_before_wake(r, send)
         with patch.object(r, "_scheduler_release_state", side_effect=sqlite3.OperationalError("local refresh failure")):
             with self.assertRaises(sqlite3.OperationalError), r.transaction():
                 r._scheduler_refresh(p, r._scheduler_config(), acknowledge_wakeups=True)
@@ -139,7 +250,7 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
     def test_disabled_configuration_and_old_account_never_consume_hint(self):
         from agent_learning.scheduler_wakeup import pending
         r, p, send, c, spawn = self.start()
-        self.interrupt_after_capture(r, send)
+        self.interrupt_before_wake(r, send)
         r.config["scheduler"]["enabled"] = False
         send("prompt", turn=3)
         self.assertIsNone(pending(r, p))
@@ -158,7 +269,7 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
     def test_foreign_host_cannot_borrow_intent_and_status_is_read_only(self):
         from agent_learning.scheduler_wakeup import pending
         r, p, send, c, spawn = self.start()
-        self.interrupt_after_capture(r, send)
+        self.interrupt_before_wake(r, send)
         other = Runtime(r.home, host="dsh", config=r.config)
         self.addCleanup(other.close)
         self.assertIsNone(pending(other, p))
@@ -172,7 +283,7 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
 
     def test_protected_model_failure_is_not_unlocked_by_local_resume(self):
         r, p, send, c, spawn = self.start()
-        self.interrupt_after_capture(r, send)
+        self.interrupt_before_wake(r, send)
         r.db.execute("INSERT INTO admin_calls(id,project,problem,revision,day,state,created,retry_allowed) "
                      "VALUES('protected',?,'old-problem',1,'2026-01-01','failed',1,0)", (p,))
         send("prompt", turn=3)
@@ -192,6 +303,20 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
         self.assertIsNone(self.intent(r, p))
         self.assertIsNotNone(r.db.execute("SELECT 1 FROM work_memories WHERE project=? AND conversation=? "
             "AND json_extract(body,'$.type')='public_summary'", (p, c)).fetchone())
+
+    def test_missing_seal_request_keeps_full_public_text_before_waking(self):
+        r, p, send, c, spawn = self.start()
+        tail = "Original final constraint must stay with this delivery."
+
+        def assert_captured_before_wake(workspace, token):
+            self.assertIsNotNone(r.db.execute("SELECT 1 FROM delivery_rounds WHERE project=?", (p,)).fetchone())
+            self.assertIsNotNone(r.db.execute("SELECT 1 FROM events WHERE project=? AND type='PublicMessageSegment' "
+                                               "AND instr(payload,?)>0", (p, tail)).fetchone())
+
+        spawn.side_effect = assert_captured_before_wake
+        with patch("agent_learning.phase_seal_recovery.request", side_effect=sqlite3.OperationalError("seal unavailable")):
+            send("stop", turn=1, text=("Details matching the documented contract.\n" * 850) + tail)
+        spawn.assert_called_once()
 
     def test_schema25_reopen_installs_missing_derived_wake_table(self):
         r, p, send, c, spawn = self.start()

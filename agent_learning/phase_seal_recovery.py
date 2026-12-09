@@ -119,6 +119,23 @@ def complete(runtime, project, phase_id, event_id):
         (project, phase_id, event_id, project))
 
 
+def _restore_delivery(runtime, project, phase, event_id, capture):
+    # A worker can arrive before the Hook has built its legacy delivery case.
+    # Use the frozen version; an optional case failure must not block sealing.
+    if not runtime.config["capture_deliveries"] or not capture.get("last_assistant_message"):
+        return
+    import sqlite3
+    runtime.db.execute("SAVEPOINT phase_seal_delivery")
+    try:
+        task = runtime.task_snapshot(project, phase["task_id"], phase["task_revision"], phase["delivery_version"])
+        runtime._capture_delivery(project, phase["conversation"], task, {"id": event_id}, capture)
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        runtime.db.execute("ROLLBACK TO phase_seal_delivery")
+        runtime._metric(project, "phase_seal_delivery_failed")
+    finally:
+        runtime.db.execute("RELEASE phase_seal_delivery")
+
+
 def recover(runtime, project, *, limit=8, force=False):
     """Writer entry only. Retry original capture and seal; never call prepare."""
     from .phase_review import seal_phase, scope
@@ -180,7 +197,8 @@ def recover(runtime, project, *, limit=8, force=False):
         runtime.db.execute("SAVEPOINT phase_seal_retry")
         try:
             from .work_recovery import restore
-            restored = restore(runtime, project, row["event_id"], row["workspace"], raw=json.loads(row["capture"]))
+            capture = json.loads(row["capture"])
+            restored = restore(runtime, project, row["event_id"], row["workspace"], raw=capture)
             if restored["status"] == "deferred":
                 # Rotate disabled captures behind other due requests without
                 # classifying the user's disabled channel as a local failure.
@@ -191,6 +209,7 @@ def recover(runtime, project, *, limit=8, force=False):
                                            (project, row["phase_id"])).fetchone()
                 if not seal_phase(runtime, project, phase, row["event_id"]):
                     raise ContractError("original stage boundary is unavailable")
+                _restore_delivery(runtime, project, phase, row["event_id"], capture)
                 complete(runtime, project, row["phase_id"], row["event_id"])
         except (OSError, ValueError, TypeError, sqlite3.Error):
             runtime.db.execute("ROLLBACK TO phase_seal_retry")

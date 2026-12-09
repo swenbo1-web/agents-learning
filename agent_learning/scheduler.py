@@ -309,7 +309,7 @@ class SchedulerMixin:
                 "signature=excluded.signature,next_due=excluded.next_due,wait_reason=excluded.wait_reason,updated=excluded.updated",
                 (project, kind, state, signature, due, reason, now, now))
 
-    def scheduler_wake(self, project, *, expected_epoch=None, _phase_guard=None):
+    def scheduler_wake(self, project, *, expected_epoch=None, _phase_guard=None, event_id=None):
         cfg = self._scheduler_config()
         self._scheduler_projects(project)
         if not cfg["enabled"]:
@@ -319,11 +319,11 @@ class SchedulerMixin:
             if _phase_guard:
                 _phase_guard()
             from .scheduler_wakeup import reserve_attempt
-            hinted = reserve_attempt(self, project)
-            if hinted is not None:
+            hinted = reserve_attempt(self, project, event_id=event_id)
+            if hinted is not None or event_id is not None:
                 # Heavy source scans, routing and budgets run in the existing
                 # finite runner, rather than consuming a synchronous Hook.
-                return hinted
+                return bool(hinted)
             self._scheduler_recover()
             self._scheduler_refresh(project, cfg)
             return bool(self.db.execute("SELECT 1 FROM scheduler_jobs WHERE project=? AND state IN ('ready','waiting') "

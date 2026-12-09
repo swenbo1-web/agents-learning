@@ -169,6 +169,55 @@ class WorkExposureFullCheckTests(unittest.TestCase):
                     self.assertTrue(file['version_unverified'])
                     self.assertFalse(file['version_changed'])
 
+    def test_pathless_unverified_notice_repeats_only_after_scope_changes_or_recovers(self):
+        from agent_learning.workspace_links import initialize_workspace_links
+
+        self.expose_all()
+        other = self.roots[1]
+        self.r.config['project_aliases'][str(other)] = self.p
+        self.r.config['linked_workspaces'] = {}
+        baseline = self.exposure()
+
+        def updates(workspace=other, **options):
+            text = self.r._context(self.p, 'reader', context_handle=self.handle,
+                workspace=workspace, tool_only=True, **options)
+            cards = [json.loads(line.split(' ', 1)[1]) for line in text.splitlines() if line.startswith('[工作历史] ')]
+            return [card for card in cards if card.get('reference_role') == 'source_update']
+
+        self.r.config['work_memory']['max_context_chars'] = 128
+        self.assertEqual(updates(), [])
+        self.r.config['work_memory']['max_context_chars'] = 420
+        first = updates()
+        self.assertEqual(len(first), 1)
+        self.assertNotIn('files', first[0])
+        self.assertTrue(first[0]['source_files_unverified'])
+        self.assertTrue(first[0]['read_required'])
+        self.assertEqual(updates(), [])
+        self.assertEqual(updates(delivery='ephemeral'), first)
+        another = self.roots[2]
+        self.r.config['project_aliases'][str(another)] = self.p
+        self.assertEqual(updates(another), first)
+        self.assertEqual(updates(another), [])
+        self.assertEqual(updates(), [])
+        self.assertEqual(updates(compact=True), first)
+        self.assertEqual(updates(), [])
+        self.assertEqual(self.exposure(), baseline)
+
+        self.r.config['linked_workspaces'] = {self.p: [str(root.resolve()) for root in self.roots if root != other]}
+        initialize_workspace_links(self.r, self.base / 'config.json', self.r.config, from_disk=False)
+        self.assertEqual(updates(), [])
+        self.r.config['linked_workspaces'] = {}
+        self.assertEqual(updates(), first)
+        self.assertEqual(updates(), [])
+        self.assertEqual(self.exposure(), baseline)
+
+        self.r.db.execute('UPDATE events SET payload=? WHERE id=?',
+            (json.dumps({'last_assistant_message': 'The source has been corrected'}), self.event['id']))
+        source_update = updates()
+        self.assertEqual(len(source_update), 1)
+        self.assertTrue(source_update[0]['source_changed'])
+        self.assertNotIn('summary', source_update[0])
+
     def test_stale_derived_status_cannot_override_independently_updated_core(self):
         self.expose_all()
         before = self.exposure()
