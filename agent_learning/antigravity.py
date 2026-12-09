@@ -63,6 +63,31 @@ def _native_digest(observed):
         "proven_public_response_event"}})
 
 
+def _terminal_stop(observed):
+    coverage = observed["capture_coverage"]
+    return (observed["fullyIdle"] and not observed["error"]
+            and observed["terminationReason"] in {"model_stop", "NO_TOOL_CALL"}
+            and coverage.get("workspace_association") == "installed_workspace"
+            and coverage.get("trajectory_identity") == "current")
+
+
+def _complete_stop_text(observed):
+    coverage = observed["capture_coverage"].get("finalModelOutput", {})
+    text = observed.get("finalModelOutput")
+    if (isinstance(text, str) and text.strip() and _terminal_stop(observed)
+            and coverage.get("full_original_available") is True and coverage.get("truncated") is False):
+        return text
+    return None
+
+
+def _stop_receipt_proof(receipt):
+    try:
+        output = json.loads(receipt["output"])
+    except (TypeError, ValueError):
+        return None
+    return output.get("phase_stop") if isinstance(output, dict) else None
+
+
 def install_storage(runtime):
     """由 Runtime 迁移事务调用；各安装共用台账，不在源码保存运行记录。"""
     runtime.db.execute("""CREATE TABLE IF NOT EXISTS antigravity_trajectories(
@@ -96,6 +121,9 @@ def install_storage(runtime):
     runtime.db.execute("CREATE INDEX IF NOT EXISTS antigravity_receipt_raw ON antigravity_receipts(project,conversation,raw_digest)")
     runtime.db.execute("CREATE INDEX IF NOT EXISTS antigravity_receipt_recency ON "
                        "antigravity_receipts(project,kind,host_epoch,created DESC,event_key DESC)")
+    runtime.db.execute("CREATE INDEX IF NOT EXISTS antigravity_pending_stop ON antigravity_receipts"
+                       "(project,conversation,host_epoch,generation,created) "
+                       "WHERE kind='Stop' AND state='pending'")
     from .antigravity_stop_diagnostics import install
     install(runtime)
 
@@ -953,13 +981,52 @@ class AntigravityAdapter:
         observed["delivery_recovery_reason"] = "stop_public_output_recovered"
         return commit_guard
 
-    def _stop(self, project, conversation, observed, event_key, phase_guard, delivery_guard=None):
-        with self.runtime.transaction():
-            return self._stop_locked(project, conversation, observed, event_key, phase_guard, delivery_guard)
+    def _awaiting_phase(self, project, conversation, task):
+        if not task or task["status"] != "delivered":
+            return None
+        r = self.runtime
+        from .phase_review import scope
+        host_scope = scope(r, project)
+        if host_scope is None:
+            return None
+        return r.db.execute("SELECT id,start_time FROM review_phases WHERE project=? AND host_scope=? AND conversation=? "
+            "AND task_id=? AND task_revision=? AND delivery_version=? AND state='awaiting_stop' "
+            "AND session_epoch=? AND governance_epoch=?", (project, host_scope, conversation, task["id"],
+            task["revision"], task["write_version"], r.session_epoch(), r.host_epoch())).fetchone()
 
-    def _stop_locked(self, project, conversation, observed, event_key, phase_guard, delivery_guard=None):
+    def _pending_stop_proof(self, project, conversation, observed):
+        text = _complete_stop_text(observed)
+        if text is None:
+            return {}
+        r = self.runtime
+        phase = self._awaiting_phase(project, conversation, r.task(project, conversation))
+        return {"phase_stop": [phase["id"], r.host_epoch(), digest(text)]} if phase else {}
+
+    def _stop(self, project, conversation, observed, event_key, phase_guard, delivery_guard=None, *, recover=False):
+        r = self.runtime
+        with r.transaction():
+            current = r.db.execute("SELECT rowid,* FROM antigravity_receipts WHERE project=? AND conversation=? AND event_key=?",
+                                   (project, conversation, event_key)).fetchone()
+            if current is None:
+                raise ContractError("context_changed: native stop receipt unavailable")
+            if current["state"] == "complete":
+                return json.loads(current["output"]), current["task_signature"], None
+            phase_guard()
+            if recover and self._pending_stop_recovery_reason(project, conversation, observed, event_key, current,
+                    current["host_epoch"], current["generation"]) is not None:
+                return {"decision": "stop"}, None, None
+            exact = recover and _stop_receipt_proof(current) is not None
+            output, signature, staged = self._stop_locked(project, conversation, observed, event_key, current,
+                                                           delivery_guard, stage=not recover or exact)
+            r.db.execute("UPDATE antigravity_receipts SET state='complete',output=?,task_signature=? "
+                         "WHERE project=? AND conversation=? AND event_key=?",
+                         (encode(output), signature, project, conversation, event_key))
+            if recover and not exact:
+                r._metric(project, "antigravity_stop_collision_recovered")
+            return output, signature, staged
+
+    def _stop_locked(self, project, conversation, observed, event_key, receipt, delivery_guard=None, *, stage):
         """调用者持写事务；旧碰撞恢复须与完成回执原子提交。"""
-        phase_guard()
         if delivery_guard:
             reason = delivery_guard()
             if reason:
@@ -968,24 +1035,30 @@ class AntigravityAdapter:
                 observed["capture_coverage"]["finalModelOutput"] = {"available": False,
                     "full_original_available": False, "truncated": False, "source": "antigravity_transcript"}
                 observed["delivery_recovery_reason"] = reason
-        task = self.runtime.task(project, conversation)
-        event, fresh = self.runtime._event(project, conversation, "AntigravityStop", observed,
+        r = self.runtime
+        task = r.task(project, conversation)
+        phase = self._awaiting_phase(project, conversation, task) if _complete_stop_text(observed) is not None else None
+        earlier_pending = phase and r.db.execute("SELECT 1 FROM antigravity_receipts WHERE project=? AND conversation=? "
+            "AND kind='Stop' AND state='pending' AND host_epoch=? AND generation=? "
+            "AND created>=? AND created<=? AND (created<? OR rowid<?) "
+            "AND json_extract(CASE WHEN json_valid(output) THEN output END,'$.phase_stop[0]')=? "
+            "AND json_extract(CASE WHEN json_valid(output) THEN output END,'$.phase_stop[1]')=? LIMIT 1", (project, conversation,
+            receipt["host_epoch"], receipt["generation"], phase["start_time"],
+            receipt["created"], receipt["created"], receipt["rowid"], phase["id"], r.host_epoch())).fetchone()
+        if earlier_pending:
+            # Preserve the new observation, but it cannot close an older delivery.
+            observed["delivery_recovery_reason"] = "earlier_stage_stop_pending"
+        event, fresh = r._event(project, conversation, "AntigravityStop", observed,
                             event_id=["antigravity", conversation, event_key],
                             task_id=task["id"] if task else None,
                             task_revision=task["revision"] if task else None)
-        if fresh and observed["fullyIdle"]:
-            self.runtime._execution_fence(project, conversation, "antigravity_execution_stopped")
+        if fresh and observed["fullyIdle"] and not earlier_pending:
+            r._execution_fence(project, conversation, "antigravity_execution_stopped")
+        staged = None
         if fresh:
             from .antigravity_stop_diagnostics import record, result
             text = observed.get("finalModelOutput")
-            complete = (observed["fullyIdle"] and observed["terminationReason"] in {"model_stop", "NO_TOOL_CALL"}
-                        and not observed["error"]
-                        and observed["capture_coverage"].get("workspace_association") == "installed_workspace"
-                        and observed["capture_coverage"].get("trajectory_identity") == "current")
-            final_coverage = observed["capture_coverage"].get("finalModelOutput", {})
-            if isinstance(text, str) and (final_coverage.get("truncated")
-                                         or final_coverage.get("full_original_available") is False):
-                complete = False
+            complete = not earlier_pending and (_complete_stop_text(observed) is not None if text else _terminal_stop(observed))
             stop_result = result(observed, complete)
             # 原生终止事实与公开说明分别留证。停止不等于任务交付，部分输出
             # 仍可作为 reported 工作记录，但不能触发交付案例或AI阶段摘要。
@@ -1006,19 +1079,23 @@ class AntigravityAdapter:
                     outcome="reported" if observed_public("Stop", payload) else "unknown")
                 record(self.runtime, project, event["id"], public["id"], stop_result)
                 if public_fresh:
-                    if complete:
-                        self.runtime._capture_delivery(project, conversation, task, public, payload)
-                    self.runtime._work_capture_safely(project, public["id"], str(self.workspace), raw=payload,
-                                                      summarize=complete, conversation=conversation)
+                    if stage and complete and phase and r.config["scheduler"]["enabled"] and r._register_stop_requests(
+                            project, public["id"], str(self.workspace), conversation, payload):
+                        staged = (task, public, payload)
+                    else:
+                        if complete:
+                            r._capture_delivery(project, conversation, task, public, payload)
+                        r._work_capture_safely(project, public["id"], str(self.workspace), raw=payload,
+                                               summarize=complete, conversation=conversation)
             else:
                 record(self.runtime, project, event["id"], None, stop_result)
                 self.runtime._work_capture_safely(project, event["id"], str(self.workspace), raw=observed,
                                                   summarize=complete, conversation=conversation)
         # 后置签名也必须在相同快照内取得，不能接纳提交后出现的新任务。
-        return {"decision": "stop"}, self._task_signature(project, conversation)
+        return {"decision": "stop"}, self._task_signature(project, conversation), staged
 
     def _pending_stop_recovery_reason(self, project, conversation, observed, event_key, old, epoch, generation):
-        """只恢复可证实在旧 native ID 碰撞处回滚的 Stop；其他 pending 保留。"""
+        """Recover an exact staged delivery or a proven legacy ID collision."""
         r = self.runtime
         if old["state"] != "pending" or old["kind"] != "Stop":
             return "receipt_not_pending_stop"
@@ -1029,13 +1106,18 @@ class AntigravityAdapter:
         native_digest = _native_digest(observed)
         if native_digest != old["raw_digest"]:
             return "receipt_native_identity_changed"
-        legacy_id = digest([project, ["antigravity", event_key]])
-        collision = r.db.execute("SELECT conversation,type,payload FROM events WHERE id=?", (legacy_id,)).fetchone()
-        if not collision or collision["conversation"] == conversation or collision["type"] != "AntigravityStop":
-            return "legacy_cross_conversation_collision_unproven"
-        recorded = json.loads(collision["payload"])
-        if not isinstance(recorded, dict) or _native_digest(recorded) != old["raw_digest"]:
-            return "legacy_native_identity_mismatch"
+        proof = _stop_receipt_proof(old)
+        if proof is not None:
+            if self._pending_stop_proof(project, conversation, observed).get("phase_stop") != proof:
+                return "receipt_public_evidence_changed"
+        else:
+            legacy_id = digest([project, ["antigravity", event_key]])
+            collision = r.db.execute("SELECT conversation,type,payload FROM events WHERE id=?", (legacy_id,)).fetchone()
+            if not collision or collision["conversation"] == conversation or collision["type"] != "AntigravityStop":
+                return "legacy_cross_conversation_collision_unproven"
+            recorded = json.loads(collision["payload"])
+            if not isinstance(recorded, dict) or _native_digest(recorded) != old["raw_digest"]:
+                return "legacy_native_identity_mismatch"
         # 新／旧原生与公开 Stop 任一已经落地都不能重放。即使出现不完整
         # 数据或关联投影，也不能仅凭另一会话占用旧 ID 推断副作用未发生。
         ids = [digest([project, value]) for value in (
@@ -1060,6 +1142,34 @@ class AntigravityAdapter:
                         (project, conversation, *ids)).fetchone():
             return "phase_effect_already_recorded"
         return None
+
+    def _finish_staged_stop(self, project, conversation, staged, governance_epoch, phase_guard):
+        r = self.runtime
+        from .scheduler_wakeup import pending
+        task, event, payload = staged
+        wake = None
+        try:
+            wake = pending(r, project)
+        except (ValueError, TypeError, sqlite3.Error):
+            pass
+        early = wake is not None and wake["event_id"] == event["id"]
+        if early:
+            r._dispatch_scheduler_wake(project, str(self.workspace), event_id=event["id"],
+                                       expected_epoch=governance_epoch, _phase_guard=phase_guard)
+        try:
+            with r.transaction():
+                r.assert_host_epoch(governance_epoch)
+                phase_guard()
+                from .review_evidence import available_event_sql
+                if r.db.execute("SELECT 1 FROM events e WHERE project=? AND id=? AND " + available_event_sql("e"),
+                                (project, event["id"])).fetchone():
+                    r._capture_delivery(project, conversation, task, event, payload)
+                    r._work_capture_safely(project, event["id"], str(self.workspace), raw=payload, summarize=True,
+                                           conversation=conversation, stop_requests_recorded=True)
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            pass  # The original Stop and its seal request have already committed.
+        if not early:
+            self._schedule(project, governance_epoch, phase_guard)
 
     def _schedule(self, project, governance_epoch, phase_guard):
         r, token = self.runtime, None
@@ -1181,9 +1291,10 @@ class AntigravityAdapter:
             receipt_signature, phase_task_signature, history_signature = self._receipt_signatures(project, conversation, event)
             governance_epoch = r.host_epoch()
             if not old:
-                r.db.execute("INSERT INTO antigravity_receipts(project,conversation,event_key,kind,host_epoch,generation,raw_digest,task_signature,created) "
-                             "VALUES(?,?,?,?,?,?,?,?,?)", (project, conversation, event_key, event, epoch,
-                                                           trajectory["generation"], raw_digest, receipt_signature, time.time()))
+                proof = self._pending_stop_proof(project, conversation, observed) if event == "Stop" else {}
+                r.db.execute("INSERT INTO antigravity_receipts(project,conversation,event_key,kind,host_epoch,generation,"
+                             "raw_digest,task_signature,output,created) VALUES(?,?,?,?,?,?,?,?,?,?)", (project, conversation,
+                             event_key, event, epoch, trajectory["generation"], raw_digest, receipt_signature, encode(proof), time.time()))
                 if event in {"PreInvocation", "Stop"} and not trajectory["ambiguous"]:
                     try:
                         r.admin_observe_model(project, conversation, raw.get("modelName"), expected_epoch=epoch)
@@ -1195,6 +1306,8 @@ class AntigravityAdapter:
 
         generation = trajectory["generation"]
         def phase_guard():
+            if event == "Stop":
+                r.assert_host_epoch(governance_epoch)
             self._assert_phase(project, conversation, epoch, generation, phase_task_signature)
 
         if replayed_stop:
@@ -1202,27 +1315,6 @@ class AntigravityAdapter:
             # 幂等派发；队列仍排除活跃/结果未知的模型调用，不重复记录/fence。
             self._schedule(project, governance_epoch, phase_guard)
             return json.loads(old["output"])
-        if recover_stop:
-            # 重新持锁核对；并发重投只有一个能落地。Stop、副作用和完成回执
-            # 一起提交，崩溃会整体回滚；绝不恢复前置通知或工具执行。
-            with r.transaction():
-                self._assert_phase(project, conversation, epoch, generation)
-                current = r.db.execute("SELECT * FROM antigravity_receipts WHERE project=? AND conversation=? AND event_key=?",
-                                       (project, conversation, event_key)).fetchone()
-                if current["state"] == "complete":
-                    return json.loads(current["output"])
-                phase_guard()
-                if self._pending_stop_recovery_reason(project, conversation, observed, event_key,
-                                                     current, epoch, generation) is not None:
-                    return {"decision": "stop"}
-                output, phase_task_signature = self._stop_locked(project, conversation, observed, event_key, phase_guard)
-                r.db.execute("UPDATE antigravity_receipts SET state='complete',output=?,task_signature=? "
-                             "WHERE project=? AND conversation=? AND event_key=?",
-                             (encode(output), phase_task_signature, project, conversation, event_key))
-                r._metric(project, "antigravity_stop_collision_recovered")
-            if observed["fullyIdle"]:
-                self._schedule(project, governance_epoch, phase_guard)
-            return output
         if event in {"PreInvocation", "PostInvocation", "Stop"}:
             observed.update(host_epoch=epoch, generation=generation)
             if event != "Stop" and len(mounted) == 1 and not trajectory["ambiguous"]:
@@ -1269,10 +1361,18 @@ class AntigravityAdapter:
                                  ("pending" if pending else "queried", project, conversation, fault["signature"]))
             output = {"injectSteps": [{"ephemeralMessage": text}]} if text else {}
         elif event == "Stop":
-            delivery_guard = self._stop_transcript_public(project, conversation, observed, raw,
-                                                         epoch, generation, phase_guard)
-            output, phase_task_signature = self._stop(project, conversation, observed, event_key, phase_guard,
-                                                     delivery_guard)
+            delivery_guard = None if recover_stop else self._stop_transcript_public(
+                project, conversation, observed, raw, epoch, generation, phase_guard)
+            options = {"recover": True} if recover_stop else {}
+            output, phase_task_signature, staged = self._stop(project, conversation, observed, event_key,
+                                                             phase_guard, delivery_guard, **options)
+            if phase_task_signature is None:
+                return output
+            if staged is not None:
+                self._finish_staged_stop(project, conversation, staged, governance_epoch, phase_guard)
+            elif observed["fullyIdle"]:
+                self._schedule(project, governance_epoch, phase_guard)
+            return output
         elif event == "PostInvocation":
             output = self._public_response(project, conversation, observed, event_key, phase_guard)
         else:
@@ -1330,20 +1430,11 @@ class AntigravityAdapter:
                     output = {}
         with r.transaction():
             phase_guard()
-            if event == "Stop":
-                # 已完成 Stop 的可重派发边界是 fence 后的同一任务快照；
-                # 只为本次完成写入，不猜测或回填升级前 complete 回执。
-                r.db.execute("UPDATE antigravity_receipts SET state='complete',output=?,task_signature=? "
-                             "WHERE project=? AND conversation=? AND event_key=?",
-                             (encode(output), phase_task_signature, project, conversation, event_key))
-            else:
-                r.db.execute("UPDATE antigravity_receipts SET state='complete',output=? WHERE project=? AND conversation=? AND event_key=?",
-                             (encode(output), project, conversation, event_key))
+            r.db.execute("UPDATE antigravity_receipts SET state='complete',output=? WHERE project=? AND conversation=? AND event_key=?",
+                         (encode(output), project, conversation, event_key))
             if work_refresh is not None:
                 work_refresh.commit(output)
-        if event == "Stop" and observed["fullyIdle"]:
-            self._schedule(project, governance_epoch, phase_guard)
-        elif event == "PreInvocation" and len(mounted) == 1 and not trajectory["ambiguous"]:
+        if event == "PreInvocation" and len(mounted) == 1 and not trajectory["ambiguous"]:
             # Native invocations do not pass through Runtime's prompt Hook.
             # Recover only a persisted hint in this exact host/account scope;
             # the normal native phase guard still controls the launcher.

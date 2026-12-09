@@ -110,6 +110,73 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
             self.assertEqual(runner.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 1)
         self.assertEqual(runner.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
 
+    def test_antigravity_commits_receipt_and_wakes_before_capture(self):
+        r, p, send, c, spawn = self.start("antigravity")
+        original = "This original complete delivery preserves the project's documented source boundaries."
+        runner = Runtime(r.home, host="antigravity", config=r.config)
+        self.addCleanup(runner.close)
+
+        def interrupt(*args, **kwargs):
+            spawn.assert_called_once()
+            receipt = runner.db.execute("SELECT state FROM antigravity_receipts WHERE conversation=? AND kind='Stop'",
+                                        (c,)).fetchone()
+            self.assertEqual(receipt[0], "complete")
+            raise KeyboardInterrupt("host stopped during derived capture")
+
+        with patch.object(r, "_capture_delivery", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            send("stop", turn=1, text=original)
+        stop = self.intent(runner, p)["event_id"]
+        self.assertEqual(self.intent(runner, p)["attempts"], 1)
+        self.assertEqual(runner.db.execute("SELECT event_id FROM phase_seal_requests WHERE project=?",
+                                           (p,)).fetchone()[0], stop)
+        send("stop", turn=1, text="A replay with different text must not replace the original body.")
+        spawn.assert_called_once()
+        with runner.transaction():
+            runner._scheduler_refresh(p, runner._scheduler_config(), acknowledge_wakeups=True)
+        batch = runner.db.execute("SELECT packet FROM phase_review_batches WHERE project=?", (p,)).fetchall()
+        self.assertEqual(len(batch), 1)
+        self.assertIn(original, batch[0]["packet"])
+        self.assertEqual(runner.db.execute("SELECT event_id FROM delivery_rounds WHERE project=?", (p,)).fetchone()[0], stop)
+        self.assertIsNone(self.intent(runner, p))
+
+    def test_antigravity_pending_delivery_accepts_only_the_original_complete_replay(self):
+        r, p, send, c, spawn = self.start("antigravity")
+        original = "This complete public delivery has a fixed original source."
+        with patch("agent_learning.antigravity.AntigravityAdapter._stop", side_effect=KeyboardInterrupt), \
+             self.assertRaises(KeyboardInterrupt):
+            send("stop", turn=1, text=original)
+        send("stop", turn=1, text="Replacement text cannot prove the original source.")
+        self.assertIsNone(self.intent(r, p))
+        self.assertEqual(r.db.execute("SELECT COUNT(*) FROM events WHERE type='Stop'").fetchone()[0], 0)
+        send("stop", turn=1, text=original)
+        self.assertIsNotNone(self.intent(r, p))
+        spawn.assert_called_once()
+        self.assertEqual(r.db.execute("SELECT COUNT(*) FROM delivery_rounds WHERE project=?", (p,)).fetchone()[0], 1)
+
+    def test_antigravity_later_reply_cannot_close_an_earlier_pending_delivery(self):
+        r, p, send, c, spawn = self.start("antigravity")
+        with patch("agent_learning.antigravity.AntigravityAdapter._stop", side_effect=KeyboardInterrupt), \
+             self.assertRaises(KeyboardInterrupt):
+            send("stop", turn=1, text="An original complete delivery with source evidence.")
+        send("prompt", turn=2, text="Later user question in the same project")
+        send("stop", turn=2, text="Later answer with unrelated source evidence.")
+        self.assertEqual(r.db.execute("SELECT state FROM review_phases WHERE project=?", (p,)).fetchone()[0], "awaiting_stop")
+        self.assertEqual(r.db.execute("SELECT result FROM antigravity_stop_diagnostics WHERE project=?", (p,)).fetchone()[0],
+                         "public_partial")
+        self.assertEqual(r.db.execute("SELECT COUNT(*) FROM delivery_rounds WHERE project=?", (p,)).fetchone()[0], 0)
+        self.assertIsNone(self.intent(r, p))
+        spawn.assert_not_called()
+
+    def test_antigravity_unproven_pending_does_not_reserve_the_phase(self):
+        r, p, send, c, spawn = self.start("antigravity")
+        with patch("agent_learning.antigravity.AntigravityAdapter._stop", side_effect=KeyboardInterrupt), \
+             self.assertRaises(KeyboardInterrupt):
+            send("stop", turn=1, text="This native result is still running.", partial=True)
+        send("stop", turn=2, text="This later native result is the first complete delivery.")
+        self.assertIsNotNone(self.intent(r, p))
+        self.assertEqual(r.db.execute("SELECT state FROM review_phases WHERE project=?", (p,)).fetchone()[0], "sealed")
+        spawn.assert_called_once()
+
     def test_exact_stop_wake_does_not_fall_back_to_synchronous_refresh(self):
         r, p, send, c, spawn = self.start()
         self.interrupt_before_wake(r, send)

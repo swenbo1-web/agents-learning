@@ -377,9 +377,8 @@ class FileNoticeGate:
         return digest([card, identities])
 
     @staticmethod
-    def _unverified_update_key(item, card):
-        """Remember a displayed recheck, without acknowledging omitted file observations."""
-        from .runtime import digest
+    def _unverified_update_facts(item, card):
+        """Identify a pure uncertainty warning, independently of delivery policy."""
         paths = item.get("_unverified_file_paths")
         if (not paths or not card.get("source_files_unverified") or card.get("read_required") is not True
                 or item.get("source_changed") or item.get("_source_risk_kind") in SOURCE_RISK_KINDS
@@ -392,15 +391,39 @@ class FileNoticeGate:
         states = item.get("file_state") or {}
         facts = {}
         for file in item.get("files", ()):
+            if not isinstance(file, dict):
+                return None
             path = file_state_key(file, states)
             if path in paths:
-                status = file.get("current_version", {}).get("status")
+                version = file.get("current_version")
+                status = version.get("status") if isinstance(version, dict) else None
                 if status not in {"outside_workspace", "unavailable"} or not file.get("checkout_key") or not states.get(path):
                     return None
                 facts[path] = [file["checkout_key"], states[path]]
-        if set(facts) != set(paths):
+        return facts if set(facts) == set(paths) else None
+
+    @classmethod
+    def _unverified_update_key(cls, item, card):
+        """Remember a displayed recheck, without acknowledging omitted file observations."""
+        from .runtime import digest
+        facts = cls._unverified_update_facts(item, card)
+        if facts is None:
             return None
         return "unverified:" + digest([card, item["revision"], item["source_version"], facts])
+
+    @classmethod
+    def compact_ephemeral_unverified_warning(cls, item, card):
+        """Keep a standalone recheck in ephemeral input, with one copy of its instruction."""
+        if (card.get("reference_role") != "source_update" or card.get("files") or card.get("related_memories")
+                or card.get("file_version_changed") or not card.get("file_state_changed") or not card.get("recheck")
+                or cls._unverified_update_facts(item, card) is None):
+            return card
+        # No file path or changed version is being asserted. The warning, its
+        # read requirement and its source identity must accompany this input.
+        compact = dict(card, title="关联文件无法核实，使用前核对范围和可用性")
+        compact.pop("recheck")
+        compact.pop("file_state_changed")
+        return compact
 
     def update_receipt(self, item, card):
         """Keep only the identical verified fact or read-required warning."""

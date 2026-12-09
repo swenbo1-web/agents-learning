@@ -10,7 +10,9 @@ import unittest
 from unittest.mock import patch
 
 from agent_learning.antigravity import AntigravityAdapter
+from agent_learning.mcp import Server
 from agent_learning.runtime import Runtime, encode
+from agent_learning.work_files import normalize_file_target
 
 
 class AntigravityWorkContextTests(unittest.TestCase):
@@ -97,6 +99,26 @@ class AntigravityWorkContextTests(unittest.TestCase):
             (self.project, self.runtime.host_conversation(conversation))).fetchone()
         self.assertIsNotNone(event)
         return event
+
+    def expose_file_summary(self):
+        path = self.workspace / "ledger.py"
+        path.write_text("reconcile_ledger = True\n", encoding="utf-8")
+        link = normalize_file_target(str(path), self.workspace)
+        raw = {"last_assistant_message": self.SUMMARY}
+        with self.runtime.transaction():
+            event, _ = self.runtime._event(self.project, self.runtime.host_conversation("file-source"),
+                                            "Stop", raw, outcome="reported")
+            self.runtime.db.execute("INSERT INTO work_file_links VALUES(?,?,?,?,?,?,?)", (
+                self.project, event["id"], link["checkout_key"], link["relative_path"],
+                link["path_key"], "read_target", encode(link["version"])))
+            self.memory = self.runtime._work_capture_event(
+                self.project, event["id"], self.workspace, raw=raw)["memory_id"]
+        handle = self.runtime.register_context(self.project, self.conversation)["context_handle"]
+        server = Server(self.runtime, self.project, context_handle=handle, workspace=self.workspace)
+        self.addCleanup(server.close)
+        result = server.call("work_memory_search", {"file_path": str(path)})
+        self.assertTrue(any(item["memory_id"] == self.memory for item in result["items"]))
+        return path, event["id"]
 
     def test_distinct_invocation_uses_index_and_exact_replay_keeps_receipt(self):
         first = self.assert_complete_card(self.invoke(1))
@@ -311,6 +333,52 @@ class AntigravityWorkContextTests(unittest.TestCase):
             card = self.work_card(self.invoke(invocation, lastUserInput=self.FAILURE_QUERY))
             self.assertIn("summary", card)
             self.assertEqual(card["files"][0]["path"], file.name)
+
+    def test_pathless_file_uncertainty_is_compact_but_present_in_every_native_input(self):
+        path, _ = self.expose_file_summary()
+        file_state = "SELECT file_state FROM work_exposures WHERE conversation=? AND memory_id=?"
+        binding = (self.conversation, self.memory)
+        original = self.runtime.db.execute(file_state, binding).fetchone()[0]
+        path.unlink()
+
+        with patch.dict(self.runtime.config["work_memory"], {"max_context_chars": 128}):
+            self.assertNotIn(self.memory, [item["memory_id"] for item in self.work_cards(self.invoke(1))])
+        with patch.dict(self.runtime.config["work_memory"], {"max_context_chars": 380}):
+            cards = [self.work_card(self.invoke(index)) for index in range(2, 80)]
+        with patch.dict(self.runtime.config["work_memory"], {"max_context_chars": 330}):
+            new_request = self.work_card(self.invoke(80, lastUserInput="Recheck the ledgerchecksum inputs"))
+
+        card = cards[0]
+        self.assertEqual(cards, [card] * 78)
+        self.assertEqual(new_request, card)
+        self.assertTrue(card["source_files_unverified"])
+        self.assertTrue(card["read_required"])
+        self.assertEqual(card["reference_role"], "source_update")
+        self.assertEqual(card["title"], "关联文件无法核实，使用前核对范围和可用性")
+        self.assertNotIn("file_version_changed", card)
+        for field in ("files", "summary", "file_state_changed", "recheck"):
+            self.assertNotIn(field, card)
+        self.assertLess(len(encode(card)), 280)
+        self.assertEqual(self.runtime.db.execute(file_state, binding).fetchone()[0], original)
+
+    def test_visible_file_warning_and_a_new_provenance_risk_keep_details(self):
+        path, event = self.expose_file_summary()
+        path.unlink()
+        with patch.dict(self.runtime.config["work_memory"], {"max_context_chars": 1200}):
+            warning = self.work_card(self.invoke(1))
+        self.assertEqual(warning["files"][0]["path"], path.name)
+        self.assertTrue(warning["files"][0]["version_unverified"])
+        self.assertTrue(warning["file_state_changed"])
+        self.assertIn("recheck", warning)
+
+        self.runtime.db.execute("UPDATE events SET payload=? WHERE id=?",
+                                 (encode({"last_assistant_message": "The file source was corrected"}), event))
+        with patch.dict(self.runtime.config["work_memory"], {"max_context_chars": 380}):
+            corrected = self.work_card(self.invoke(2))
+        self.assertTrue(corrected["source_changed"])
+        self.assertTrue(corrected["read_required"])
+        self.assertIn("recheck", corrected)
+        self.assertNotIn("summary", corrected)
 
     def test_active_task_fault_lookup_keeps_the_prior_failure_summary(self):
         self.memory = self.observe_failure()["id"]

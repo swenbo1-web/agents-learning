@@ -898,6 +898,12 @@ class KnowledgeContextMixin:
                             card["title"] = clip(card["title"], 40)
                             note = "[工作历史] " + encode(card)
                             cost = len(note) + 1 + prefix_cost
+                        if self.host == "antigravity" and delivery == "ephemeral":
+                            compact_warning = notices.compact_ephemeral_unverified_warning(work_item, card)
+                            if compact_warning is not card:
+                                card = compact_warning
+                                note = "[工作历史] " + encode(card)
+                                cost = len(note) + 1 + prefix_cost
                         if cost > work_budget - work_used:
                             continue
                         delivery_entry = dedup.prepare("work", work_item, card)
