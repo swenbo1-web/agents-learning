@@ -580,7 +580,7 @@ def search(runtime, project, query, limit=1, context_handle=None, *, delivery=No
         if evaluation.exhausted:
             break
         if item["eligible"]:
-            item = _environment_check(runtime, project, item, workspace, query=plan["meaningful"])
+            item = _environment_check(runtime, project, item, workspace, query=query, automatic=delivery is not None)
             if not item:
                 continue
             origin = runtime.db.execute("SELECT conversation FROM problems WHERE project=? AND id=?", (project, item["problem_id"])).fetchone()
@@ -636,8 +636,9 @@ def _environment_blocked(state):
             for comparison in [compare_file_versions(item["recorded"], item["current"])])))
 
 
-def _environment_check(runtime, project, item, workspace, *, query=""):
-    from .knowledge_applicability import project_environment, automatic_applicability, _manifest_applicability
+def _environment_check(runtime, project, item, workspace, *, query="", automatic=False):
+    from .knowledge_applicability import (project_environment, automatic_applicability, automatic_version_usable,
+                                          _manifest_applicability)
     from .work_files import knowledge_file_observation, file_observation_state
     comparison = item
     if query:
@@ -651,7 +652,7 @@ def _environment_check(runtime, project, item, workspace, *, query=""):
     environment = project_environment(workspace)
     applicability = (automatic_applicability(comparison, environment, query=query) if query
                      else _manifest_applicability(comparison, environment))
-    if applicability["status"] == "incompatible":
+    if applicability["status"] == "incompatible" or automatic and not automatic_version_usable(applicability):
         return None
     if workspace is None:
         return item
@@ -669,7 +670,7 @@ def revalidate(runtime, project, item, context_handle=None, *, workspace=None, q
     current = assess(runtime, project, item["candidate_id"])
     if not current["eligible"] or current["reference_version"] != item.get("reference_version"):
         return None
-    if not _environment_check(runtime, project, current, workspace, query=query):
+    if not _environment_check(runtime, project, current, workspace, query=query, automatic=bool(query)):
         return None
     for key in ("matched_terms", "match_score"):
         if key in item:

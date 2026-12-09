@@ -18,6 +18,18 @@ class TopicScopeMatchTests(unittest.TestCase):
             weights, sum(weights.values()), plan['meaningful'], _anchors=plan['exact_anchors'],
             _focus=plan['focused_settings'])
 
+    def test_text_disclaiming_a_technology_does_not_supply_a_positive_match(self):
+        for content in ("The replication cache stores snapshots. This uses no SQLite journal.",
+                        "The replication cache does not use SQLite journal."):
+            with self.subTest(content=content):
+                match = self.match("SQLite journal", "Replication cache snapshot", content)
+                self.assertFalse(match["auto_eligible"])
+                self.assertEqual(match["auto_exclusion_reason"], "topic_only_in_restrictions")
+        explicit_cache = "This handles E_QUEUE_SNAPSHOT and uses no SQLite journal."
+        self.assertTrue(self.match("E_QUEUE_SNAPSHOT", "Replication cache snapshot", explicit_cache)["auto_eligible"])
+        conclusion = "Conclusion: The recovery procedure does not use SQLite journal."
+        self.assertTrue(self.match("SQLite journal", "Verified recovery procedure", conclusion)["auto_eligible"])
+
     def test_chinese_domain_cannot_be_replaced_by_shared_setting(self):
         samples = (
             ('CacheControl 阴影缓存', 'CacheControl HTTP缓存', '结论：CacheControl 缓存 HTTP 响应，并校验 ETag。'),

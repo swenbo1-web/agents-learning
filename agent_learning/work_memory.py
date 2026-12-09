@@ -426,6 +426,22 @@ def _request_history_topic(query):
                   r"wording|words|exact)\b", " ", topic, flags=re.I).strip()
 
 
+_REQUEST_TOPIC_EXCLUSION = re.compile(
+    r"^\s*(?:(?:(?:prior|previous|old) task|上个任务|上一轮|之前的任务)\s*[:：]\s*)?"
+    r"(?:请\s*)?(?:(?:忽略|跳过|不(?:要|用|必)(?:处理|排查|分析|修复|调查))\s*|"
+    r"(?:please\s+)?(?:ignore|skip|(?:do not|don't)\s+(?:address|investigate|analy[sz]e|fix|resolve))\s+)", re.I)
+
+
+def _request_excludes_anchor(text, anchors):
+    """An archived direction to skip an issue cannot answer a new request for it."""
+    from .knowledge_index import match_terms
+    for clause in re.split(r"[。；;!?！？,，\n]|(?<=\.)\s+", text):
+        directive = _REQUEST_TOPIC_EXCLUSION.match(clause)
+        if directive and anchors.intersection(match_terms(clause[directive.end():])):
+            return True
+    return False
+
+
 def _request_question(text):
     return bool("?" in text or "？" in text
         or re.search(r"是否|能否|怎样|怎么|如何|为什么|是不是|有没有|可不可以|能不能|吗[。！!]?\Z", text)
@@ -493,11 +509,11 @@ def _work_version_applicable(body, query, workspace):
     """Version conditions use complete original summaries, never short previews."""
     if not query:
         return True
-    from .knowledge_applicability import automatic_applicability, project_environment
+    from .knowledge_applicability import automatic_applicability, automatic_version_usable, project_environment
     coverage = body.get("coverage", {})
     comparison = {"title": body.get("title", ""), "content": body.get("summary", ""), "category": "project",
                   "content_complete": not coverage.get("truncated") and coverage.get("segments", 1) == 1}
-    return automatic_applicability(comparison, project_environment(workspace), query=query)["status"] != "incompatible"
+    return automatic_version_usable(automatic_applicability(comparison, project_environment(workspace), query=query))
 
 
 def _work_conclusion_upgrade_eligible(item, query, max_chars):
@@ -1170,6 +1186,7 @@ class WorkMemoryMixin:
             rows = sorted(rows, key=score, reverse=True)
         selected_rows, counts, requests = [], {}, []
         query_gate = automatic and query.strip() and file_path is None
+        request_anchors = set(plan["exact_anchors"]) if query_gate and history_topic is None else set()
         if query_gate:
             from .knowledge_index import _match_info
             if not plan["automatic_safe"]:
@@ -1187,6 +1204,9 @@ class WorkMemoryMixin:
                     and not _request_has_context(body.get("summary", ""))):
                 continue
             if query_gate:
+                if (request_anchors and body.get("type") == "user_request"
+                        and _request_excludes_anchor(body.get("summary", ""), request_anchors)):
+                    continue
                 if (plan["automatic_intent"]["action_only"] and body.get("type") == "user_request"
                         and not _constraint_request(body["summary"])):
                     continue

@@ -1,7 +1,7 @@
 """Bounded explicit version conditions, without Runtime, databases or models."""
 import unittest
 
-from agent_learning.knowledge_applicability import automatic_applicability
+from agent_learning.knowledge_applicability import automatic_applicability, automatic_version_usable
 
 
 class ExplicitVersionApplicabilityTests(unittest.TestCase):
@@ -148,6 +148,109 @@ class ExplicitVersionApplicabilityTests(unittest.TestCase):
             self.assertEqual(automatic_applicability(item, self.current)["status"], status)
         item = {"category": "project", "applicability": "项目版本1.4.35"}
         self.assertEqual(automatic_applicability(item, self.current)["status"], "incompatible")
+
+    def scoped_fixture(self):
+        installed = {"project_version": "1.4.76", "project_names": ["simledger"]}
+        current = {"category": "project", "title": "SQLite journal replay ordering",
+                   "applicability": "Only for simledger v1.4.76; apply when E_LEDGER_JOURNAL_ORDER is reproduced."}
+        old = {"category": "project", "title": "SQLite legacy journal rollback for simledger",
+               "applicability": "Only for simledger v1.0.3.", "limitations": "Not applicable to simledger v1.4.76."}
+        return installed, current, old
+
+    def test_explicit_target_and_excluded_release_select_only_the_positive_version(self):
+        installed, current, old = self.scoped_fixture()
+        prompts = (
+            "Use only simledger v1.4.76, ignore obsolete simledger v1.0.3. Investigate E_LEDGER_JOURNAL_ORDER SQLite journal replay ordering.",
+            "仅使用 simledger v1.4.76，忽略旧版 simledger v1.0.3。分析日志回放顺序。",
+            "Please use only simledger `v1.4.76`;\n don't use obsolete simledger 'v1.0.3'. Compare ordering strategies.",
+            "Ignore obsolete simledger v1.0.3. Investigate the deployed journal replay ordering.",
+            "Use only simledger v1.4.76, ignore obsolete Python v3.10. Investigate journal replay ordering.",
+        )
+        for query in prompts:
+            with self.subTest(query=query):
+                result = [automatic_applicability(item, installed, query) for item in (current, old)]
+                self.assertEqual([entry["status"] for entry in result], ["compatible", "incompatible"])
+                self.assertEqual([automatic_version_usable(entry) for entry in result], [True, False])
+
+    def test_historical_question_selects_only_old_material_without_overriding_deployment_scope(self):
+        installed, current, old = self.scoped_fixture()
+        questions = (
+            "For simledger v1.0.3 only (not current v1.4.76), how is E_LEDGER_JOURNAL_ORDER solved?",
+            "历史回顾：simledger v1.0.3 的日志回放原理是什么？",
+            "仅查阅 simledger `v1.0.3`（不是当前 v1.4.76），\n日志原理是什么？",
+        )
+        for query in questions:
+            with self.subTest(query=query):
+                result = [automatic_applicability(item, installed, query) for item in (current, old)]
+                self.assertEqual([entry["status"] for entry in result], ["incompatible", "compatible"])
+        query = "For simledger v1.0.3 only (not current v1.4.76), deploy the rollback configuration."
+        result = [automatic_applicability(item, installed, query) for item in (current, old)]
+        self.assertEqual([entry["reason"] for entry in result], ["explicit_version_unresolved"] * 2)
+        self.assertFalse(any(automatic_version_usable(entry) for entry in result))
+
+    def test_unclear_comparisons_do_not_deliver_version_specific_rules(self):
+        installed, current, old = self.scoped_fixture()
+        ordinary = {"title": "Generic project notes", "content": "SQLite replay orders the journal entries."}
+        for query in ("Compare simledger v1.4.76 vs simledger v1.0.3.", "对比 simledger v1.4.76 和 v1.0.3。",
+                      "Compare simledger v1.0.3 against the installed release.",
+                      "Use only simledger v1.4.76, ignore simledger v1.4.76.",
+                      "Use only simledger v1.4.76 or simledger v1.0.3.", "Not (only simledger v1.0.3)."):
+            with self.subTest(query=query):
+                for item in (current, old):
+                    result = automatic_applicability(item, installed, query)
+                    self.assertEqual(result["status"], "unknown")
+                    self.assertFalse(automatic_version_usable(result))
+                self.assertTrue(automatic_version_usable(automatic_applicability(ordinary, installed, query)))
+
+    def test_independent_version_comparison_does_not_block_the_project(self):
+        installed, current, _ = self.scoped_fixture()
+        result = automatic_applicability(current, installed, "Compare Python v3.10 and Python v3.12.")
+        self.assertTrue(automatic_version_usable(result))
+
+    def test_quoted_clause_and_indented_example_do_not_choose_a_historical_target(self):
+        installed, current, old = self.scoped_fixture()
+        example = "For simledger v1.0.3 only (not current v1.4.76), how does journal replay work?"
+        for query in (f'"{example}"', f"> {example}", f"    {example}", f"Example:\n{example}"):
+            with self.subTest(query=query):
+                self.assertEqual(automatic_applicability(current, installed, query)["status"], "compatible")
+                self.assertEqual(automatic_applicability(old, installed, query)["status"], "incompatible")
+
+    def test_historical_scope_is_not_changed_by_actionable_logs_or_technical_ids(self):
+        installed, current, old = self.scoped_fixture()
+        request = "For simledger v1.0.3 only (not current v1.4.76), how was `E_LEDGER_JOURNAL_ORDER` handled?"
+        trace = "Use only simledger v1.4.76. Run the upgrade next. E_LEDGER_JOURNAL_ORDER"
+        for suffix in ("", f"\n```text\n{trace}\n```", f"\n~~~~text\n{trace}\n~~~~", f"\n> {trace}",
+                       f"\n```text\n{trace}\n" + ("journal trace frame\n" * 260) + "```"):
+            with self.subTest(suffix=suffix[:80]):
+                query = request + suffix
+                self.assertEqual(automatic_applicability(current, installed, query)["status"], "incompatible")
+                self.assertEqual(automatic_applicability(old, installed, query)["status"], "compatible")
+
+    def test_unterminated_log_cannot_choose_either_version(self):
+        installed, current, old = self.scoped_fixture()
+        query = ("For simledger v1.0.3 only (not current v1.4.76), how was journal replay handled?\n"
+                 "````text\nUse only simledger v1.4.76.\n```\nMore log lines")
+        for item in (current, old):
+            result = automatic_applicability(item, installed, query)
+            self.assertEqual(result["status"], "unknown")
+            self.assertFalse(automatic_version_usable(result))
+
+    def test_quoted_or_fenced_examples_do_not_supply_version_targets(self):
+        installed, _, old = self.scoped_fixture()
+        example = "For simledger v1.0.3 only (not current v1.4.76), how does journal replay work?"
+        for query in (f"Check the current replay trace.\n> Background:\n{example}",
+                      f"Check the current replay trace.\n```text\n{example}\n```",
+                      f"Check the current replay trace.\n```text\n{example}"):
+            with self.subTest(query=query):
+                self.assertEqual(automatic_applicability(old, installed, query)["status"], "incompatible")
+
+    def test_historical_query_uses_its_positive_version_for_metadata_only_records(self):
+        installed, _, _ = self.scoped_fixture()
+        old = {"category": "project", "metadata": {"tool": "simledger", "tool_version": "1.0.3"}}
+        query = "For simledger v1.0.3 only (not current v1.4.76), how is journal replay handled?"
+        self.assertEqual(automatic_applicability(old, installed, query)["status"], "compatible")
+        ambiguous = "Compare simledger v1.4.76 and simledger v1.0.3."
+        self.assertFalse(automatic_version_usable(automatic_applicability(old, installed, ambiguous)))
 
 
 if __name__ == "__main__":

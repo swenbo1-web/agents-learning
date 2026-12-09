@@ -245,6 +245,7 @@ class KnowledgeContextMixin:
         if _outcome is not None and not isinstance(_outcome, dict):
             raise ContractError("context outcome must be a dictionary")
         from .knowledge_index import normalized_query_plan, _MAX_QUERY_CHARS
+        from .automatic_relevance import automatic_query_focus
         from .knowledge_output import _summary, _shrink_summary, reference_status
         from .work_memory import _prompt_text
         def current_prompt_available():
@@ -283,19 +284,19 @@ class KnowledgeContextMixin:
                 from .dsh import pending_orphan_fault
                 orphan_fault = pending_orphan_fault(self, project, conversation, epoch)
         original_query = clean(query).strip()
-        query = _prompt_text(original_query).strip()
+        query = automatic_query_focus(_prompt_text(original_query)).strip()
         wrapper_only = bool(original_query and not query)
         if not _query_available and original_query:
             raise ContractError("unavailable context query must be empty")
         # Missing or partial native input cannot assert that the user meant
         # "continue". Keep real faults, task boundaries and notices independent.
-        continuation = _query_available and _continuation_query(query)
+        continuation = _query_available and not wrapper_only and _continuation_query(query)
         if _query_available and not (tool_only or continuation or compact or fault_since is not None):
             # 新主题优先。宿主验证仍是同一个用户步骤时，可优先补查该步骤内的故障。
             fault = None
         # Older contexts may already contain an acknowledgement as last_query.
         # Recover the current task focus instead of recalling that generic word.
-        last_query = _prompt_text(initial["last_query"])
+        last_query = automatic_query_focus(_prompt_text(initial["last_query"]))
         effective = (last_query if not _continuation_query(last_query) else "") if continuation else query
         if compact and effective:
             # 恢复当前讨论焦点；旧故障继续排队到工具前置，不能抢占当前
@@ -303,7 +304,7 @@ class KnowledgeContextMixin:
             fault = None
         if (not wrapper_only and not effective and task and not _continuation_query(task["goal"])
                 and (_query_available or task.get("status") == "active")):
-            effective = task["goal"]
+            effective = automatic_query_focus(task["goal"])
         # An explicit action without a business focus cannot select unrelated
         # recent history through the blank-query fallback. Empty startup events
         # retain their existing recovery path; source/file notices stay separate.
@@ -314,7 +315,7 @@ class KnowledgeContextMixin:
         effective_plan = normalized_query_plan(effective)
         retrieval_plan = effective_plan if retrieval == effective else normalized_query_plan(retrieval)
         filters = self._retrieval_filters(task)
-        from .knowledge_applicability import project_environment, automatic_applicability
+        from .knowledge_applicability import project_environment, automatic_applicability, automatic_version_usable
         environment = project_environment(workspace)
         semantic_signature = self.semantic_signature(project)
         # 预算变化只影响待发卡容纳，不必重新召回；知识、来源、模型与任务变化需重查。
@@ -524,7 +525,7 @@ class KnowledgeContextMixin:
                     item = latest
                 if item["source_health"] != "valid" or item.get("pending_counterexample_count", 0):
                     continue
-                if any(automatic_applicability(item, environment, query=value)["status"] == "incompatible"
+                if any(not automatic_version_usable(automatic_applicability(item, environment, query=value))
                        for value in dict.fromkeys((effective, retrieval))):
                     continue
                 # 防线：若某条正式知识的来源案例正属于当前同一个会话且案例已发生新变化（正在继续修改/重修中），

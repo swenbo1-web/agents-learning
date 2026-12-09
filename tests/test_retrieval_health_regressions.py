@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-from agent_learning.knowledge_index import lexical_rows, normalized_query_plan
+from agent_learning.knowledge_index import INDEX_VERSION, lexical_rows, normalized_query_plan
 from tests import test_module4_context as context_fixture
 from tests import test_hybrid_retrieval as hybrid_fixture
 
@@ -108,15 +108,14 @@ class RetrievalHealthTests(unittest.TestCase):
         from agent_learning.runtime import digest
         expected = self.publish("E_IMPORT")
         plan = normalized_query_plan("E_IMPORT")
-        legacy_plan = {key: value for key, value in plan.items()
-                       if key not in {"match_policy_version", "exact_anchors"}}
+        legacy_plan = {**plan, "match_policy_version": 12}
         manifest = dict(self.r.db.execute("SELECT generation,revocation_epoch,source_epoch FROM projects WHERE id=?",
                                         (self.p,)).fetchone())
         source_epoch = manifest.pop("source_epoch")
-        legacy_key = digest([self.p, legacy_plan, 5, {}, manifest, "local-fts", 4, True, source_epoch, None])
+        legacy_key = digest([self.p, legacy_plan, 5, {}, manifest, "local-fts", INDEX_VERSION, True, source_epoch, None])
         self.r.db.execute("DELETE FROM cache")
         self.r.db.execute("INSERT INTO cache VALUES(?,'[]')", (legacy_key,))
-        self.assertEqual(plan["match_policy_version"], 12)
+        self.assertGreater(plan["match_policy_version"], legacy_plan["match_policy_version"])
         self.assertEqual(self.ids("E_IMPORT"), [expected["knowledge_id"]])
         self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM cache").fetchone()[0], 2)
         self.assertEqual(self.r.db.execute("SELECT body FROM cache WHERE key=?", (legacy_key,)).fetchone()[0], "[]")

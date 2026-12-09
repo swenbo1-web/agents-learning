@@ -120,6 +120,16 @@ class WorkQuestionRelevanceTests(unittest.TestCase):
         self.assertNotIn(question, self.ids("优化 orbitguard 历史知识处理的问题"))
         self.assertIn(question, self.manual_ids("orbitguard 工作历史索引"))
 
+    def test_previously_excluded_issue_does_not_answer_a_current_request(self):
+        for request in ("Prior task: Ignore E_LEDGER_JOURNAL_ORDER, only E_LEDGER_CSV matters.",
+                        "不要处理 E_LEDGER_JOURNAL_ORDER，这个任务只分析 E_LEDGER_CSV。"):
+            with self.subTest(request=request):
+                old = self.record(request)
+                self.assertNotIn(old, self.ids("Investigate E_LEDGER_JOURNAL_ORDER"))
+                self.assertIn(old, self.manual_ids("E_LEDGER_JOURNAL_ORDER"))
+        constraint = self.record("E_LEDGER_JOURNAL_ORDER must preserve the input ledger.")
+        self.assertIn(constraint, self.ids("Investigate E_LEDGER_JOURNAL_ORDER"))
+
     def test_history_framing_cannot_remove_a_path_identity(self):
         question = self.record("orbitguard D:/问题/config.json 是怎样工作的？")
         self.assertNotIn(question, self.ids("查看我之前 orbitguard D:/我的/config.json 的提问原话"))

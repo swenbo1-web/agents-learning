@@ -1,4 +1,4 @@
-"""Conservative automatic-only filtering of generic requests and delivery status.
+"""Conservative automatic-only query and delivery-state relevance rules.
 
 This is a material-selection rule, not an expiry, source-health or permission
 decision. Manual recall, concrete topics and independent context notices retain
@@ -7,6 +7,103 @@ their existing contracts.
 from __future__ import annotations
 
 import re
+
+
+_EXCLUSION_SCAN_LIMIT = 65_536
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)")
+_QUOTE = re.compile(r" {0,3}>")
+_INDENTED_CODE = re.compile(r"^(?: {4}| {0,3}\t)")
+_EN_EXCLUSION_TARGET = (r"(?:(?:old|unrelated|irrelevant|obsolete|historical|archived|previous|prior|sample|"
+                        r"example|quoted|copied|pasted|programming|technical|error|reference)[ \t]+){0,6}"
+                        r"(?:code(?:[ \t]+blocks?)?|blocks?|examples?|samples?|snippets?|logs?|errors?|"
+                        r"quotes?|quotations?|transcripts?|notes?|passages?|excerpts?|material|context)")
+_EN_EXCLUDED_BLOCK = re.compile(
+    r"(?:^|(?<=[.!?;。！？；]))[ \t]*(?:please[ \t]+)?"
+    r"(?:ignore|exclude|disregard|do[ \t]+not[ \t]+(?:use|consider|refer[ \t]+to)|"
+    r"don['’]t[ \t]+(?:use|consider|refer[ \t]+to))[ \t]+(?:the[ \t]+)?"
+    r"(?:(?:following|below|this|these|old|historical|obsolete|archived|previous|prior|unrelated|irrelevant)[ \t]+"
+    + _EN_EXCLUSION_TARGET + r"(?:[ \t]+(?:shown[ \t]+)?below)?|" + _EN_EXCLUSION_TARGET + r"[ \t]+(?:shown[ \t]+)?below)"
+    r"[ \t]*[:：][ \t]*$", re.I)
+_ZH_EXCLUDED_BLOCK = re.compile(
+    r"(?:^|(?<=[.!?;。！？；]))[ \t]*(?:请[ \t]*)?(?:先[ \t]*)?"
+    r"(?:忽略|跳过|排除|不要(?:使用|用|参考|考虑|依据)|请勿(?:使用|参考)|不必(?:参考|考虑)|不参考)[ \t]*"
+    r"(?:以下|下列|下方的?|下面的?|如下|后面的|这些|这个|旧的?|历史|之前的|上次的|过时的?|无关的?)"
+    r"(?:[ \t]*(?:这段|历史|旧的?|旧版|示例|参考|无关的?|过时的?|之前的|原来的|已废弃的?|报错|错误|代码)){0,6}"
+    r"[ \t]*(?:日志|错误|报错|示例|样例|代码块?|片段|引文|引用|内容|材料|说明|文档|笔记|记录|案例)[ \t]*[:：][ \t]*$")
+_ISSUE_ID = r"E_[a-z0-9][a-z0-9_]{1,79}"
+_EXCLUDED_ISSUE = re.compile(
+    r"\A[ \t]*(?:(?:please[ \t]+)?(?:ignore|discard|disregard)[ \t]+|(?:请)?(?:忽略|排除|跳过)[ \t]*)"
+    r"(?P<old_tick>`?)(?P<old>" + _ISSUE_ID + r")(?P=old_tick)"
+    r"(?P<old_topic>[ \t]+and(?:[ \t]+[a-z]{2,24}){1,6})?[ \t]*[.;。；][ \t\r\n]*"
+    r"(?P<retained>(?:(?:only[ \t]+(?:investigate|check|diagnose)|focus[ \t]+(?:only[ \t]+)?on)[ \t]+|"
+    r"(?:只|仅)(?:排查|分析|检查|关注)[ \t]*)"
+    r"(?P<new_tick>`?)(?P<new>" + _ISSUE_ID + r")(?P=new_tick)(?![a-z0-9_./:\\-]))", re.I)
+_ISSUE_EXCLUSION_QUALIFIER = re.compile(
+    r"\b(?:not|only|must|never|always|version|unless|except|verify|confirm|check|investigate|inspect|test|fix|use|touch)\b",
+    re.I)
+
+
+def _active_issue_focus(query: str) -> str:
+    change = _EXCLUDED_ISSUE.match(query)
+    if change is None or _ISSUE_EXCLUSION_QUALIFIER.search(change["old_topic"] or ""):
+        return query
+    retained = query[change.start("retained"):]
+    if re.search(r"(?<![a-z0-9_])" + re.escape(change["old"]) + r"(?![a-z0-9_])", retained, re.I):
+        return query
+    return retained
+
+
+def automatic_query_focus(query: str) -> str:
+    """Exclude explicitly disclaimed material from bounded automatic queries."""
+    if not query or len(query) > _EXCLUSION_SCAN_LIMIT:
+        return query
+    query = _active_issue_focus(query)
+    if not any(token in query for token in ("```", "~~~", ">")):
+        return query
+    lines = query.splitlines(keepends=True)
+    output = []
+    pending = None
+    index = 0
+    while index < len(lines):
+        line = lines[index].rstrip("\r\n")
+        fence = _FENCE.fullmatch(line)
+        if fence and not (fence[1][0] == "`" and "`" in fence[2]):
+            marker = fence[1]
+            end = index + 1
+            while end < len(lines):
+                closer = _FENCE.fullmatch(lines[end].rstrip("\r\n"))
+                if closer and closer[1][0] == marker[0] and len(closer[1]) >= len(marker) and not closer[2].strip():
+                    break
+                end += 1
+            if end == len(lines):
+                # There is no safe end boundary for an unterminated block.
+                output.extend(lines[index:])
+                break
+            end += 1
+        elif _QUOTE.match(line):
+            end = index + 1
+            while end < len(lines) and _QUOTE.match(lines[end]):
+                end += 1
+        else:
+            if line.strip():
+                disclaimer = (None if _INDENTED_CODE.match(line)
+                              else _EN_EXCLUDED_BLOCK.search(line) or _ZH_EXCLUDED_BLOCK.search(line))
+                pending = (len(output), disclaimer.start()) if disclaimer else None
+            output.append(lines[index])
+            index += 1
+            continue
+        if pending is None:
+            output.extend(lines[index:end])
+        else:
+            position, start = pending
+            prefix = output[position][:start].rstrip()
+            newline = output[position][len(output[position].rstrip("\r\n")):]
+            del output[position:]
+            if prefix:
+                output.append(prefix + newline)
+        pending = None
+        index = end
+    return "".join(output)
 
 
 _ZH_ACTIONS = ("推送", "安装", "部署", "提交", "更新", "升级", "测试", "验证", "检查",

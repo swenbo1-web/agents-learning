@@ -16,6 +16,7 @@ _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _EXCLUSION = re.compile(r"不能用于|不用于|不适用于?|不涉及|不针对|不能诊断|"
     r"\b(?:not applicable|not intended for|does not (?:address|diagnose|cover|apply)|"
     r"cannot (?:diagnose|be used for))\b", re.I)
+_NONUSE = re.compile(r"(?:不|未)使用|不依赖|\b(?:does not use|uses? no)\b", re.I)
 _SENTENCE = re.compile(r"(?<=[。！？；;\n])|(?<=[.!?])\s+")
 _CONTRAST = re.compile(r"[,，]\s*(?:但是?|but\b|however\b)\s*", re.I)
 _SETTING = re.compile(r"(?:[A-Z][a-z0-9]+){2,}|[a-z]+(?:[A-Z][a-z0-9]+)+")
@@ -89,8 +90,11 @@ def topic_text(text):
                 result.append(line)
             else:
                 for sentence in _SENTENCE.split(line):
-                    clauses = _CONTRAST.split(sentence) if _EXCLUSION.search(sentence) else [sentence]
-                    result.extend(clause for clause in clauses if not _EXCLUSION.search(clause))
+                    clauses = _CONTRAST.split(sentence) if _EXCLUSION.search(sentence) or _NONUSE.search(sentence) else [sentence]
+                    for clause in clauses:
+                        if not _EXCLUSION.search(clause):
+                            nonuse = _NONUSE.search(clause)
+                            result.append(clause[:nonuse.start()] if nonuse else clause)
     return " ".join(result)
 
 

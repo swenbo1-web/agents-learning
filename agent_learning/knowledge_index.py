@@ -40,7 +40,7 @@ _MAX_QUERY_CHARS = 65536
 _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
-_MATCH_POLICY_VERSION = 12
+_MATCH_POLICY_VERSION = 13
 _RANK_POLICY_VERSION = 3
 _RECALL_POLICY_VERSION = 1
 _TOOL_FIELDS = {"exit_code", "return_code", "returncode", "is_error", "tool_response", "tool_name"}
@@ -651,8 +651,8 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                         item = None
                         explanation["auto_eligible"] = False
                     if item is not None and _automatic:
-                        from .knowledge_applicability import automatic_applicability
-                        if automatic_applicability(item, _environment, query=meaningful)["status"] == "incompatible":
+                        from .knowledge_applicability import automatic_applicability, automatic_version_usable
+                        if not automatic_version_usable(automatic_applicability(item, _environment, query=query)):
                             explanation["auto_eligible"] = False
                     if item is not None and (item.get("source_health") in {"conflicted", "denied", "missing"}
                             or item.get("pending_counterexample_count", 0)):
