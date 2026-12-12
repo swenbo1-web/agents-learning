@@ -10,6 +10,7 @@ from tests import test_work_notice_edges1445 as fixtures
 class WorkNoticeFocusTests(unittest.TestCase):
     setUp = fixtures.WorkNoticeEdgeTests.setUp
     change = fixtures.WorkNoticeEdgeTests.change
+    restore = fixtures.WorkNoticeEdgeTests.restore
     item = fixtures.WorkNoticeEdgeTests.item
     cards = staticmethod(fixtures.WorkNoticeEdgeTests.cards)
 
@@ -30,6 +31,28 @@ class WorkNoticeFocusTests(unittest.TestCase):
     def exposure(self, source):
         return json.loads(self.r.db.execute("SELECT file_state FROM work_exposures WHERE memory_id=?",
                                            (source["memory_id"],)).fetchone()[0])
+
+    def old_summary(self, *, failed_step=False):
+        self.r.config["work_memory"]["max_context_chars"] = 420
+        raw = {"tool_name": "apply_patch", "tool_input": "*** Begin Patch\n" +
+               "".join("*** Update File: " + path + "\n" for path in self.original) + "*** End Patch",
+               "tool_response": {"exit_code": 0, "output": "ledger edit completed"}}
+        sources = []
+        with self.r.transaction():
+            if failed_step:
+                payload = {"tool_name": "Bash", "tool_input": {"command": "ledger-check"},
+                           "tool_response": {"exit_code": 1, "output": "initial check failed"}}
+                failed, _ = self.r._event(self.p, "writer", "PostToolUse", payload, outcome="failed")
+                self.r._work_capture_event(self.p, failed["id"], self.workspace, raw=payload)
+                sources.append(self.r.work_source_snapshot(self.p, failed["id"]))
+            event, _ = self.r._event(self.p, "writer", "PostToolUse", raw, outcome="succeeded")
+            self.r._work_capture_event(self.p, event["id"], self.workspace, raw=raw)
+            sources.append(self.r.work_source_snapshot(self.p, event["id"]))
+        source = self.r.record_work_summary(self.p, "old-review", {
+            "title": "Ledger review", "summary": "Edited three ledger files."}, sources, "writer")
+        self.r.work_record_exposure(self.p, self.conversation, [self.item(source)], method="mcp",
+                                    task_state=self.task, workspace=self.workspace)
+        return dict(source, event=event)
 
     def context(self, seconds=0, path=None, query="geometry", tool_only=True, **options):
         raw = {"tool_name": "Read", "tool_input": {"file_path": path}} if path else None
@@ -169,6 +192,71 @@ class WorkNoticeFocusTests(unittest.TestCase):
         cards = {card["memory_id"]: card for card in self.context(path="gamma.py")}
         self.assertTrue(cards[source["memory_id"]]["source_changed"])
         self.assertTrue(cards[unavailable["memory_id"]]["source_files_unverified"])
+
+    def test_pathless_summary_warning_waits_for_relevant_work_after_task_switch(self):
+        source = self.old_summary()
+        baseline = self.exposure(source)
+        (self.workspace / "alpha.py").unlink()
+        warning, = self.context()
+        self.assertTrue(warning["source_files_unverified"])
+        self.assertNotIn("files", warning)
+        self.assertEqual(self.context(1, compact=True), [warning])
+        self.new_task()
+        self.assertEqual(self.context(2, path="unrelated.py"), [])
+        self.assertEqual(self.context(3, query="继续推进", tool_only=False), [])
+        self.assertEqual(self.context(4, compact=True), [])
+        self.assertEqual(self.exposure(source), baseline)
+        self.assertEqual(self.context(5, path="alpha.py"), [warning])
+        self.new_task()
+        self.assertEqual(self.context(6, query="Check alpha.py.", tool_only=False), [warning])
+
+    def test_summary_uncertainty_rechecks_new_risks_and_never_acknowledges_hidden_files(self):
+        source = self.old_summary()
+        baseline = self.exposure(source)
+        (self.workspace / "alpha.py").unlink()
+        self.r.config["work_memory"]["max_context_chars"] = 128
+        self.assertEqual(self.context(), [])
+        self.new_task()
+        self.r.config["work_memory"]["max_context_chars"] = 420
+        warning, = self.context(1)
+        self.new_task()
+        self.assertEqual(self.context(2), [])
+        (self.workspace / "beta.py").unlink()
+        self.assertEqual(self.context(3), [warning])
+        self.assertEqual(self.exposure(source), baseline)
+        self.new_task()
+        self.assertEqual(self.context(4), [])
+        self.r.db.execute("UPDATE events SET payload=? WHERE id=?",
+            (encode({"tool_response": "revised source"}), source["event"]["id"]))
+        self.assertTrue(self.context(5)[0]["source_changed"])
+
+    def test_expanding_a_pathless_warning_does_not_restart_its_automatic_cycle(self):
+        from agent_learning.mcp import Server
+        source = self.old_summary()
+        (self.workspace / "alpha.py").unlink()
+        warning, = self.context()
+        self.assertNotIn("files", warning)
+        server = Server(self.r, self.p, workspace=self.workspace)
+        result = server.call("work_memory_read", {
+            "memory_id": source["memory_id"], "context_handle": self.handle})
+        self.assertEqual(result["memory_id"], source["memory_id"])
+        self.new_task()
+        self.assertEqual(self.context(1, path="geometry.py"), [])
+        targeted, = self.context(2, path="alpha.py")
+        self.assertEqual(targeted["memory_id"], warning["memory_id"])
+        self.assertTrue(targeted["source_files_unverified"])
+        self.assertTrue(targeted["read_required"])
+
+    def test_restoration_allows_a_fresh_warning_even_when_summary_has_an_old_failure(self):
+        self.old_summary(failed_step=True)
+        (self.workspace / "alpha.py").unlink()
+        warning, = self.context()
+        self.new_task()
+        self.assertEqual(self.context(1), [])
+        self.restore("alpha.py")
+        self.assertEqual(self.context(2), [])
+        (self.workspace / "alpha.py").unlink()
+        self.assertEqual(self.context(3), [warning])
 
 
 if __name__ == "__main__":

@@ -74,19 +74,31 @@ def _install_pending_triggers(db):
 
 
 def _issues(runtime, project, row):
+    body, issues = inspect_active(runtime.db, project, row)
+    title = body.get('title', '')
+    return title[:160] if isinstance(title, str) else '', issues
+
+
+def inspect_active(db, project, row, *, offline=False):
+    """Read one active revision. The offline audit also checks withdrawn evidence.
+
+    Keep incremental rule v2 and its cached findings unchanged. Only the explicit
+    audit pays the cost of checking feedback ancestors and derived events.
+    """
     from .runtime import CATEGORIES, KNOWLEDGE_KINDS, VALIDATION_LEVELS
+    from .review_evidence import available_event_sql
     from .source_caveats import summarize_sources
-    db, issues = runtime.db, []
+    issues = []
     if row['body'] is None:
-        return '', ['knowledge_record_missing']
+        return {}, ['knowledge_record_missing']
     if len(row['body']) > MAX_BODY:
-        return '', ['body_check_partial']
+        return {}, ['body_check_partial']
     try:
         body = json.loads(row['body'])
     except (ValueError, TypeError, RecursionError, OverflowError):
-        return '', ['body_invalid']
+        return {}, ['body_invalid']
     if not isinstance(body, dict):
-        return '', ['body_invalid']
+        return {}, ['body_invalid']
     if not isinstance(body.get('category'), str) or body['category'] not in CATEGORIES:
         issues.append('category_missing_or_invalid')
     elif body['category'] == 'unknown':
@@ -98,13 +110,13 @@ def _issues(runtime, project, row):
     for field in ('applicability', 'limitations'):
         if not isinstance(body.get(field), str) or not body[field].strip():
             issues.append(field + '_unspecified')
-    duplicate = db.execute(
+    # Offline groups are recomputed from current bodies by the report.
+    if not offline and db.execute(
         'SELECT 1 FROM knowledge_fingerprints f JOIN knowledge_fingerprints d '
         'ON d.project=f.project AND d.fingerprint=f.fingerprint AND d.id!=f.id '
         'JOIN active a ON a.project=d.project AND a.id=d.id AND a.revision=d.revision '
         'WHERE f.project=? AND f.id=? AND f.revision=? LIMIT 1',
-        (project, row['id'], row['revision'])).fetchone()
-    if duplicate:
+        (project, row['id'], row['revision'])).fetchone():
         issues.append('exact_duplicate')
     if db.execute("SELECT 1 FROM knowledge_feedback WHERE project=? AND knowledge_id=? AND revision=? "
                   "AND kind='counterexample' AND disposition='unresolved' LIMIT 1",
@@ -118,6 +130,7 @@ def _issues(runtime, project, row):
         # A legacy fallback is not evidence that provenance is intact.
         issues.append('sources_missing')
     checked_sources, remaining = [], MAX_REFS
+    available = available_event_sql('e') if offline else '1'
     if len(sources) > MAX_SOURCES:
         issues.append('source_check_partial')
     for source in sources[:MAX_SOURCES]:
@@ -143,7 +156,7 @@ def _issues(runtime, project, row):
         for ref in dict.fromkeys(refs[:remaining]):
             remaining -= 1
             event = db.execute(
-                'SELECT e.type,e.outcome,e.rowid AS sequence,o.conflict,o.decision '
+                f'SELECT e.type,e.outcome,e.rowid AS sequence,o.conflict,o.decision,{available} AS available '
                 'FROM events e LEFT JOIN operations o ON o.project=e.project AND o.id=e.operation '
                 'WHERE e.project=? AND e.id=? AND EXISTS('
                 'SELECT 1 FROM problem_events p WHERE p.problem=? AND p.event=e.id)',
@@ -152,7 +165,8 @@ def _issues(runtime, project, row):
                 issues.append('source_missing')
                 complete_source = False
                 continue
-            health = ('conflicted' if event['conflict'] or event['outcome'] == 'conflict' else
+            health = ('unavailable' if not event['available'] else
+                      'conflicted' if event['conflict'] or event['outcome'] == 'conflict' else
                       'denied' if event['decision'] == 'denied' or event['outcome'] == 'denied' else 'valid')
             if health != 'valid':
                 issues.append('source_' + health)
@@ -165,8 +179,11 @@ def _issues(runtime, project, row):
             issues.append('source_observed_failure_recovery_unknown')
     if summarize_sources(checked_sources)['unresolved_source_count']:
         issues.append('unresolved_source_failure')
-    title = body.get('title', '')
-    return title[:160] if isinstance(title, str) else '', sorted(set(issues))
+    if (offline and body.get('validation_level') == 'tool_success'
+            and 'source_check_partial' not in issues
+            and not any(event['current_tool_success'] for source in checked_sources for event in source['evidence'])):
+        issues.append('source_tool_success_missing')
+    return body, sorted(set(issues))
 
 
 def _has_pending(db, project):

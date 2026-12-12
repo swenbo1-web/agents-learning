@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 
 
 NATIVE_HOSTS = {"codex", "dsh"}
@@ -88,12 +89,35 @@ def _previous_delivery(runtime, project, conversation, key, *, current_epoch=Fal
         params).fetchone() is not None
 
 
-def stop_boundary(runtime, project, conversation, task, turn):
+def _dispatched_stop(runtime, project, conversation, task, turn, root, payload):
+    # A parent-to-parent dispatch can start without a prompt. It must never
+    # displace an open prompt, nor reuse a previous turn or a child receipt.
+    from .phase_dispatched import verify_delivery
+    from .public_observations import observed_public
+    if (runtime.host != "codex" or not task or task["status"] != "delivered"
+            or not observed_public("Stop", payload, require_complete=True)):
+        return False, None
+    try:
+        phase = runtime.db.execute("SELECT * FROM review_phases WHERE project=? AND host_scope=? "
+            "AND conversation=? AND task_id=? AND task_revision=? AND delivery_version=? "
+            "AND session_epoch=? AND governance_epoch=?", (project, runtime._session_scope(), conversation,
+            task["id"], task["revision"], task["write_version"], runtime.session_epoch(), runtime.host_epoch())).fetchone()
+        pre = verify_delivery(runtime.db, phase, turn, root=root) if phase else None
+    except (sqlite3.Error, ValueError, TypeError, RecursionError):
+        # Preserve the native event without attaching it to any task if the
+        # optional identity check cannot complete.
+        return False, None
+    return (True, (phase["id"], pre)) if pre else (False, None)
+
+
+def stop_boundary(runtime, project, conversation, task, turn, *, payload=None):
     """Return whether this Stop belongs at the current boundary and any pin to close."""
     from .phase_review import scope
     if runtime.host not in NATIVE_HOSTS or scope(runtime, project) is None:
         return True, None
     root, seen = _root(runtime, project, conversation), _key(turn)
+    if seen and root and root["turn_key"] and root["closed"] and root["turn_key"] != seen:
+        return _dispatched_stop(runtime, project, conversation, task, turn, root, payload)
     if root and root["turn_key"] and (root["turn_key"] != seen or root["closed"]):
         return False, None
     if not task or task["status"] != "delivered":
@@ -114,6 +138,13 @@ def stop_boundary(runtime, project, conversation, task, turn):
 
 
 def observe_stop(runtime, project, conversation, event_id, turn, phase_id):
+    if isinstance(phase_id, tuple):
+        # Pin only after the native Stop has been inserted as fresh. Leave
+        # the real last prompt untouched and mark this non-prompt witness.
+        identity, pre = phase_id
+        runtime.db.execute("INSERT INTO phase_delivery_turns(phase_id,prompt_event,turn_key,stop_event) VALUES(?,?,?,?)",
+                           (identity, "task_update:" + pre, _key(turn), event_id))
+        return
     runtime.db.execute("UPDATE phase_delivery_turns SET stop_event=? WHERE phase_id=? AND stop_event IS NULL",
                        (event_id, phase_id))
     runtime.db.execute("UPDATE phase_root_turns SET closed=1 WHERE project=? AND host_scope=? AND conversation=? "

@@ -591,11 +591,12 @@ def _same_exposure_task(previous_key, task_state):
     return isinstance(previous, dict) and _exposure_task_key(previous) == _exposure_task_key(task_state)
 
 
-def _unrelated_prior_write(row, item, task_id, focus_paths, query):
-    """Defer passive drift of an unconfirmed write last auto-shown to another task."""
+def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_summary=False):
+    """Keep passive file changes pending for a task that actually uses the source."""
     from .work_notice_delivery import file_notice
-    if (not task_id or row["task_id"] == task_id or row["shown_method"] != "hook"
-            or item.get("type") != "file_change" or item.get("state") != "unknown"
+    if not task_id or row["task_id"] == task_id or row["shown_method"] != "hook":
+        return False
+    if not repeated_summary and (item.get("type") != "file_change" or item.get("state") != "unknown"
             or item.get("validation_level") != "tool_observed" or not file_notice(item)
             or not item.get("file_observation", {}).get("complete")
             or set(item["_changed_file_paths"]) != set(item["_metadata_changed_file_paths"])):
@@ -1504,7 +1505,9 @@ class WorkMemoryMixin:
                 self.db.execute("INSERT INTO work_exposures(project,conversation,agent,memory_id,revision,source_version,context_epoch,task_key,delivery,method,created,file_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project,conversation,agent,memory_id) DO UPDATE SET revision=excluded.revision,source_version=excluded.source_version,context_epoch=excluded.context_epoch,task_key=excluded.task_key,delivery=excluded.delivery,method=excluded.method,created=excluded.created,file_state=COALESCE(excluded.file_state,work_exposures.file_state)",
                     (project, conversation, agent_id or "", item["memory_id"], item["revision"], item["source_version"],
                      context_epoch, _exposure_task_key(task_state), delivery, method, now, file_state))
-                token = item.get("_uncertainty_token") or (schedule["uncertainty_token"] if schedule else None)
+                prior = schedule["uncertainty_token"] if schedule else None
+                # A new display or explicit read supersedes a pathless summary reminder.
+                token = item.get("_uncertainty_token") or (None if str(prior).startswith("summary:") else prior)
                 self.db.execute("INSERT INTO work_file_check_schedule(project,conversation,agent,memory_id,primary_checkout,file_states,uncertainty_token) "
                     "VALUES(?,?,?,?,?,?,?) ON CONFLICT(project,conversation,agent,memory_id) DO UPDATE SET "
                     "primary_checkout=excluded.primary_checkout,file_states=excluded.file_states,uncertainty_token=excluded.uncertainty_token",
@@ -1658,8 +1661,9 @@ class WorkMemoryMixin:
                     finally:
                         self.db.execute("RELEASE work_file_check_rotation")
                 mark_file_transition(item, old_files)
+                prior = stored.get("uncertainty_token")
                 if _notice_gate is not None and item.get("file_observation", {}).get("complete"):
-                    _notice_gate.resolve_unverified_update(row["id"])
+                    _notice_gate.resolve_unverified_update(row["id"], prior)
                 if item.get("file_observation", {}).get("reason") == "file_identity_unavailable":
                     covered = {key[65:] if stored.get("primary_checkout") and key.startswith(stored["primary_checkout"] + ":")
                                else key for key in states}
@@ -1678,7 +1682,10 @@ class WorkMemoryMixin:
                         continue
                     if _notice_gate is not None and _notice_gate.deferred(item):
                         continue  # Deferred ordinary notices cannot occupy a risk update's slot.
-                    if _unrelated_prior_write(row, item, focus_id, _focus_paths, focus_query):
+                    repeated = (focus_id and str(prior).startswith("summary:")
+                                and prior == _notice_gate.summary_uncertainty_token(item))
+                    if _unrelated_prior_notice(row, item, focus_id, _focus_paths, focus_query,
+                                               repeated_summary=repeated):
                         # The original baseline remains pending. Independent
                         # query/file recall can still select this source.
                         continue

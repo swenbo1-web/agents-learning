@@ -1325,6 +1325,23 @@ python -B scripts/learning.py rebuild-index
 
 `doctor` 检查数据库与发布/来源/索引关系，返回异常计数；`backup` 使用 SQLite 在线备份，目标必须是新文件；`rebuild-index` 在写事务内从有效正文重建投影并清缓存。索引可重建，正文、历史、回执和来源属于权威数据，重建索引不能修复缺失的原始证据。打开旧数据库前可先用原运行端做在线备份；本插件不自动覆盖数据库或执行备份还原。
 
+**知识库里哪些数据值得复核？** 在仓库根目录执行下面的只读命令。自定义知识目录请沿用安装时的 `--home` 或 `ALP_HOME`。报告不调用模型、不补写索引、不改知识。
+
+```powershell
+$report = python -B scripts/learning.py quality-report --all-projects | ConvertFrom-Json
+$report.page_summary | ConvertTo-Json -Depth 5
+python -B scripts/learning.py --workspace "D:\Projects\your-project" quality-report
+```
+
+每页最多 50 个登记项目，按项目 ID 隔离。若返回 `next_after`，用 `quality-report --all-projects --after 上一页的值` 继续。不同项目分别取只读快照。单项受限会标记为 `partial` 或 `unavailable`。事件字节只统计已保存的载荷，不等于可回收的磁盘空间。
+
+- 先查 `formal.examples` 中的来源变化、证据失效、未解决反例。候选的来源版本和引用证据分别看 `candidates.problem_examples`、`candidates.evidence_examples`，`candidates.with_findings` 按候选 ID 去重。反馈引用、操作冲突和未恢复的失败分别列出。用 `--examples 100` 可把每类示例从默认 5 条提高到 100 条。
+- 每项目按 ID 检查前 512 条现行正式知识和 256 条工作历史，核对所有待审候选的来源版本及最近 512 条的引用证据。加 `--deep-work` 可将工作历史上限提高到每项目 2 万条，保留查询时限。先看 `truncated` 和实际检查数量。工作历史查询超时会保留已查完的结果。按 ID 核对原始依据和适用范围，同正文异标题仅供人工比对。
+- 再查 `context.repeat_examples`。最近 30 天每项目最多抽取 512 次仍保留的输出，统计同一持久上下文内相同版本与卡片文字的重复。压缩后恢复、跨任务与临时上下文分别处理。相同文字可能对应不同文件状态。仅来源陈述、仅适用于历史阶段和未报告采用，都不能单独作为删除理由。
+- `awaiting_stop` 单列当前和历史周期。Codex 跨对话派发可能缺少用户提示事件。只有能核对主代理同轮、同一次任务交付操作的前后回执、任务版本变化和完整 Stop 时，才会补充交付关联。复用旧子代理不会变更原派发归属，`session_context` 在父任务已变更时提示重新派发。
+
+**历史阶段恢复**。用 `python -B scripts/learning.py --workspace "D:\Projects\your-project" phase-recovery-plan` 只读预览当前周期最近 32 个待封存阶段。可加 `--conversation 原生对话ID` 或 `--phase-id 阶段ID`。仅当 `eligible=true` 且决定恢复这一个阶段时，在同一工作区使用 `phase-recovery-apply --phase-id 阶段ID --plan-id 预览编号 --confirm`。命令重新核验、补齐原 Stop 的任务归属并封存，保留原文和时间。后续自动调度可能按现有设置消耗模型额度。
+
 查看已登记项目的存储报告和清理预览时，传入工作区绝对路径。自定义知识目录沿用安装时的 `--home` 或 `ALP_HOME`。
 
 ```powershell
@@ -1682,6 +1699,8 @@ python scripts/learning.py --workspace "D:\Projects\my-project" scheduler-run --
 | `knowledge-releases`、`knowledge-release`、`knowledge-release-rollback` | 查询知识清单、差异与安全回退 |
 | `doctor`、`backup`、`rebuild-index` | 按需存储检查、在线备份和派生索引重建 |
 | `storage-status`、`storage-cleanup-plan` | 指定项目的只读占用报告、参数重复抽样和文件诊断清理预览 |
+| `quality-report` | 只读核对单个项目或当前数据库登记项目的知识、来源、展示、重复提醒与待封存情况 |
+| `phase-recovery-plan`、`phase-recovery-apply` | 预览 Codex 未关联的交付回执，按确认的单条计划补齐归属 |
 | `storage-refresh`、`storage-compact-copy` | 分批补齐派生事件计数，对离线快照测量压紧收益和核对记录 |
 | `storage-cleanup-apply`、`storage-cleanup-restore` | 按预览归档并清理一批文件诊断，或恢复原记录 |
 | `storage-project-*`、`storage-backup-unpack` | 校验、恢复项目证据或压缩整库快照，手动加密和上传项目归档 |

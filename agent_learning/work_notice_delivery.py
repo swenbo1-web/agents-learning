@@ -282,6 +282,7 @@ class FileNoticeGate:
         self._index_scope_computed, self._index_scope_value = False, None
         self._unverified_update_keys = None
         self._resolved_unverified_updates = []
+        self._resolved_summary_warnings = []
 
     def _index_scope(self):
         """File-index frequency is not proof of persistent model coverage."""
@@ -433,6 +434,24 @@ class FileNoticeGate:
             return None
         return "unverified:" + digest([card, item["revision"], item["source_version"], facts])
 
+    def summary_uncertainty_token(self, item):
+        """Identify a passive recheck, never acknowledge hidden paths or the summary text."""
+        observation = item.get("file_observation") or {}
+        if (self.delivery != "persistent" or self.r.host != "codex" or self.agent or not self.observer_checkout
+                or item.get("type") != "work_summary" or item.get("state") != "model_reported"
+                or item.get("validation_level") != "model_reported" or item.get("source_changed")
+                or item.get("_pending_source_risk") or item.get("candidate_reference_risk")
+                or item.get("published_knowledge_risk") or item.get("pending_counterexample_count")
+                or observation.get("reason") != "file_state_unverified"
+                or observation.get("total_count") != len(item.get("file_state") or {})
+                or not item.get("_unverified_file_paths")
+                or item["_unverified_file_paths"] != item.get("_changed_file_paths")):
+            return None
+        from .runtime import digest
+        return "summary:" + digest([self.observer_checkout, self.r.host_instance,
+            self.r.session_epoch(), self.r.host_epoch(), item["memory_id"], item["revision"],
+            item["source_version"], item["_unverified_file_paths"], item["file_state"]])
+
     @classmethod
     def compact_ephemeral_unverified_warning(cls, item, card):
         """Keep a standalone recheck in ephemeral input, with one copy of its instruction."""
@@ -459,6 +478,11 @@ class FileNoticeGate:
                 return None
             prefix = "file-update:" + digest(item["memory_id"]) + ":"
             version = self._update_key(item, card) or self._unverified_update_key(item, card)
+            if version and version.startswith("unverified:") and not card.get("files"):
+                # Persisted only with the exposure of a fully delivered pathless warning.
+                token = self.summary_uncertainty_token(item)
+                if token:
+                    item["_uncertainty_token"] = token
             return scope, prefix, prefix + version if version is not None else None
         except (sqlite3.Error, ValueError, TypeError, KeyError):
             return None
@@ -483,10 +507,12 @@ class FileNoticeGate:
         except sqlite3.Error:
             pass  # Optional cache failure keeps normal warnings available.
 
-    def resolve_unverified_update(self, memory_id):
+    def resolve_unverified_update(self, memory_id, prior=None):
         """Queue the receipt resolved by a complete fresh observation."""
         if self.delivery != "persistent" or not self.observer_checkout:
             return
+        if str(prior).startswith("summary:"):
+            self._resolved_summary_warnings.append((self.project, self.conversation, self.agent, memory_id, prior))
         from .runtime import digest
         try:
             scope = self._index_scope()
@@ -504,13 +530,16 @@ class FileNoticeGate:
             pass
 
     def record_resolved_updates(self):
-        if not self._resolved_unverified_updates:
+        if not self._resolved_unverified_updates and not self._resolved_summary_warnings:
             return
         try:
             # Recall uses a read snapshot. Apply resolution in the checked
             # delivery transaction, preserving receipts written since recall.
             self.r.db.executemany("DELETE FROM work_notice_delivery WHERE project=? AND scope=? AND path_key=? AND created=?",
                                   self._resolved_unverified_updates)
+            self.r.db.executemany("UPDATE work_file_check_schedule SET uncertainty_token=NULL WHERE project=? "
+                                  "AND conversation=? AND agent=? AND memory_id=? AND uncertainty_token=?",
+                                  self._resolved_summary_warnings)
         except sqlite3.Error:
             pass
 

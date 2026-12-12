@@ -79,6 +79,7 @@ Object.assign(strings,{
 phaseBoundarySample:['Delivery receipts: {n} sampled stages (limit {limit})','交付回执：抽样 {n} 个阶段（上限 {limit}）'],
 phaseBoundaryItem:['Stage {id} · task {task} · revision {revision} · delivery {delivery}','阶段 {id} · 任务 {task} · 修订 {revision} · 交付版本 {delivery}'],
 phaseBoundaryWaiting:['The current delivery is still waiting for its host Stop receipt.','当前交付仍等待宿主 Stop 回执。'],
+phaseBoundaryUnassigned:['A Stop arrived after delivery without a task link. Use phase-recovery-plan to check the original evidence.','交付后收到未关联任务的 Stop。可用 phase-recovery-plan 核对原始证据。'],
 phaseBoundaryMissing:['The task boundary has changed; the original matching Stop receipt was not found within the checked range.','任务边界已变化；已检查范围内未找到原交付对应的 Stop 回执。'],
 phaseBoundarySeal:['The matching Stop receipt exists; local sealing is pending.','已存在匹配 Stop 回执，等待本地封存。'],
 phaseBoundaryRetry:['The original receipt is retained; local sealing needs recovery.','原始回执已保留，本地封存待恢复。'],
@@ -107,7 +108,7 @@ function renderPhaseBoundary(root,diagnostic){
  if(!(diagnostic.sampled>0))return;
  const detail=document.createElement('details'),title=document.createElement('summary');
  title.textContent=t('phaseBoundarySample',{n:diagnostic.sampled,limit:diagnostic.sample_limit});detail.append(title);
- const reasons={awaiting_host_stop:'phaseBoundaryWaiting',missing_host_stop_after_boundary:'phaseBoundaryMissing',awaiting_local_seal:'phaseBoundarySeal',local_seal_retry:'phaseBoundaryRetry',historical_boundary:'phaseBoundaryHistorical',
+ const reasons={awaiting_host_stop:'phaseBoundaryWaiting',unassigned_stop:'phaseBoundaryUnassigned',missing_host_stop_after_boundary:'phaseBoundaryMissing',awaiting_local_seal:'phaseBoundarySeal',local_seal_retry:'phaseBoundaryRetry',historical_boundary:'phaseBoundaryHistorical',
   antigravity_stop_other_delivery:'phaseAgStopOtherDelivery',antigravity_stop_error:'phaseAgStopError',antigravity_stop_not_terminal:'phaseAgStopNonterminal',
   antigravity_stop_boundary_unverified:'phaseAgStopBoundary',antigravity_stop_public_missing:'phaseAgStopPublicMissing',
   antigravity_stop_public_partial:'phaseAgStopPublicPartial',antigravity_stop_metadata_unavailable:'phaseAgStopMetadata'};

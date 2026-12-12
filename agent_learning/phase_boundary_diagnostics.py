@@ -14,7 +14,7 @@ import sqlite3
 SAMPLE_LIMIT = 8
 EVENT_SCAN_LIMIT = 128
 _AG_UNKNOWN = "antigravity_stop_metadata_unavailable"
-_UNKNOWN = frozenset({"boundary_unverified", "stop_lookup_limited", _AG_UNKNOWN})
+_UNKNOWN = frozenset({"boundary_unverified", "stop_lookup_limited", "unassigned_stop", _AG_UNKNOWN})
 _AG_REASONS = {
     "native_error": "antigravity_stop_error",
     "not_terminal": "antigravity_stop_not_terminal",
@@ -48,6 +48,20 @@ def _matches_delivery(event, phase):
 def _matches_stop(event, phase):
     return (_matches_delivery(event, phase) and event["type"] == "Stop"
             and (phase["pinned_phase"] is None or phase["pinned_stop"] == event["id"]))
+
+
+def _unassigned_after(phase, events):
+    """A hint from the bounded metadata tail only. Don't infer proof or eligibility."""
+    for event in reversed(events):
+        if event["created"] < phase["created"] or event["agent"] is not None:
+            continue
+        if event["type"] in {"UserPromptSubmit", "SessionStart", "Interrupt"}:
+            break
+        if event["type"] == "TaskUpdate" and not _matches_delivery(event, phase):
+            break
+        if event["type"] == "Stop":
+            return event["source_available"] and event["task_id"] is None
+    return False
 
 
 def _antigravity_reason(events, phase):
@@ -185,6 +199,10 @@ def _diagnose(runtime, project, result):
         if any(_matches_stop(event, row) and (not antigravity or event["native_result"] == "complete")
                for event in events[:EVENT_SCAN_LIMIT]):
             item.update(reason="awaiting_local_seal", stop_observed=True)
+        elif (runtime.host == "codex" and row["pinned_phase"] is None
+              and (len(events) <= EVENT_SCAN_LIMIT or events[-1]["created"] < row["created"])
+              and _unassigned_after(row, events[:EVENT_SCAN_LIMIT])):
+            item["reason"] = "unassigned_stop"
         elif len(events) > EVENT_SCAN_LIMIT:
             item["reason"] = "stop_lookup_limited"
         else:

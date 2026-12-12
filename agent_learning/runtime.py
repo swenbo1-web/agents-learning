@@ -1383,7 +1383,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             task = self.task(project, conversation)
             if root_stop:
                 from .phase_turns import stop_boundary
-                current_stop, stop_phase = stop_boundary(self, project, conversation, task, turn)
+                current_stop, stop_phase = stop_boundary(self, project, conversation, task, turn, payload=payload)
             if not agent_id and kind == "UserPromptSubmit":
                 from .phase_turns import prompt_boundary
                 current_prompt, prompt_origin = prompt_boundary(self, project, conversation, turn)

@@ -1,0 +1,201 @@
+"""Quality reporting runs on query-only connections to isolated synthetic data."""
+import json
+import sqlite3
+import time
+import unittest
+from unittest.mock import patch
+
+from agent_learning import quality_report
+from tests import test_knowledge_health as fixtures
+
+
+class ProjectQualityTests(unittest.TestCase):
+    def setUp(self):
+        self.f = fixtures.KnowledgeHealthTests()
+        self.f.setUp()
+        self.addCleanup(self.f.doCleanups)
+        self.db, self.p = self.f.r.db, self.f.p
+        self.db.execute("INSERT INTO projects(id) VALUES('other')")
+        self.reader = sqlite3.connect((self.f.home / "runtime.sqlite3").as_uri() + "?mode=ro", uri=True)
+        self.addCleanup(self.reader.close)
+        self.reader.execute("PRAGMA query_only=ON")
+        self.now = time.time()
+
+    def inspect(self):
+        before = self.reader.in_transaction
+        result = quality_report.project_quality(self.reader, self.p, now=self.now)
+        self.assertEqual(self.reader.in_transaction, before)
+        self.assertIsNone(self.reader.row_factory)
+        self.assertEqual(self.reader.total_changes, 0)
+        self.assertNotIn("PRIVATE_TEXT", json.dumps(result))
+        return result
+
+    def test_query_only_and_caller_snapshot_are_required_and_respected(self):
+        with self.assertRaises(ValueError):
+            quality_report.project_quality(self.db, self.p)
+        with self.assertRaises(ValueError):
+            quality_report.project_quality(self.reader, "unregistered")
+        self.reader.execute("BEGIN")
+        self.assertEqual(self.inspect()["formal"]["active"], 0)
+        self.f.publish()
+        self.assertEqual(self.inspect()["formal"]["active"], 0)
+        self.reader.rollback()
+        self.assertEqual(self.inspect()["formal"]["active"], 1)
+
+    def test_active_only_current_bodies_no_old_or_other_project_equality(self):
+        self.f.publish(project="other")
+        prior = self.f.publish()
+        keep = self.f.publish(replaces=prior, title="PRIVATE_TEXT")
+        revoked = self.f.publish()
+        self.f.r.revoke(self.p, revoked["knowledge_id"], revoked["revision"])
+        body = self.f.body(keep)
+        for identity, fields in (("copy", {}), ("different", {"limitations": "another constraint"})):
+            self.db.execute("INSERT INTO knowledge VALUES(?,?,1,?,?)",
+                            (self.p, identity, json.dumps({**body, **fields}), self.now))
+            self.db.execute("INSERT INTO active VALUES(?,?,1)", (self.p, identity))
+        result = self.inspect()["formal"]
+        self.assertEqual((result["total_ids"], result["active"], result["revoked"], result["revisions"]),
+                         (4, 3, 1, 5))
+        self.assertEqual(result["validation_levels"], {"reported": 3})
+        self.assertEqual((result["exact_groups"], result["exact_extra_items"]), (1, 1))
+        self.assertEqual({row["knowledge_id"] for row in result["duplicate_examples"][0]},
+                         {"copy", keep["knowledge_id"]})
+        self.assertEqual(result["issue_counts"]["sources_missing"], 2)
+        self.assertEqual(result["issue_counts"]["exact_duplicate"], 2)
+        self.assertEqual(result["same_content_groups"], 0)
+        self.assertEqual(result["cached_health"]["state"], "not_started")
+        with patch.object(quality_report, "FORMAL_LIMIT", 1):
+            small = self.inspect()["formal"]
+            self.assertTrue(small["truncated"])
+            self.assertEqual(small["checked"], 1)
+
+    def test_shared_text_with_different_titles_is_only_a_lead(self):
+        first = self.f.publish(title="PRIVATE_TEXT A", content="One useful reference " + "x" * 11)
+        second = self.f.publish(title="PRIVATE_TEXT B", content="One\n   useful reference " + "x" * 11)
+        self.f.publish(content="a" * 31)
+        self.f.publish(content="a" * 31)
+        body = self.f.body(first)
+        body["applicability"] = "This experiment only"
+        self.f.replace_body(first, body)
+        result = self.inspect()["formal"]
+        self.assertEqual(result["with_findings"], 0)
+        self.assertEqual(result["historical_scope"], 1)
+        self.assertEqual(result["historical_examples"][0]["knowledge_id"], first["knowledge_id"])
+        self.assertEqual(result["same_content_groups"], 1)
+        self.assertEqual({item["knowledge_id"] for item in result["same_content_examples"][0]},
+                         {first["knowledge_id"], second["knowledge_id"]})
+        self.assertEqual(result["exact_groups"], 0)
+
+    def test_withdrawn_source_and_recovery_are_checked_even_when_cache_is_old(self):
+        record, events = self.f.source(("failed", "succeeded"))
+        self.f.finish()
+        self.assertEqual(self.inspect()["formal"]["with_findings"], 0)
+        self.db.execute("UPDATE events SET outcome='invalidated' WHERE id=?", (events[-1]["id"],))
+        before = self.f.authority()
+        result = self.inspect()["formal"]
+        self.assertEqual(result["issue_counts"]["source_unavailable"], 1)
+        self.assertEqual(result["examples"][0]["knowledge_id"], record["knowledge_id"])
+        self.assertEqual(self.f.authority(), before)
+
+    def test_claimed_tool_success_must_have_current_support(self):
+        record, events = self.f.source(("succeeded",))
+        self.f.replace_body(record, {**self.f.body(record), "validation_level": "tool_success"})
+        self.assertEqual(self.inspect()["formal"]["with_findings"], 0)
+        self.db.execute("UPDATE events SET outcome='call_completed' WHERE id=?", (events[0]["id"],))
+        self.assertEqual(self.inspect()["formal"]["issue_counts"], {"source_tool_success_missing": 1})
+
+    def test_pending_sources_and_work_are_separate_from_published(self):
+        _, events = self.f.source(("succeeded",))
+        event_id = events[0]["id"]
+        self.db.execute("UPDATE events SET outcome='invalidated' WHERE id=?", (event_id,))
+        self.db.execute("INSERT INTO candidates VALUES('held',?,'missing',1,'{}','deferred',?)", (self.p, self.now))
+        self.db.execute("INSERT INTO candidates SELECT 'new',project,problem,problem_revision+1,body,"
+                        "'candidate',created FROM candidates WHERE status='published' LIMIT 1")
+        self.db.execute("INSERT INTO work_memories VALUES(?,?,NULL,1,'{}','hash','ws','c',NULL,NULL,NULL,?)",
+                        (self.p, "summary", self.now))
+        self.db.execute("INSERT INTO work_memory_sources VALUES(?,? ,?,'hash','1')", (self.p, "summary", event_id))
+        result = self.inspect()
+        candidates = result["candidates"]
+        self.assertEqual(candidates["pending"], 2)
+        self.assertEqual(candidates["pending_problem_missing"], 1)
+        self.assertEqual(candidates["pending_problem_changed"], 1)
+        self.assertEqual(candidates["evidence_issues"]["source_invalidated"], 1)
+        self.assertEqual(candidates["with_findings"], 2)
+        self.assertEqual({item["candidate_id"] for item in candidates["problem_examples"]}, {"new", "held"})
+        self.assertEqual(result["work"]["issue_counts"]["source_unavailable"], 1)
+        self.assertEqual(result["work"]["examples"][0]["memory_id"], "summary")
+
+    def test_candidate_checks_separate_recovery_unresolved_feedback_and_conflict(self):
+        _, events = self.f.source(("failed", "succeeded"))
+        self.db.execute("UPDATE candidates SET status='candidate'")
+        self.assertEqual(self.inspect()["candidates"]["with_findings"], 0)
+        self.db.execute("UPDATE events SET outcome='failed' WHERE id=?", (events[-1]["id"],))
+        self.assertEqual(self.inspect()["candidates"]["evidence_issues"], {"source_unresolved_failure": 1})
+        self.db.execute("UPDATE events SET outcome='succeeded' WHERE id=?", (events[-1]["id"],))
+        self.db.execute("UPDATE problem_events SET role='feedback' WHERE event=?", (events[0]["id"],))
+        result = self.inspect()["candidates"]
+        self.assertEqual(result["evidence_issues"], {"source_feedback_requires_review": 1})
+        self.db.execute("UPDATE events SET outcome='conflict' WHERE id=?", (events[0]["id"],))
+        result = self.inspect()["candidates"]
+        self.assertEqual(result["evidence_issues"], {"source_operation_conflict": 1})
+        with patch.object(quality_report, "CANDIDATE_LIMIT", 0):
+            partial = self.inspect()["candidates"]
+            self.assertTrue(partial["truncated"])
+            self.assertEqual(partial["evidence_checked"], 0)
+
+    def test_deep_work_limit_and_deadline_preserve_checked_rows(self):
+        self.db.executemany("INSERT INTO work_memories VALUES(?,?,NULL,1,'{}','hash','ws','c',NULL,NULL,NULL,?)",
+                            ((self.p, f"w{i:04}", self.now) for i in range(257)))
+        normal = self.inspect()["work"]
+        self.assertEqual((normal["checked"], normal["truncated"], normal["deadline_reached"]), (256, True, False))
+        deep = quality_report.project_quality(self.reader, self.p, now=self.now, deep_work=True)["work"]
+        self.assertEqual((deep["checked"], deep["truncated"], deep["with_findings"]), (257, False, 257))
+        self.assertEqual(len(deep["examples"]), 5)
+        detailed = quality_report.project_quality(self.reader, self.p, examples=75)["work"]
+        self.assertEqual(len(detailed["examples"]), 75)
+        self.assertEqual(detailed["issue_counts"], normal["issue_counts"])
+        with patch("agent_learning.quality_report.time.monotonic", side_effect=[1, 2, 3]):
+            timed = quality_report.project_quality(self.reader, self.p, deep_work=True, deadline=3)["work"]
+        self.assertTrue(timed["deadline_reached"])
+        self.assertTrue(timed["truncated"])
+        self.assertEqual(timed["checked"], 2)
+        self.assertEqual(timed["issue_counts"], {"source_links_missing": 2})
+        self.assertEqual(self.reader.total_changes, 0)
+
+    def observation(self, number, scope, *, project=None, delivery="persistent", age=0, raw=None):
+        if raw is None:
+            raw = json.dumps([{"kind": "file_update", "item_id": "m", "digest": "same", "chars": 110,
+                               "revision": 1}])
+        self.db.execute("INSERT INTO context_output_observations VALUES(?,?, 'c','','host',1,?,'task',1,'',"
+                        "1,?,130,'raw',?,?)", (str(number), project or self.p, scope, delivery, raw, self.now - age))
+
+    def test_only_exact_repeats_in_persistent_scope_and_recent_retained_rows(self):
+        self.observation(1, "a")
+        self.observation(2, "a")
+        self.observation(3, "b")
+        self.observation(4, "a", delivery="ephemeral")
+        self.observation(5, "a", project="other")
+        self.observation(6, "a", age=31 * 86400)
+        self.observation(7, "a", raw="[]")
+        self.observation(8, "a", raw="PRIVATE_TEXT")
+        self.observation(9, "a", raw="[null]")
+        result = self.inspect()["context"]
+        self.assertEqual(result["outputs"], 7)
+        self.assertEqual(result["malformed"], 2)
+        self.assertEqual(result["metadata_only"], 1)
+        self.assertEqual(result["cards_by_kind"], {"file_update": 4})
+        self.assertEqual(result["persistent_exact_repeats"], 1)
+        self.assertEqual(result["repeat_chars"], 110)
+        with patch.object(quality_report, "OUTPUT_LIMIT", 3):
+            result = self.inspect()["context"]
+            self.assertEqual(result["outputs"], 3)
+            self.assertTrue(result["truncated"])
+
+    def test_no_adoptions_is_not_evidence_of_bad_knowledge(self):
+        record = self.f.publish()
+        for i, project, age in ((1, self.p, 1), (2, "other", 1), (3, self.p, 31 * 86400)):
+            self.db.execute("INSERT INTO learning_exposures VALUES(?,?,'c','','t',1,1,1,'',1,?,1,'hook',?)",
+                            (str(i), project, record["knowledge_id"], self.now - age))
+        result = self.inspect()
+        self.assertEqual(result["usage"], {"task_exposures": {"hook": 1}, "reported_adoptions": 0})
+        self.assertEqual(result["formal"]["with_findings"], 0)

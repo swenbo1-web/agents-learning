@@ -1406,6 +1406,23 @@ These commands maintain the default data directory used in the quick install. If
 
 `doctor` checks the database and publication/source/index relationships and reports anomaly counts. `backup` uses SQLite online backup and requires a new destination file. `rebuild-index` reconstructs the projection from active content and clears the cache within a write transaction. The index can be rebuilt; content, history, receipts and sources are authoritative data, and index rebuilding cannot repair missing original evidence. Before opening an old database, use its original runtime for an online backup if needed. The plugin does not automatically overwrite databases or restore backups.
 
+**Check knowledge quality** with the same `--home` or `ALP_HOME` as your installation. These commands only read existing records. They make no model requests.
+
+```powershell
+$report = python -B scripts/learning.py quality-report --all-projects | ConvertFrom-Json
+$report.page_summary | ConvertTo-Json -Depth 5
+python -B scripts/learning.py --workspace "D:\Projects\your-project" quality-report
+```
+
+Inspect up to 50 registered projects per page, one snapshot per project. Pass `--after` with the returned `next_after` value to continue. Check `partial`, `unavailable`, and `truncated` before drawing conclusions. Event payload bytes do not measure reclaimable disk space.
+
+- Review `formal.examples` for source changes, withdrawn evidence and unresolved counterexamples. Check `candidates.problem_examples` for changed versions and `candidates.evidence_examples` for feedback, conflicts and unresolved failures. The count in `candidates.with_findings` includes each candidate once. Use `--examples 100` to increase the default of five examples per list.
+- Each project checks up to 512 active revisions and 256 work memories in ID order, source versions for all pending candidates, and citations for the 512 most recent ones. Use `--deep-work` to raise the work memory limit to 20,000 per project. The report keeps completed checks when the work memory deadline expires. Matching passages under different titles deserve comparison. A reported fact, historical scope, or missing adoption receipt alone cannot justify deletion.
+- `context.repeat_examples` uses the latest 512 retained outputs per project in the past 30 days. Only matching versions and text in the same persistent context count as repeats. Identical cards may still reflect a file change.
+- `awaiting_stop` separates current and historical epochs. For Codex handoffs without a new user prompt, the matching parent task update, both tool receipts, version transition and complete Stop must agree. Reusing a child preserves its original assignment. A stale assignment appears on explicit session inspection.
+
+**Recover one historical delivery** with `python -B scripts/learning.py --workspace "D:\Projects\your-project" phase-recovery-plan`. The read-only preview covers up to 32 recent waiting stages in the current epoch. Narrow it with `--conversation ID` or `--phase-id ID`. For one approved, eligible entry use `phase-recovery-apply --phase-id ID --plan-id PLAN --confirm` in the same workspace. This rechecks the proof, associates the original Stop and seals the stage. Subsequent scheduled review can consume model quota under your existing policy.
+
 Use an absolute workspace path to inspect a registered project. Retain the installation's `--home` or `ALP_HOME` value for a custom data directory.
 
 ```powershell
@@ -1725,6 +1742,8 @@ Use `python scripts/learning.py --help` for actual arguments. Global `--home` an
 | `knowledge-releases`, `knowledge-release`, `knowledge-release-rollback` | Query knowledge manifests, differences and safe rollback |
 | `doctor`, `backup`, `rebuild-index` | On-demand storage checks, online backup and derived index rebuilding |
 | `storage-status`, `storage-cleanup-plan` | Read-only project storage report, duplicate-input sample and file diagnostic cleanup preview |
+| `quality-report` | Read-only project or database-wide knowledge and usage diagnostics |
+| `phase-recovery-plan`, `phase-recovery-apply` | Preview unassigned Codex Stop receipts and repair one confirmed stage |
 | `storage-cleanup-apply`, `storage-cleanup-restore` | Archive and remove a previewed batch of file diagnostics, or restore its original rows |
 | `storage-project-*`, `storage-backup-unpack` | Verify and recover project evidence or shared snapshots, and explicitly encrypt and upload a project archive |
 | `semantic-status`, `semantic-refresh` | Inspect vector coverage and explicitly refresh or rebuild |

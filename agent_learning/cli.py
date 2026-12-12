@@ -243,6 +243,18 @@ def parser():
     rollback.add_argument("--request-id")
     rollback.add_argument("--reason", default="explicit release rollback")
     sub.add_parser("doctor", help="按需检查存储和索引一致性，不更改知识")
+    quality = sub.add_parser("quality-report", help="只读核对已登记项目的知识质量、展示、采用与阶段积压")
+    quality.add_argument("--all-projects", action="store_true", help="按项目 ID 分页汇总当前数据目录")
+    quality.add_argument("--after", help="从上一页 next_after 之后继续")
+    quality.add_argument("--examples", type=int, default=5, help="每类最多列出的记录数，0–100，默认 5")
+    quality.add_argument("--deep-work", action="store_true", help="每项目核对最多 20000 条工作历史来源，保留查询时限")
+    recovery = sub.add_parser("phase-recovery-plan", help="只读核对 Codex 跨对话派发未归属的交付回执")
+    recovery.add_argument("--conversation", help="仅核对指定原生对话 ID")
+    recovery.add_argument("--phase-id", help="仅核对一个阶段")
+    repair = sub.add_parser("phase-recovery-apply", help="按单条预览补齐交付关联并封存，后续可能按原策略审核")
+    repair.add_argument("--phase-id", required=True)
+    repair.add_argument("--plan-id", required=True)
+    repair.add_argument("--confirm", action="store_true")
     storage = sub.add_parser("storage-status", help="只读查看指定项目的 SQLite 占用和工具参数重复样本")
     storage.add_argument("--days", type=int, default=7, help="近期事件统计天数（1–90）")
     storage.add_argument("--tool-sample", type=int, default=800, help="最近工具结束事件抽样上限（0–2000，0为关闭）")
@@ -569,6 +581,16 @@ def main(argv=None):
     runtime = None
     project_installation = None
     try:
+        if args.command == "quality-report":
+            from .quality_inspection import inspect_quality
+            result = inspect_quality(args.home, args.workspace, all_projects=args.all_projects, deep_work=args.deep_work,
+                                     after=args.after, examples=args.examples, host=args.host, host_instance=args.host_instance)
+            print(encode(result))
+            return 0
+        if args.command in {"phase-recovery-plan", "phase-recovery-apply"}:
+            from .phase_repair import repair_command
+            print(encode(repair_command(args)))
+            return 0
         if args.command == "serve":
             if args.panel_discovery:
                 if (args.host != "codex" or args.role != "worker" or args.panel_installation

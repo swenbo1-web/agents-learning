@@ -39,6 +39,12 @@ class AssignmentMixin:
         result["assignment_id"] = result["id"]
         result["current"] = bool(current and (current["id"], current["revision"], current["execution_epoch"]) ==
                                  (result["task_id"], result["task_revision"], result["execution_epoch"]))
+        if (current and current["status"] == "active" and result["task_id"]
+                and (current["id"], current["revision"]) != (result["task_id"], result["task_revision"])):
+            # Visible on explicit session inspection only. Never move a child's
+            # evidence to the current parent or change its execution rights.
+            result["notice"] = "assignment_stale"
+            result["next_action"] = "dispatch_new_agent_for_current_parent_task"
         return result
 
     def hook_binding(self, project, conversation, agent_id):
