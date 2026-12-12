@@ -1,6 +1,7 @@
 """有界检索、实际展示台账和完整通知；资料不签发执行权限。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import re
 import sqlite3
@@ -20,6 +21,24 @@ class KnowledgeContextMixin:
         columns = "project,conversation,agent" if agent_id else "project,conversation"
         self.db.execute(f"INSERT OR IGNORE INTO {table}({columns}) VALUES({','.join('?' for _ in key)})", key)
         return table, where, key
+
+    @contextmanager
+    def _recall_snapshot(self, project, conversation, agent_id, *, reuse):
+        """Read a warm tool context without competing for SQLite's writer."""
+        if reuse:
+            table, where, key = self._context_state(project, conversation, agent_id)
+            self.db.execute("BEGIN")
+            try:
+                row = self.db.execute(f"SELECT * FROM {table} WHERE {where}", key).fetchone()
+                if row is not None:
+                    yield table, where, key, dict(row)
+                    return
+            finally:
+                self.db.rollback()
+        # Release a cold read snapshot before acquiring the writer. Never
+        # attempt a read-to-write promotion against a newer WAL snapshot.
+        with self.transaction():
+            yield None
 
     @staticmethod
     def _source_state(item):
@@ -257,7 +276,9 @@ class KnowledgeContextMixin:
         fault_since = _native_user_started if self.host == "antigravity" and delivery == "ephemeral" and not agent_id else None
         orphan_fault = None
         # 检索在写事务外进行；最终提交重新核身份、任务及上下文版本。
-        with self.transaction():
+        reuse = (self.host == "codex" and tool_only and context_handle is None
+                 and _phase_guard is None and _source_event_id is None)
+        with self._recall_snapshot(project, conversation, agent_id, reuse=reuse) as cached:
             epoch = self.assert_session_epoch(expected_epoch)
             if _phase_guard:
                 _phase_guard()
@@ -265,8 +286,11 @@ class KnowledgeContextMixin:
                 return ""
             if context_handle is not None:
                 self.access_context(project, context_handle, conversation, epoch)
-            table, where, key = self._ensure_context(project, conversation, agent_id)
-            initial = dict(self.db.execute(f"SELECT * FROM {table} WHERE {where}", key).fetchone())
+            if cached is None:
+                table, where, key = self._ensure_context(project, conversation, agent_id)
+                initial = dict(self.db.execute(f"SELECT * FROM {table} WHERE {where}", key).fetchone())
+            else:
+                table, where, key, initial = cached
             task = self._retrieval_task(project, conversation, agent_id, context_handle)
             task_state = self._work_task_state(project, conversation, agent_id, context_handle, task)
             manifest = dict(self.db.execute("SELECT generation,revocation_epoch,source_epoch FROM projects WHERE id=?", (project,)).fetchone())
@@ -833,6 +857,11 @@ class KnowledgeContextMixin:
                             # old capture drift cannot select or label this card.
                             changed_paths = set(work_item.get("_changed_file_paths", work_item["file_state"]))
                             files = [file for file in files if file_state_key(file, work_item.get("file_state")) in changed_paths]
+                            if len(work_item.get("_notice_members", ())) > 1:
+                                # Keep a real transition of the leading ID even if the
+                                # budget later drops every other member and path.
+                                leading = work_item["_notice_members"][0]["_changed_file_paths"]
+                                files.sort(key=lambda file: file_state_key(file, work_item["file_state"]) not in leading)
                         if files:
                             if any(file.get("version_unverified") is True for file in files if isinstance(file, dict)):
                                 card["source_files_unverified"] = True
@@ -883,7 +912,10 @@ class KnowledgeContextMixin:
                                 members = members[:-1]
                                 if not card["related_memories"]:
                                     card.pop("related_memories")
-                                work_item = dict(work_item, _notice_members=members)
+                                paths = {path for member in members for path in member["_changed_file_paths"]}
+                                work_item = dict(work_item, _notice_members=members, _changed_file_paths=sorted(paths))
+                                card["files"] = [file for file in card["files"]
+                                                 if file_state_key(file, work_item["file_state"]) in paths]
                                 note = "[工作历史] " + encode(card)
                                 cost = len(note) + 1 + prefix_cost
                             while len(card.get("files", [])) > 1 and cost > work_budget - work_used:
@@ -1014,5 +1046,5 @@ class KnowledgeContextMixin:
             output = "\n".join(lines)
         # Cache failures cannot roll back notification acknowledgements or
         # authoritative exposure bookkeeping for the complete rendered output.
-        dedup.flush(output=output)
+        dedup.flush(output=output, work_delivered=work_delivered)
         return output

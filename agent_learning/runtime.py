@@ -1303,13 +1303,14 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         prompt_origin = None
         staged_stop = None
         staged_seal = False
-        # A lost prompt leaves the previous turn closed and prevents the new
-        # delivery from matching its Stop. Wait only for the first writer at
-        # these boundaries, without replaying an event or delaying tool Hooks.
+        # Keep a transient competing writer from splitting a tool pair or losing
+        # a turn boundary. Wait only on the authoritative transaction, never
+        # replay the event or multiply this allowance across context writes.
         from .sqlite_policy import busy_timeout
         native_boundary = self.host == "codex" and not agent_id and kind in {"SessionStart", "UserPromptSubmit"}
+        native_tool = self.host == "codex" and kind in {"PreToolUse", "PostToolUse"}
         native_start = native_boundary and kind == "SessionStart"
-        initial_wait = busy_timeout(self.db, 3500) if native_boundary else contextlib.nullcontext()
+        initial_wait = busy_timeout(self.db, 3500) if native_boundary or native_tool else contextlib.nullcontext()
         with initial_wait, self.transaction():
             epoch = self.assert_session_epoch(expected_epoch)
             startup_epoch = self.host_epoch() if native_start else None
@@ -1631,8 +1632,21 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             return {"hookSpecificOutput": {"hookEventName": kind, "permissionDecision": "deny",
                     "permissionDecisionReason": "Agent Learning: 当前任务状态或执行范围不允许此调用：" + deny_reason}}
         if kind == "PreToolUse" and context_delivery:
-            text = self._context(project, conversation, agent_id=agent_id, expected_epoch=epoch, tool_only=True,
-                                 workspace=raw["cwd"], raw=raw)
+            try:
+                text = self._context(project, conversation, agent_id=agent_id, expected_epoch=epoch, tool_only=True,
+                                     workspace=raw["cwd"], raw=raw)
+            except sqlite3.OperationalError as exc:
+                from .sqlite_policy import is_busy_error
+                if not native_tool or not is_busy_error(exc):
+                    raise
+                # The event is durable. Do not replay it or expose a partial
+                # context. Preserve dispatch's fail-closed execution guard.
+                warning = ("Agent Learning [event_recorded] (PreToolUse/context/database_busy) "
+                           "调用前事件已保存，数据库繁忙，本次未返回知识上下文。")
+                if self.config["enforce_task_policy"]:
+                    return {"hookSpecificOutput": {"hookEventName": kind, "permissionDecision": "deny",
+                            "permissionDecisionReason": warning + "执行保护已阻止本次调用。"}}
+                return {"systemMessage": warning}
             if text:
                 return {"hookSpecificOutput": {"hookEventName": kind, "additionalContext":
                         text}}

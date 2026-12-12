@@ -281,8 +281,8 @@ class FileNoticeGate:
         self.scope, self.delivery = scope, delivery
         self.observer_checkout = checkout_key(workspace) if workspace else None
         self._index_scope_computed, self._index_scope_value = False, None
-        self._unverified_update_keys = None
-        self._resolved_unverified_updates = []
+        self._pathless_update_keys = None
+        self._resolved_pathless_updates = []
         self._resolved_summary_warnings = []
 
     def _index_scope(self):
@@ -345,29 +345,39 @@ class FileNoticeGate:
             pass
 
     @staticmethod
-    def _update_key(item, card):
+    def _stable_summary_failure(item, card):
+        # An unchanged failed step in a mixed summary can share a pathless
+        # recheck receipt. A newly reported failure always needs its own notice.
+        return (item.get("_source_risk_kind") == "source_failed"
+                and item.get("_same_exposed_source") is True and not item.get("_pending_source_risk")
+                and item.get("type") == "work_summary" and item.get("state") == "model_reported"
+                and not card.get("files") and not card.get("related_memories") and not card.get("summary"))
+
+    @classmethod
+    def _update_key(cls, item, card):
         """Identify a whole file-only notice and its current verified facts."""
         from .runtime import digest
         if (not item.get("file_state_changed")
                 or not visible_file_keys(card).issubset(item.get("file_state") or {})
                 or card.get("source_files_unverified")):
             return None
-        restored = ()
+        restored, changed = (), ()
         if not card.get("files"):
-            # Only a pure restoration reminder can be remembered without a
-            # path. It never acknowledges that file or covers its full card.
+            # A pathless reminder never acknowledges the file or its full card.
             restored = sorted(set(item.get("_restored_file_paths", ())))
-            if (not restored or restored != sorted(item.get("_changed_file_paths", ()))
+            changed = sorted(set(item.get("_metadata_changed_file_paths", ())))
+            if (not (restored or changed) or sorted(restored + changed) != sorted(item.get("_changed_file_paths", ()))
                     or item.get("_same_exposed_source") is not True or item.get("_unseen_file_paths")
                     or not item.get("file_observation", {}).get("complete") or item.get("_notice_members")
-                    or card.get("read_required") is not True or card.get("file_version_changed")
+                    or card.get("read_required") is not True or bool(card.get("file_version_changed")) != bool(changed)
                     or card.get("related_memories") or card.get("summary")):
                 return None
         identities = []
         for member in item.get("_notice_members", [item]):
             if (member.get("state") not in {"unknown", "reported", "model_reported", "succeeded", "call_completed"}
                     or member.get("completion", "complete") != "complete" or member.get("source_changed")
-                    or member.get("_source_risk_kind") in SOURCE_RISK_KINDS
+                    or (member.get("_source_risk_kind") in SOURCE_RISK_KINDS
+                        and not cls._stable_summary_failure(member, card))
                     or member.get("candidate_reference_risk") or member.get("published_knowledge_risk")
                     or member.get("pending_counterexample_count") or member.get("file_projection_incomplete")
                     or member.get("file_state_unverified") or not member.get("source_version")
@@ -389,42 +399,49 @@ class FileNoticeGate:
             # them. A new unshown fact must remain eligible for its own notice.
             identities.append((member["memory_id"], member["revision"], member["source_version"],
                                sorted(set(facts))))
+        if changed:
+            return "changed:" + digest([card, identities, changed, restored])
         if restored:
             return "restored:" + digest([card, identities, restored])
         return digest([card, identities])
 
-    @staticmethod
-    def _unverified_update_facts(item, card, *, persistent_receipt=False):
-        """Identify a pure uncertainty warning, independently of delivery policy."""
+    @classmethod
+    def _unverified_update_facts(cls, item, card, *, persistent_receipt=False):
+        """Bind a recheck to every affected file, including mixed transitions."""
         paths = item.get("_unverified_file_paths")
-        # A mixed summary may include an old failed step. Only an identical
-        # already-exposed source can share this pathless recheck receipt. This
-        # never acknowledges a hidden path or shortens ephemeral input.
-        stable_failure = (persistent_receipt and item.get("_source_risk_kind") == "source_failed"
-                          and item.get("_same_exposed_source") is True and not item.get("_pending_source_risk")
-                          and item.get("type") == "work_summary" and item.get("state") == "model_reported"
-                          and not card.get("files") and not card.get("related_memories") and not card.get("summary"))
+        stable_failure = persistent_receipt and cls._stable_summary_failure(item, card)
         if (not paths or not card.get("source_files_unverified") or card.get("read_required") is not True
                 or item.get("source_changed") or (item.get("_source_risk_kind") in SOURCE_RISK_KINDS and not stable_failure)
                 or item.get("candidate_reference_risk") or item.get("published_knowledge_risk")
                 or item.get("pending_counterexample_count") or item.get("file_projection_incomplete")
                 or item.get("completion", "complete") != "complete" or not item.get("source_version")
-                or set(paths) != set(item.get("_changed_file_paths", ()))
                 or visible_file_keys(card).intersection(paths)):
             return None
         states = item.get("file_state") or {}
+        transitions = set(item.get("_changed_file_paths", ()))
+        if set(paths) != transitions:
+            # Never shorten a mixed warning in ephemeral input. For a persistent
+            # pathless card require the full set of verified and unavailable facts.
+            observation = item.get("file_observation", {})
+            verified = set(item.get("_metadata_changed_file_paths", ())) | set(item.get("_restored_file_paths", ()))
+            if (not persistent_receipt or card.get("files") or item.get("_same_exposed_source") is not True
+                    or observation.get("reason") != "file_state_unverified"
+                    or (observation.get("total_count") != len(states) and not observation.get("_observed_version"))
+                    or verified.intersection(paths) or verified.union(paths) != transitions):
+                return None
         facts = {}
         for file in item.get("files", ()):
             if not isinstance(file, dict):
                 return None
             path = file_state_key(file, states)
-            if path in paths:
+            if path in transitions:
                 version = file.get("current_version")
                 status = version.get("status") if isinstance(version, dict) else None
-                if status not in {"outside_workspace", "unavailable"} or not file.get("checkout_key") or not states.get(path):
+                expected = {"outside_workspace", "unavailable"} if path in paths else {"stat_observed"}
+                if status not in expected or not file.get("checkout_key") or not states.get(path):
                     return None
                 facts[path] = [file["checkout_key"], states[path]]
-        return facts if set(facts) == set(paths) else None
+        return facts if set(facts) == transitions else None
 
     @classmethod
     def _unverified_update_key(cls, item, card):
@@ -479,6 +496,10 @@ class FileNoticeGate:
                 return None
             prefix = "file-update:" + digest(item["memory_id"]) + ":"
             version = self._update_key(item, card) or self._unverified_update_key(item, card)
+            observed_version = item.get("file_observation", {}).get("_observed_version")
+            if version and observed_version and not card.get("files"):
+                kind, fingerprint = version.split(":", 1)
+                version = kind + ":" + digest([fingerprint, observed_version])
             if version and version.startswith("unverified:") and not card.get("files"):
                 # Persisted only with the exposure of a fully delivered pathless warning.
                 token = self.summary_uncertainty_token(item)
@@ -508,36 +529,42 @@ class FileNoticeGate:
         except sqlite3.Error:
             pass  # Optional cache failure keeps normal warnings available.
 
-    def resolve_unverified_update(self, memory_id, prior=None):
-        """Queue the receipt resolved by a complete fresh observation."""
+    def resolve_pathless_update(self, item, prior=None):
+        """An observed return to the delivered baseline ends a pathless warning."""
         if self.delivery != "persistent" or not self.observer_checkout:
             return
-        if str(prior).startswith("summary:"):
+        observation = item.get("file_observation", {})
+        verified = observation.get("complete")
+        at_baseline = not item.get("file_state_changed") and (
+            verified or observation.get("reason") == "file_state_unverified")
+        if not verified and not at_baseline:
+            return
+        memory_id = item["memory_id"]
+        if verified and str(prior).startswith("summary:"):
             self._resolved_summary_warnings.append((self.project, self.conversation, self.agent, memory_id, prior))
         from .runtime import digest
         try:
             scope = self._index_scope()
             if scope is None:
                 return
-            if self._unverified_update_keys is None:
-                self._unverified_update_keys = {row[0].rsplit(":", 1)[0]: (row[0], row[1]) for row in self.r.db.execute(
+            if self._pathless_update_keys is None:
+                self._pathless_update_keys = {row[0].rsplit(":", 2)[0]: (row[0], row[1]) for row in self.r.db.execute(
                     "SELECT path_key,created FROM work_notice_delivery WHERE project=? AND scope=? "
-                    "AND path_key GLOB 'file-update:*:unverified:*'", (self.project, scope))}
-            prefix = "file-update:" + digest(memory_id) + ":unverified"
-            receipt = self._unverified_update_keys.pop(prefix, None)
-            if receipt is not None:
-                self._resolved_unverified_updates.append((self.project, scope, *receipt))
+                    "AND path_key GLOB 'file-update:*:*:*'", (self.project, scope))}
+            receipt = self._pathless_update_keys.pop("file-update:" + digest(memory_id), None)
+            if receipt and (at_baseline or verified and ":unverified:" in receipt[0]):
+                self._resolved_pathless_updates.append((self.project, scope, *receipt))
         except sqlite3.Error:
             pass
 
     def record_resolved_updates(self):
-        if not self._resolved_unverified_updates and not self._resolved_summary_warnings:
+        if not self._resolved_pathless_updates and not self._resolved_summary_warnings:
             return
         try:
             # Recall uses a read snapshot. Apply resolution in the checked
             # delivery transaction, preserving receipts written since recall.
             self.r.db.executemany("DELETE FROM work_notice_delivery WHERE project=? AND scope=? AND path_key=? AND created=?",
-                                  self._resolved_unverified_updates)
+                                  self._resolved_pathless_updates)
             self.r.db.executemany("UPDATE work_file_check_schedule SET uncertainty_token=NULL WHERE project=? "
                                   "AND conversation=? AND agent=? AND memory_id=? AND uncertainty_token=?",
                                   self._resolved_summary_warnings)

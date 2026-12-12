@@ -319,12 +319,12 @@ class ContextDedup:
             return
         self.pending.append(entry)
 
-    def flush(self, *, output=None):
+    def flush(self, *, output=None, work_delivered=()):
         """Best-effort cache writes occur only after authoritative delivery commits."""
         from .context_observations import describe, record
         try:
-            observation = describe(output)
-        except (ValueError, TypeError, KeyError):
+            observation = describe(output, work_delivered=work_delivered)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             observation = None  # Diagnostics cannot change the context result.
         if (not self.pending and observation is None) or self.r.db.in_transaction:
             return

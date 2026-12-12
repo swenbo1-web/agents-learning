@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import json
+import re
 import sqlite3
 import time
 
@@ -252,6 +253,13 @@ def _work(db, project, limit, deadline, example_limit):
             "examples": examples}
 
 
+def _file_repeat_state(first, second):
+    # Legacy, pathless and unverifiable cards have no comparable metadata.
+    if not all(isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) for key in (first, second)):
+        return "unknown"
+    return "same" if first == second else "changed"
+
+
 def _context(db, project, since, until, examples):
     # Select rowids from the covering owner index before fetching any card arrays.
     rows = db.execute(
@@ -261,6 +269,7 @@ def _context(db, project, since, until, examples):
         (knowledge_health.MAX_BODY + 1, project, since, until, OUTPUT_LIMIT + 1))
     kinds, repeated, previous = Counter(), Counter(), {}
     repeats_by_kind, repeat_chars_by_kind = Counter(), Counter()
+    file_repeats, file_chars, file_examples = Counter(), Counter(), defaultdict(Counter)
     outputs = output_chars = metadata_only = malformed = 0
     truncated = False
     for scope, delivery, chars, raw in rows:
@@ -289,17 +298,27 @@ def _context(db, project, since, until, examples):
             if delivery == "persistent" and scope:
                 key = scope, kind, card["item_id"]
                 version = card.get("revision"), card["digest"]
-                if previous.get(key) == version:
+                prior, prior_state = previous.get(key, (None, None))
+                state = card.get("file_state_digest") if kind == "file_update" else None
+                if prior == version:
                     repeated[(kind, card["item_id"])] += 1
                     repeats_by_kind[kind] += 1
                     repeat_chars_by_kind[kind] += card["chars"]
-                previous[key] = version
+                    if kind == "file_update":
+                        comparison = _file_repeat_state(prior_state, state)
+                        file_repeats[comparison] += 1
+                        file_chars[comparison] += card["chars"]
+                        file_examples[card["item_id"]][comparison] += 1
+                previous[key] = version, state
     return {"sample": "latest_retained", "outputs": outputs, "truncated": truncated,
             "output_chars": output_chars, "metadata_only": metadata_only, "malformed": malformed,
             "cards_by_kind": dict(kinds), "persistent_exact_repeats": sum(repeated.values()),
             "repeats_by_kind": dict(repeats_by_kind), "repeat_chars_by_kind": dict(repeat_chars_by_kind),
+            "file_update_repeats_by_state": dict(file_repeats),
+            "file_update_repeat_chars_by_state": dict(file_chars),
             "repeat_chars": sum(repeat_chars_by_kind.values()), "repeat_examples": [
-                {"kind": kind, "item_id": identity, "repeats": n}
+                {"kind": kind, "item_id": identity, "repeats": n,
+                 **({"file_state_counts": dict(file_examples[identity])} if kind == "file_update" else {})}
                 for (kind, identity), n in repeated.most_common(examples)]}
 
 

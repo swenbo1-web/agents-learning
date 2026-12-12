@@ -19,13 +19,55 @@ def install(runtime):
                        "context_output_observations(project,conversation,agent,created)")
 
 
-def describe(output):
+def _file_state_digest(card, item):
+    """Fingerprint only verified file metadata behind this exact rendered notice."""
+    from .runtime import digest
+    from .work_notice_delivery import file_state_key, visible_exposures, visible_file_keys
+
+    paths = visible_file_keys(card)
+    if (not item or not item.get("file_state_changed") or not paths or paths != item.get("_visible_file_paths")
+            or card.get("source_files_unverified")):
+        return None
+    # Reuse the renderer's final selection after member and path trimming. A
+    # fresh stat here could describe a later edit than the one that was shown.
+    members = visible_exposures([item])
+    shown = [card, *card.get("related_memories", ())]
+    if ([(m["memory_id"], m["revision"]) for m in members] !=
+            [(m["memory_id"], m["revision"]) for m in shown]):
+        return None
+    facts = {}
+    for member in members:
+        states = member.get("file_state")
+        if not states or set(states) != paths or member.get("file_projection_incomplete"):
+            return None
+        covered = set()
+        for file in member["files"]:
+            key = file_state_key(file, states)
+            version = file.get("current_version") or {}
+            if (not file.get("checkout_key") or file.get("version_unverified")
+                    or version.get("status") != "stat_observed"
+                    or not all(type(version.get(k)) is int and version[k] >= 0 for k in ("size", "mtime_ns"))
+                    or states.get(key) != digest(version)):
+                return None
+            fact = (file["checkout_key"], file["relative_path"], states[key])
+            if facts.setdefault(key, fact) != fact:
+                return None
+            covered.add(key)
+        if covered != paths:
+            return None
+    return digest(sorted(facts.values()))
+
+
+def describe(output, *, work_delivered=()):
     """Parse only complete rendered JSON cards, without retaining their text."""
     from .runtime import digest
     if not isinstance(output, str) or not output:
         return None
     cards = []
-    for line in output.splitlines():
+    work_items = iter(work_delivered)
+    # Only the renderer's newline separates cards. JSON strings may contain
+    # Unicode paragraph separators that str.splitlines would also split.
+    for line in output.split("\n"):
         start = line.find("{")
         if start < 0:
             continue
@@ -37,6 +79,7 @@ def describe(output):
             continue
         if value.get("memory_id") and line.startswith("[工作历史] "):
             channel, identity = "work", value["memory_id"]
+            work_item = next(work_items, None)
             kind = value.get("reference_role")
             if kind == "source_update":
                 kind = ("source_update" if value.get("source_changed") or value.get("published_knowledge_risk")
@@ -53,6 +96,13 @@ def describe(output):
                 "revision": value.get("revision", value.get("reference_version")),
                 "chars": len(line), "digest": digest(line),
                 "member_count": 1 + len(value.get("related_memories", []))}
+        if kind == "file_update":
+            try:
+                state = _file_state_digest(value, work_item)
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                state = None  # Incomplete diagnostics still retain the original text fingerprint.
+            if state:
+                card["file_state_digest"] = state
         for key in ("state", "validation_level", "read_required", "source_coverage", "source_health",
                     "knowledge_tier", "maturity", "current_tool_success"):
             if key in value:

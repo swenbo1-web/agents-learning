@@ -40,6 +40,12 @@ def response_schema():
 def install(runtime):
     from .phase_window import install as install_windows
     install_windows(runtime)
+    # Shared by the tool failure/recovery lookup and each phase source scan.
+    # Avoid scanning unrelated tasks and both link tables under the writer.
+    runtime.db.execute("CREATE INDEX IF NOT EXISTS problems_task_scope "
+                       "ON problems(project,conversation,task_id,task_revision)")
+    runtime.db.execute("CREATE INDEX IF NOT EXISTS work_summary_problem ON work_summary_links(problem_id)")
+    runtime.db.execute("CREATE INDEX IF NOT EXISTS deliveries_problem ON deliveries(problem_id)")
     runtime.db.execute("CREATE TABLE IF NOT EXISTS phase_review_policies("
         "project TEXT NOT NULL,host_scope TEXT NOT NULL,version INTEGER NOT NULL,body TEXT NOT NULL,"
         "updated REAL NOT NULL,PRIMARY KEY(project,host_scope))")

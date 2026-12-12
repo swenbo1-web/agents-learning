@@ -211,10 +211,42 @@ class ProjectQualityTests(unittest.TestCase):
         self.assertEqual(result["repeat_chars"], 110)
         self.assertEqual(result["repeats_by_kind"], {"file_update": 1})
         self.assertEqual(result["repeat_chars_by_kind"], {"file_update": 110})
+        self.assertEqual(result["file_update_repeats_by_state"], {"unknown": 1})
+        self.assertEqual(result["file_update_repeat_chars_by_state"], {"unknown": 110})
         with patch.object(quality_report, "OUTPUT_LIMIT", 3):
             result = self.inspect()["context"]
             self.assertEqual(result["outputs"], 3)
             self.assertTrue(result["truncated"])
+
+    def test_identical_text_compares_only_adjacent_file_metadata_in_the_same_scope_and_revision(self):
+        def add(n, state, *, text="same", revision=1, **options):
+            card = {"kind": "file_update", "item_id": "m", "revision": revision, "chars": 110, "digest": text}
+            if state is not None:
+                card["file_state_digest"] = state
+            self.observation(n, options.pop("scope", "a"), raw=json.dumps([card]), **options)
+        first, second = "a" * 64, "b" * 64
+        add(1, first)
+        add(2, second, scope="b")
+        add(3, second, delivery="ephemeral")
+        add(4, first)
+        add(5, second)
+        add(6, first)
+        add(7, None)
+        add(8, first)
+        add(9, "PRIVATE_TEXT")
+        add(10, "PRIVATE_TEXT")
+        add(11, second, text="different")
+        add(12, second)
+        add(13, second, revision=2)
+        result = self.inspect()["context"]
+        self.assertEqual(result["persistent_exact_repeats"], 7)
+        self.assertEqual(result["repeats_by_kind"], {"file_update": 7})
+        self.assertEqual(result["file_update_repeats_by_state"], {"same": 1, "changed": 2, "unknown": 4})
+        self.assertEqual(result["file_update_repeat_chars_by_state"], {"same": 110, "changed": 220, "unknown": 440})
+        self.assertEqual(result["repeat_examples"], [
+            {"kind": "file_update", "item_id": "m", "repeats": 7,
+             "file_state_counts": result["file_update_repeats_by_state"]}])
+        self.assertNotIn(first, json.dumps(result))
 
     def test_no_adoptions_is_not_evidence_of_bad_knowledge(self):
         record = self.f.publish()

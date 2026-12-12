@@ -79,6 +79,8 @@ class QualityInspectionTests(unittest.TestCase):
         self.assertEqual(context["cards_by_kind"], {"work_index": 4, "file_update": 4})
         self.assertEqual(context["repeats_by_kind"], {"work_index": 2, "file_update": 2})
         self.assertEqual(context["repeat_chars_by_kind"], {"work_index": 80, "file_update": 100})
+        self.assertEqual(context["file_update_repeats_by_state"], {"unknown": 2})
+        self.assertEqual(context["file_update_repeat_chars_by_state"], {"unknown": 100})
         self.assertFalse(context["truncated"])
         self.assertEqual(report["page_summary"]["review_priority"],
                          {"checked": 2, "recommended": 2, "by_reason": {"source_risk": 2}, "truncated": False})

@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 import unittest
 from unittest.mock import patch
 
 from agent_learning.context_observations import describe
 from agent_learning.context_dedup import ContextDedup
+from agent_learning.quality_report import _context
 from agent_learning.runtime import Runtime, encode, digest
 from tests import test_context_dedup as fixtures
 
@@ -58,6 +61,84 @@ class ContextObservationTests(unittest.TestCase):
         for update in ({"source_changed": True}, {"published_knowledge_risk": ["revoked"]}):
             text = '[工作历史] ' + encode(dict(memory_id="risk", reference_role="source_update", **update))
             self.assertEqual(describe(text)["cards"][0]["kind"], "source_update")
+
+    def test_identical_file_notices_can_describe_distinct_metadata_and_a_return_to_the_first_state(self):
+        self.f.source(file=True)
+        self.f.context()
+        path = self.f.workspace / "ledger.py"
+        start = time.time() + 1
+        observed = []
+        for n, content in enumerate(("first edit", "second longer edit", "first edit")):
+            path.write_text(content, encoding="utf-8")
+            if n == 0:
+                first = path.stat()
+            if n == 2:
+                os.utime(path, ns=(first.st_atime_ns, first.st_mtime_ns))
+            with patch("agent_learning.work_notice_delivery.time.time", return_value=start + n * 31):
+                output = self.f.context()
+            entry = json.loads(self.rows()[-1]["cards"])[0]
+            self.assertEqual(entry["kind"], "file_update")
+            self.assertNotIn("file_state_digest", output)
+            self.assertNotIn("ledger.py", encode(entry))
+            self.assertNotIn("mtime_ns", encode(entry))
+            observed.append(entry)
+        self.assertEqual(len({card["digest"] for card in observed}), 1)
+        self.assertNotEqual(observed[0]["file_state_digest"], observed[1]["file_state_digest"])
+        self.assertEqual(observed[0]["file_state_digest"], observed[2]["file_state_digest"])
+        report = _context(self.r.db, self.p, start, start + 62, 1)
+        self.assertEqual(report["repeats_by_kind"], {"file_update": 2})
+        self.assertEqual(report["file_update_repeats_by_state"], {"changed": 2})
+
+    def test_only_complete_visible_paths_and_members_determine_the_observed_state(self):
+        path, hidden = "visible.py", "private-companion.py"
+        checkout = "c" * 64
+        primary = {"memory_id": "a", "revision": 1}
+        related = {"memory_id": "b", "revision": 2}
+        card = dict(primary, reference_role="source_update", file_state_changed=True,
+                    related_memories=[related], files=[{"path": path}])
+
+        def member(identity, *, root=checkout, size=1, other=2):
+            files, states = [], {}
+            for name, length in ((path, size), (hidden, other)):
+                version = {"status": "stat_observed", "size": length, "mtime_ns": 77777777}
+                files.append({"relative_path": name, "checkout_key": root, "current_version": version})
+                states[name] = digest(version)
+            return dict(identity, files=files, file_state=states)
+
+        def observe(second, *, first=None, rendered=card):
+            item = {"_notice_members": [first or member(primary), second],
+                    "_visible_file_paths": {path}, "file_state_changed": True}
+            prefix = '[工作历史] ' + encode({"memory_id": "before", "revision": 3, "summary": "line\u2028break"})
+            text = prefix + "\n[工作历史] " + encode(rendered)
+            with patch("pathlib.Path.stat", side_effect=AssertionError("must not recheck a file")):
+                result = describe(text, work_delivered=[{}, item])["cards"][-1]
+            for raw in (path, hidden, checkout, "77777777"):
+                self.assertNotIn(raw, encode(result))
+            return result.get("file_state_digest")
+
+        state = observe(member(related))
+        self.assertRegex(state, "^[0-9a-f]{64}$")
+        self.assertEqual(state, observe(member(related, other=30), first=member(primary, other=40)))
+        self.assertNotEqual(state, observe(member(related, root="d" * 64), first=member(primary, root="d" * 64)))
+        self.assertIsNone(observe(member(related, size=2)))
+        self.assertIsNone(observe(member(primary)))
+        self.assertIsNone(observe(member(related), rendered=dict(card, files=[])))
+        self.assertIsNone(observe(member(related), rendered=dict(card, files=[{"path": "visible…"}])))
+        self.assertIsNone(observe(member(related), rendered=dict(card, source_files_unverified=True)))
+
+    def test_missing_file_metadata_does_not_affect_the_notice_or_exposure(self):
+        self.f.source(file=True)
+        self.f.context()
+        before = self.r.db.execute("SELECT file_state FROM work_exposures").fetchone()[0]
+        (self.f.workspace / "ledger.py").write_text("changed verified file", encoding="utf-8")
+        with patch("agent_learning.context_observations._file_state_digest", side_effect=KeyError("missing")):
+            text = self.f.context()
+        self.assertTrue(self.f.work_cards(text)[0]["file_state_changed"])
+        observed = json.loads(self.rows()[-1]["cards"])[0]
+        self.assertEqual(observed["kind"], "file_update")
+        self.assertNotIn("file_state_digest", observed)
+        self.assertNotEqual(before, self.r.db.execute("SELECT file_state FROM work_exposures").fetchone()[0])
+        self.assertFalse(self.f.work_cards(self.f.context()))
 
     def test_repeated_outputs_are_distinct_observations_not_a_latest_state(self):
         owner = self.owner()

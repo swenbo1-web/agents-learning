@@ -846,7 +846,7 @@ class WorkMemoryMixin:
              event["conversation"], event.get("task_id"), event.get("task_revision"), event.get("agent"), event["created"]))
         self.db.execute("INSERT INTO work_memory_sources VALUES(?,?,?,?,?)", (project, memory_id, event_id,
                          source_hash, self.work_source_snapshot(project, event_id)["source_version"]))
-        self._work_index(project, memory_id, body, links)
+        self._work_index(project, memory_id, body, links, clear_existing=False)
         return {"memory_id": memory_id, "indexed": True}
 
     def _work_capture_public_segments(self, project, event, workspace, text, kind, title, completion, coverage, raw):
@@ -896,10 +896,14 @@ class WorkMemoryMixin:
                                 (event["created"], project, segment["id"]))
             self._work_capture_event(project, segment["id"], workspace)
 
-    def _work_index(self, project, memory_id, body, links):
+    def _work_index(self, project, memory_id, body, links, *, clear_existing=True):
         from .knowledge_index import terms
         from .runtime import clean
-        self.db.execute("DELETE FROM work_memory_fts WHERE project=? AND id=?", (project, memory_id))
+        # Both IDs are UNINDEXED in FTS5. Only a replacement needs a scan.
+        # The new-record paths just inserted the unique authoritative row in
+        # this transaction. Recovery of existing records still replaces terms.
+        if clear_existing:
+            self.db.execute("DELETE FROM work_memory_fts WHERE project=? AND id=?", (project, memory_id))
         if self.db.execute(f"SELECT 1 FROM work_memories m WHERE m.project=? AND m.id=? AND {_available_memory_sql('m')}",
                            (project, memory_id)).fetchone():
             body = clean(body)
@@ -912,9 +916,16 @@ class WorkMemoryMixin:
         """Refresh derived lexical terms, without recapturing or changing source facts."""
         if not _config(self)["enabled"]:
             return 0
+        if not self.db.in_transaction:
+            with self.transaction():
+                return self._work_repair_index(project, limit=limit)
         rows = self.db.execute("SELECT p.memory_id,m.body,m.event_id FROM work_index_pending p "
             "LEFT JOIN work_memories m ON m.project=p.project AND m.id=p.memory_id "
             "WHERE p.project=? ORDER BY p.memory_id LIMIT ?", (project, limit)).fetchall()
+        if rows:
+            # Clear this bounded page in one pass inside the repair savepoint.
+            self.db.execute("DELETE FROM work_memory_fts WHERE project=? AND id IN (SELECT value FROM json_each(?))",
+                            (project, _json([row["memory_id"] for row in rows])))
         for row in rows:
             if row["body"] is None:
                 self.db.execute("DELETE FROM work_index_pending WHERE project=? AND memory_id=?", (project, row["memory_id"]))
@@ -922,7 +933,8 @@ class WorkMemoryMixin:
             links = self.db.execute("SELECT f.relative_path FROM work_memory_sources s JOIN work_file_links f "
                 "ON f.project=s.project AND f.event_id=s.event_id WHERE s.project=? AND s.memory_id=?",
                 (project, row["memory_id"])).fetchall()
-            self._work_index(project, row["memory_id"], json.loads(row["body"]), [dict(link) for link in links])
+            self._work_index(project, row["memory_id"], json.loads(row["body"]), [dict(link) for link in links],
+                             clear_existing=False)
         return len(rows)
 
     def work_source_snapshot(self, project, event_id):
@@ -1126,6 +1138,10 @@ class WorkMemoryMixin:
             file_observation = {"complete": len(observed) == len(previous) and not unverified,
                 "checked_count": len(observed), "total_count": len(previous),
                 "limit": WORK_EXPOSURE_FILE_CHECK_LIMIT}
+            if _notice_gate is not None and len(observed) > len(visible_files):
+                # Changes outside the preview invalidate a pathless reminder.
+                # The observation never advances a file's delivery baseline.
+                file_observation["_observed_version"] = digest(observed)
             if len(previous) > WORK_EXPOSURE_FILE_CHECK_LIMIT:
                 file_observation["reason"] = "file_check_limit"
             elif len(observed) != len(previous):
@@ -1681,8 +1697,8 @@ class WorkMemoryMixin:
                         self.db.execute("RELEASE work_file_check_rotation")
                 mark_file_transition(item, old_files)
                 prior = stored.get("uncertainty_token")
-                if _notice_gate is not None and item.get("file_observation", {}).get("complete"):
-                    _notice_gate.resolve_unverified_update(row["id"], prior)
+                if _notice_gate is not None and item.get("file_observation"):
+                    _notice_gate.resolve_pathless_update(item, prior)
                 if item.get("file_observation", {}).get("reason") == "file_identity_unavailable":
                     covered = {key[65:] if stored.get("primary_checkout") and key.startswith(stored["primary_checkout"] + ":")
                                else key for key in states}
@@ -2115,7 +2131,7 @@ class WorkMemoryMixin:
                     (project, memory_id, source["event_id"], source["capture_digest"], source["source_version"]))
                 files.extend(dict(row) for row in self.db.execute("SELECT relative_path FROM work_file_links WHERE project=? AND event_id=?",
                                                                  (project, source["event_id"])))
-            self._work_index(project, memory_id, projected, files)
+            self._work_index(project, memory_id, projected, files, clear_existing=False)
             row = self.db.execute("SELECT * FROM work_memories WHERE project=? AND id=?", (project, memory_id)).fetchone()
             return dict(self._work_item(project, row), id=memory_id, indexed=True)
 
