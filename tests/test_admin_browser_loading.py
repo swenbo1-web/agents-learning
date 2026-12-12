@@ -47,7 +47,28 @@ context.fetch=async(url,options={})=>{
 };
 run("state.view='admin-control';state.session={admin_control_enabled:true};state.adminToken='admin';state.token='read';state.busy=false;");
 (async()=>{
- if(scenario==='section_failure'){
+ if(scenario==='model_follow'){
+  await run('loadAdminState()');await flush();
+  assert.equal(get('admin-model-comparison').hidden,true);
+  run("state.language='zh-CN';state.adminData.routing.model_comparison={review_model:'fixture',source_model:'next-model',different:true,failed:true};renderAdminState()");
+  assert.equal(get('admin-follow-source').hidden,false);
+  assert(get('admin-model-comparison-text').textContent.includes('next-model'));
+  assert(get('admin-model-comparison-text').textContent.includes('无法判断'));
+  get('admin-follow-source').listeners.click[0]();
+  assert.equal(get('admin-model-mode').value,'current');
+  assert.equal(get('admin-first-binding').hidden,true);
+  assert.equal(get('admin-follow-source').hidden,true);
+  assert.equal(run('state.adminDirty'),true);
+  assert.equal(run('state.adminData.policy.model_mode'),'first');
+  const payload=run("adminConfiguration('save')");
+  assert.equal(payload.model_mode,'current');assert.equal(payload.model,'');assert.equal(payload.start,false);
+  run("state.adminData.routing={reason:'administrator_current_model_ambiguous'};renderAdminState()");
+  assert.equal(get('admin-model-comparison-text').textContent,'');
+  assert.equal(get('admin-readiness').children[0].textContent,'按来源对话分别选模型');
+  assert(get('admin-readiness').children[1].textContent.includes('多种模型'));
+  run("state.adminData.diagnostic.reason='failed_call_requires_review';renderAdminState()");
+  assert.equal(run('adminReadinessStatus(state.adminData,true)'),'adminWaiting');
+ }else if(scenario==='section_failure'){
   failSection='queue';await run('loadAdminState()');await flush();await flush();
   assert.equal(run('state.adminData.enabled'),true);assert.equal(get('admin-save').disabled,false);
   assert(run("adminSections.queue.error"));assert.equal(run('state.adminData.queue'),undefined);
@@ -137,7 +158,7 @@ run("state.view='admin-control';state.session={admin_control_enabled:true};state
 class AdminBrowserLoadingTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "Node.js is required to execute the shipped UI")
     def test_settings_recover_without_replaying_writes_or_waiting_for_details(self):
-        for scenario in ("section_failure", "core_failure", "stale_detail", "disconnect_loading",
+        for scenario in ("model_follow", "section_failure", "core_failure", "stale_detail", "disconnect_loading",
                          "pending_receipt", "late_core_after_write", "core_timeout", "body_timeout", "detail_timeout",
                          "view_cancels_read", "disconnect_cancels_read", "write_not_cancelled", "uncertain_write"):
             with self.subTest(scenario=scenario):

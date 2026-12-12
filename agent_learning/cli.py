@@ -145,6 +145,8 @@ def parser():
     codex_connect.add_argument("--config", help="与Hooks一致的Agent Learning配置文件")
     codex_connect.add_argument("--codex-home", help="Codex配置目录；默认CODEX_HOME或~/.codex")
     codex_connect.add_argument("--check", action="store_true", help="只读核对接线，不创建数据或调用模型")
+    codex_connect.add_argument("--all-worktrees", action="store_true",
+                               help="同时处理安装主目录及经 Git 双向验证的关联工作树，可配合 --check 只读核对")
     bind = sub.add_parser("session-bind", help="本地受信任入口登记宿主会话，不读取账户凭证")
     bind.add_argument("--conversation", required=True)
     bind.add_argument("--agent-id")
@@ -525,8 +527,11 @@ def main(argv=None):
                 raise ContractError("Codex visual controls require --host codex")
             if args.command == "codex-connect":
                 from .codex_connect import connect
-                print(encode(connect(args.installation, workspace=args.workspace, home=args.home,
-                    config=args.config, codex_home=args.codex_home, check=args.check, repair_python=args.repair_python)))
+                result = connect(args.installation, workspace=args.workspace, home=args.home, config=args.config,
+                    codex_home=args.codex_home, check=args.check, repair_python=args.repair_python,
+                    all_worktrees=args.all_worktrees)
+                print(encode(result))
+                return 1 if result["status"] == "partial" else 0
             elif args.command == "codex-action":
                 from .codex_actions import install_action
                 print(encode(install_action(args.installation, workspace=args.workspace, home=args.home,

@@ -13,6 +13,7 @@ from unittest.mock import patch
 from agent_learning.cli import main, parser
 from agent_learning.codex_connect import ENV, PLUGIN, SERVER, _document, _patch, connect
 from agent_learning.codex_actions import _write_atomic
+from agent_learning.git_worktrees import linked_worktree_identity
 from agent_learning.install import install
 from agent_learning.runtime import ContractError
 
@@ -203,7 +204,7 @@ class CodexConnectTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "exactly match"):
             connect(self.target, other, codex_home=self.codex_home)
 
-    def test_linked_worktree_uses_primary_installation_with_its_own_connector(self):
+    def git_fixture(self):
         git = shutil.which("git")
         if not git:
             self.skipTest("Git is required for the linked worktree fixture")
@@ -216,10 +217,17 @@ class CodexConnectTests(unittest.TestCase):
             subprocess.run([git, *args], cwd=self.workspace, env=environment, check=True,
                            capture_output=True, timeout=15)
 
-        worktree = self.root / "linked checkout"
         run_git("init", "--quiet")
         run_git("commit", "--quiet", "--allow-empty", "-m", "fixture")
-        run_git("worktree", "add", "--quiet", "--detach", str(worktree))
+
+        def add(name):
+            checkout = self.root / name
+            run_git("worktree", "add", "--quiet", "--detach", str(checkout))
+            return checkout
+        return add
+
+    def test_linked_worktree_uses_primary_installation_with_its_own_connector(self):
+        worktree = self.git_fixture()("linked checkout")
         worktree_path = worktree / ".codex/config.toml"
         options = {"home": self.home, "config": self.config, "codex_home": self.codex_home}
         with self.assertRaisesRegex(ContractError, "connect the installed primary project"):
@@ -258,6 +266,130 @@ class CodexConnectTests(unittest.TestCase):
             connect(self.target, spoof, **options)
         self.assertFalse((spoof / ".codex/config.toml").exists())
         self.assertEqual(self.global_path.read_bytes(), original_global)
+
+    def test_batch_checks_existing_and_new_checkouts_and_preserves_primary_data_paths(self):
+        add = self.git_fixture()
+        first = add("first checkout")
+        paths = [root / ".codex/config.toml" for root in (self.workspace, first)]
+        checked = self.connect(all_worktrees=True, check=True)
+        self.assertEqual(set(checked["changes_needed"]), {str(self.global_path), *map(str, paths)})
+        self.assertFalse(any(path.parent.exists() for path in (*paths, self.global_path)))
+        self.connect(all_worktrees=True)
+        originals = {path: path.read_bytes() for path in (*paths, self.global_path)}
+        second = add("second 新工作树")
+        missing = second / ".codex/config.toml"
+        with patch.dict(os.environ, {"ALP_HOME": str(self.root / "wrong home"),
+                                     "ALP_CONFIG": str(self.root / "wrong config.json")}):
+            checked = connect(self.target, self.workspace, codex_home=self.codex_home, check=True, all_worktrees=True)
+        self.assertEqual(checked["status"], "needs_connection")
+        self.assertEqual(checked["changes_needed"], [str(missing)])
+        self.assertEqual({row["workspace"]: row["status"] for row in checked["worktrees"]}, {
+            str(self.workspace): "connected", str(first): "connected", str(second): "needs_connection"})
+        self.assertFalse(missing.parent.exists())
+        result = subprocess.run(checked["connect_argv"], cwd=second, check=True, capture_output=True, timeout=30)
+        self.assertEqual(json.loads(result.stdout)["changed_configs"], [str(missing)])
+        fields = self.fields(missing)
+        self.assertEqual(json.loads(fields[(*SERVER, "cwd")][2]), str(second))
+        self.assertEqual(fields[(*SERVER, "args")][2], self.fields(self.project_path)[(*SERVER, "args")][2])
+        self.assertEqual(json.loads(fields[(*ENV, "ALP_HOME")][2]), str(self.home))
+        self.assertEqual(json.loads(fields[(*ENV, "ALP_CONFIG")][2]), str(self.config))
+        self.assertEqual(originals, {path: path.read_bytes() for path in originals})
+        self.assertFalse(self.connect(all_worktrees=True)["restart_required"])
+        self.assertFalse(self.home.exists())
+        # Use the exact native server command, cwd and environment from the new checkout.
+        env = dict(os.environ, CODEX_HOME=str(self.codex_home))
+        env.pop("ALP_CONTEXT_HANDLE", None)
+        for key in ("ALP_HOME", "ALP_CONFIG"):
+            env[key] = json.loads(fields[(*ENV, key)][2])
+        messages = [
+            {"jsonrpc": "2.0", "method": "initialize", "id": 1,
+             "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                        "clientInfo": {"name": "checkout-test", "version": "1"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "method": "tools/list", "id": 2, "params": {}},
+        ]
+        response = subprocess.run([json.loads(fields[(*SERVER, "command")][2]),
+                                   *json.loads(fields[(*SERVER, "args")][2])],
+                                  cwd=json.loads(fields[(*SERVER, "cwd")][2]), env=env,
+                                  input="\n".join(map(json.dumps, messages)) + "\n", encoding="utf-8",
+                                  capture_output=True, check=True, timeout=30)
+        tools = json.loads(response.stdout.splitlines()[-1])["result"]["tools"]
+        self.assertTrue({"session_context", "work_memory_read"} <= {tool["name"] for tool in tools})
+
+    def test_implicit_workspace_in_a_linked_subdirectory_checks_that_checkout_only(self):
+        add = self.git_fixture()
+        current, other = add("current"), add("other")
+        nested = current / "src"
+        nested.mkdir()
+        self.connect()
+        path = current / ".codex/config.toml"
+        with patch.object(Path, "cwd", return_value=nested):
+            checked = connect(self.target, check=True, codex_home=self.codex_home)
+            self.assertEqual(checked["changes_needed"], [str(path)])
+            self.assertEqual(checked["workspace"], str(current))
+            self.assertFalse(path.parent.exists())
+            result = connect(self.target, codex_home=self.codex_home)
+            self.assertEqual(result["changed_configs"], [str(path)])
+            self.assertFalse((other / ".codex").exists())
+            (linked_worktree_identity(current).git_dir / "commondir").write_bytes(b"..\n")
+            with self.assertRaisesRegex(ContractError, "unverified Git checkout"):
+                connect(self.target, codex_home=self.codex_home)
+        with patch.object(Path, "cwd", return_value=self.root):
+            self.assertEqual(connect(self.target, check=True, codex_home=self.codex_home, home=self.home,
+                                     config=self.config)["workspace"], str(self.workspace))
+
+    def test_batch_reports_stale_registrations_and_never_creates_forged_targets(self):
+        valid = self.git_fixture()("valid")
+        spoof = self.root / "spoof"
+        spoof.mkdir()
+        shutil.copyfile(valid / ".git", spoof / ".git")
+        stale = self.workspace / ".git/worktrees/stale/gitdir"
+        self.seed(stale, str(spoof / ".git") + "\n")
+        result = self.connect(all_worktrees=True)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["skipped_registrations"], ["stale"])
+        self.assertTrue((valid / ".codex/config.toml").is_file())
+        self.assertFalse((spoof / ".codex").exists())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--workspace", str(self.workspace), "codex-connect", "--installation",
+                str(self.target), "--codex-home", str(self.codex_home), "--all-worktrees", "--check"]), 1)
+
+    def test_batch_preserves_foreign_project_binding_and_http_server_without_partial_writes(self):
+        add = self.git_fixture()
+        first, conflict = add("first"), add("other")
+        self.connect()
+        path = conflict / ".codex/config.toml"
+        primary = self.project_path.read_text(encoding="utf-8")
+        foreign = primary.replace(json.dumps(str(self.workspace), ensure_ascii=False), json.dumps(str(conflict)))
+        foreign = foreign.replace(json.dumps(str(self.target)), json.dumps(str(self.root / "another export")))
+        for configuration in (primary, foreign, '[mcp_servers.agent_learning]\nurl = "http://localhost"\n'):
+            with self.subTest(configuration=configuration):
+                self.seed(path, configuration)
+                with self.assertRaisesRegex(ContractError, "preserved"):
+                    self.connect(all_worktrees=True)
+                self.assertEqual(path.read_text(encoding="utf-8"), configuration)
+                self.assertFalse((first / ".codex/config.toml").exists())
+        with self.assertRaisesRegex(ContractError, "separate"):
+            connect(self.target, self.workspace, all_worktrees=True, codex_home=first / ".codex")
+
+    def test_batch_revalidates_git_metadata_and_rolls_back_prior_writes(self):
+        add = self.git_fixture()
+        first, second = add("first"), add("second")
+        first_path = first / ".codex/config.toml"
+        self.seed(first_path, "# keep this\n")
+        original = first_path.read_bytes()
+
+        def write(path, raw):
+            _write_atomic(path, raw)
+            if path == first_path and raw != original:
+                (linked_worktree_identity(second).git_dir / "commondir").write_bytes(b"..\n")
+
+        with patch("agent_learning.codex_connect._write_atomic", side_effect=write):
+            with self.assertRaisesRegex(ContractError, "changed during connection"):
+                self.connect(all_worktrees=True)
+        self.assertEqual(first_path.read_bytes(), original)
+        for path in (self.project_path, self.global_path, second / ".codex/config.toml"):
+            self.assertFalse(path.exists())
 
     def test_cli_exposes_explicit_connection_and_read_only_check(self):
         args = parser().parse_args(["codex-connect", "--installation", "export", "--check"])

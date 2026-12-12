@@ -401,7 +401,7 @@ class KnowledgeContextMixin:
                 else:
                     # Safety/expiry notices stay independent of optional recall.
                     work_items = self.work_exposure_updates(project, conversation, agent_id, workspace=workspace,
-                                                            _notice_gate=work_notices)
+                                                            _notice_gate=work_notices, _focus_query=work_focus)
             except ContractError:
                 # 身份与任务契约失败仍必须由主上下文拒绝，不能当作派生索引故障。
                 raise
@@ -726,13 +726,11 @@ class KnowledgeContextMixin:
                     conclusion_used = False
                     from .antigravity_work_context import observed_tool_failure
                     from .work_memory import _work_file_risk
-                    from .work_notice_delivery import (FileNoticeGate, coalesce, file_notice,
+                    from .work_notice_delivery import (file_notice,
                                                        protocol_only_file_summary, visible_exposures,
                                                        file_state_key, visible_file_keys)
-                    for work_item in coalesce(validated):
+                    for work_item in notices.pending_groups(validated):
                         source_risk = pending_source_risk(work_item)
-                        if not source_risk and notices.deferred(work_item):
-                            continue  # No exposure acknowledgement; retry latest state at a later supported event.
                         from .candidate_reference_context import suppress_work
                         changed_work = bool(work_item.get("source_changed") or work_item.get("file_state_changed"))
                         if (not source_risk and suppress_work(self, project, work_item, [*delivered, *candidate_delivered])

@@ -210,6 +210,8 @@ def mark_file_transition(item, previous_files):
 
 def file_notice(item):
     return (item.get("file_state_changed") is True and not item.get("source_changed")
+            and not item.get("file_state_restored") and not item.get("file_state_unverified")
+            and item.get("_source_risk_kind") not in SOURCE_RISK_KINDS
             and item.get("state") in {"unknown", "reported", "model_reported", "succeeded", "call_completed"}
             and item.get("completion", "complete") == "complete"
             and not item.get("candidate_reference_risk") and not item.get("published_knowledge_risk") and not item.get("pending_counterexample_count")
@@ -540,36 +542,59 @@ class FileNoticeGate:
                              if path in member["file_state"])
         return [digest(path) for path in sorted(paths)]
 
+    def pending_groups(self, items):
+        """Check each group after the preceding card has actually fitted.
+
+        A shared version covers a file fact, never another memory's exposure.
+        Regroup remaining members so a fully covered ID cannot be used as the
+        representative of another member's still-pending file.
+        """
+        for group in coalesce(items):
+            if "_notice_members" not in group:
+                if not self.deferred(group):
+                    yield group
+                continue
+            pending = (self._pending(member) for member in group["_notice_members"])
+            yield from coalesce(member for member in pending if member is not None)
+
     def deferred(self, item):
+        return self._pending(item) is None
+
+    def _pending(self, item):
         if pending_source_risk(item):
-            return False  # Ordinary file cooldowns cannot suppress a new validity warning.
+            return item  # Ordinary file cooldowns cannot suppress a new validity warning.
         if item.get("_uncertainty_delivered") and self.delivery == "persistent":
-            return True
+            return None
         keys = self._keys(item)
         if not keys or self.delivery != "persistent":
-            return False
+            return item
         now = time.time()
         try:
             # Different old memories may all describe the same changed file.
             # This covers only an actually displayed file/version fact, never
             # the other memories' contents, source risks or exposure receipts.
-            versions = self._version_keys(item)
-            version_scope = self._index_scope() if versions else None
-            if version_scope is not None and all(self._covered(key, version_scope, now)
-                                                  for key in versions.values()):
-                return True
+            versions = self._version_facts(item)
+            covered = self.covered_paths(versions)
+            if covered:
+                if len(covered) == len(versions):
+                    return None
+                # Keep the entire verified state for source revalidation.
+                # The card and its receipt select only remaining paths.
+                changed = set(item.get("_metadata_changed_file_paths", ())) - covered
+                item = dict(item, _changed_file_paths=sorted(versions.keys() - covered),
+                            _metadata_changed_file_paths=sorted(changed))
+                keys = self._keys(item)
             for key in keys:
                 row = self.r.db.execute("SELECT created FROM work_notice_delivery WHERE project=? AND scope=? AND path_key=?",
                                         (self.project, self.scope, key)).fetchone()
                 if (row is None or type(row[0]) not in (int, float) or not math.isfinite(row[0])
                         or not 0 <= now - row[0] < DEFER_SECONDS):
-                    return False
-            return True
+                    return item
+            return None
         except sqlite3.Error:
-            return False
+            return item
 
-    def _version_keys(self, item):
-        from .runtime import digest
+    def _version_facts(self, item):
         if not file_notice(item) or item.get("file_projection_incomplete"):
             return {}
         result = {}
@@ -583,8 +608,29 @@ class FileNoticeGate:
                 if (not isinstance(path, str) or not isinstance(version, str) or not version
                         or files.get(path, {}).get("current_version", {}).get("status") != "stat_observed"):
                     return {}  # Unknown observations never establish coverage.
-                result[path] = "version:" + digest(path) + ":" + digest(version)
+                result[path] = version
         return result
+
+    @staticmethod
+    def _version_key(path, version):
+        from .runtime import digest
+        return "version:" + digest(path) + ":" + digest(version)
+
+    def _version_keys(self, item):
+        return {path: self._version_key(path, version) for path, version in self._version_facts(item).items()}
+
+    def covered_paths(self, versions):
+        """Return only exact file facts already shown in the current persistent scope."""
+        if self.delivery != "persistent" or not versions:
+            return set()
+        try:
+            scope = self._index_scope()
+            if scope is None:
+                return set()
+            now = time.time()
+            return {path for path, version in versions.items() if self._covered(self._version_key(path, version), scope, now)}
+        except sqlite3.Error:
+            return set()
 
     def _covered(self, key, scope, now):
         row = self.r.db.execute("SELECT created FROM work_notice_delivery WHERE project=? AND scope=? AND path_key=?",

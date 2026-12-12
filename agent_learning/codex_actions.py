@@ -12,7 +12,7 @@ import uuid
 
 from .install import _hook_commands
 from .install_update import installation_lock, inspect_installation, python_executable, safe_path
-from .git_worktrees import linked_worktree_identity
+from .git_worktrees import _nearest_checkout, linked_worktree_identity
 from .project_admission import require_project_installation
 from .runtime import ContractError
 
@@ -67,7 +67,7 @@ def _action_workspace(installation, workspace, bound, *, allow_linked=True):
     raise ContractError("Codex action workspace must exactly match the installed project or a verified linked worktree")
 
 
-def _binding(installation, workspace, *, require_panel=True, allow_linked=False):
+def _binding(installation, workspace, *, require_panel=True, allow_linked=False, use_current_checkout=False):
     inspected = inspect_installation(installation, _hook_commands, target_host="codex")
     receipt = inspected["receipt"]
     if not receipt.get("panel_workspace"):
@@ -75,6 +75,15 @@ def _binding(installation, workspace, *, require_panel=True, allow_linked=False)
     if require_panel and "agent_learning/codex_panel.py" not in inspected["release"]["files"]:
         raise ContractError("installed runtime has no direct Codex console; upgrade the project plugin first")
     bound = safe_path(receipt["panel_workspace"])
+    if workspace is None and use_current_checkout:
+        # An invalid gitfile must not silently redirect a worktree operation to the primary.
+        local = _nearest_checkout(Path.cwd())
+        if local is not None and local != bound:
+            identity = linked_worktree_identity(local)
+            if identity is None:
+                raise ContractError("unverified Git checkout; specify the intended --workspace explicitly")
+            if identity.primary == bound:
+                workspace = identity.checkout
     actual = safe_path(workspace) if workspace is not None else bound
     actual = _action_workspace(inspected["target"], actual, bound, allow_linked=allow_linked)
     if require_panel and actual != bound and "agent_learning/git_worktrees.py" not in inspected["release"]["files"]:

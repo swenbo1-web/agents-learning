@@ -303,7 +303,15 @@ Replace `$learningProject` with your existing project's absolute path. `codex-co
 
 **Native side panel:** after updating, connecting and reloading MCP, open the conversation side panel's new-tab menu → **More tools… → Agent Learning** on supported desktop hosts (some versions show the entry directly). The global connection advertises an entrypoint; actual calls use the current thread's verified project connection. It never guesses the latest conversation. When the five-minute connection expires, click Reconnect in the panel.
 
-**Git worktrees.** Codex Hooks recognize registered linked worktrees and use the verified primary checkout's installation and project knowledge. Files, tasks, and sessions remain scoped to the actual checkout and conversation. To use MCP and the side panel, run `codex-connect --installation "$learningPlugin"` from the linked worktree with the same primary export and reload the connection. A previously separate session switches at its next user prompt once its task is closed and operations have stopped. Its earlier task and evidence stay in the original records.
+**Git worktrees.** Codex Hooks recognize linked worktrees with verified Git registration in both directions and share the primary checkout's installation and project knowledge. MCP and the side panel rely on each checkout's connection settings. After adding worktrees or upgrading, run these commands from this repository.
+
+```powershell
+python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --all-worktrees --check
+# After checking the list, connect the primary and verified linked worktrees
+python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --all-worktrees
+```
+
+For one checkout, omit `--all-worktrees` and point `--workspace` at the worktree. Running inside a verified linked worktree without `--workspace` selects that checkout. Reload the affected connections. Invalid registrations are skipped with status `partial`. Unmanaged connections stop the write. Hooks do not edit configuration. Files, tasks, and sessions stay scoped to each checkout and conversation. A previously separate session switches at its next user prompt once its task is closed and operations have stopped. Earlier records stay intact.
 
 **Read-only connection check:** if the entry is absent, check configuration first. Correct wiring does not establish that the desktop has rendered it.
 
@@ -1530,7 +1538,9 @@ python -B scripts/learning.py --workspace "D:\Projects\my-project" --host dsh ad
 | `fixed` | Explicit `--model MODEL_ID` | A model unavailable on that platform fails without silent substitution |
 | `default` | The independent CLI's default selection; DSH uses the SDK's explicitly saved default provider/model | It need not match the desktop selection; Codex review skips user config, and DSH refuses calls without a saved default |
 
-`first` keeps its selection across later conversations; Codex, Antigravity and DSH bind their own host identifiers separately. With `current`, background work still identifies the source conversation and historical jobs need one unambiguous active model. Use `--model-mode fixed --model "AVAILABLE_MODEL_ID"` for an explicit model or `--model-mode default` for the CLI default. Retain the explicit project and host. Direct CLI route changes keep existing in-flight invalidation rules; the page waits for completion first.
+**To follow model changes**, choose **Auto-follow the source conversation** in administrator settings and save, or use `--model-mode current`. Each host uses the latest valid model reported by the source root conversation. Different chats can use different models. Unstarted batches regroup if their source models diverge while queued. Historical jobs still require one unambiguous model. Existing projects retain their settings and `first` keeps the original binding.
+
+When the last review plan and its source chat differ, the settings page shows both model identifiers. Selecting automatic follow edits the form. Saving applies the change without unlocking prior failures or retrying unknown outcomes. An observed model may be unavailable to the reviewer. A mismatch alone cannot explain a failure. Use `--model-mode fixed --model "AVAILABLE_MODEL_ID"` for an explicit model or `--model-mode default` for the CLI default. Specify the project and host. The page requires in-flight calls to complete before a switch. Changing the route directly via CLI can invalidate a running review.
 
 The platform must already be authenticated. Desktop login does not establish CLI/SDK authentication. The Python Runtime does not handle credentials. DSH's platform SDK reads local platform settings and authentication; the reviewer blocks credential saving, deletion and refresh writeback, and does not sign users in. Calls use that platform account; quotas and charges follow its terms. DSH's `first/current/fixed` modes require an exact `PROVIDER/MODEL` identifier; missing identifiers cause a wait or explicit diagnosis. A trusted custom command can be supplied as a JSON argument array through `--command-file FILE`, without credentials or model flags. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode) · [Antigravity Headless](https://antigravity.google/docs/cli/headless/)
 

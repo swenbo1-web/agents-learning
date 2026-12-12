@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from agent_learning.git_worktrees import LinkedWorktree, linked_worktree_identity
+from agent_learning.git_worktrees import LinkedWorktree, linked_worktree_identity, registered_worktrees
 
 
 @unittest.skipUnless(shutil.which("git"), "Git is required for linked worktree fixtures")
@@ -44,6 +44,18 @@ class GitWorktreeIdentityTests(unittest.TestCase):
         self.assertEqual(linked_worktree_identity(nested), self.identity)
         self.assertEqual(linked_worktree_identity(self.checkout), self.identity)
         self.assertIsNone(linked_worktree_identity(self.primary))
+        self.assertEqual(registered_worktrees(self.primary), ([self.identity], []))
+
+    def test_enumeration_requires_the_exact_registration_not_a_copy_or_foreign_checkout(self):
+        other, foreign = self.base / "other", self.base / "unrelated checkout"
+        self.git("init", "--quiet", str(other))
+        self.git("-C", str(other), "commit", "--quiet", "--allow-empty", "-m", "fixture")
+        self.git("-C", str(other), "worktree", "add", "--quiet", "--detach", str(foreign))
+        for name, target in (("duplicate", self.checkout), ("foreign", foreign), ("missing", self.base / "absent")):
+            registration = self.admin.parent / name
+            registration.mkdir()
+            (registration / "gitdir").write_bytes(os.fsencode(target / ".git") + b"\n")
+        self.assertEqual(registered_worktrees(self.primary), ([self.identity], ["duplicate", "foreign", "missing"]))
 
     def test_relative_registration_paths(self):
         try:
@@ -54,6 +66,7 @@ class GitWorktreeIdentityTests(unittest.TestCase):
             raise
         self.assertTrue((self.checkout / ".git").read_bytes().startswith(b"gitdir: ../"))
         self.assertEqual(linked_worktree_identity(self.checkout), self.identity)
+        self.assertEqual(registered_worktrees(self.primary), ([self.identity], []))
 
     def test_switching_branches_leaves_the_checkout_identity_intact(self):
         self.git("-C", str(self.checkout), "switch", "--quiet", "-c", "second")
@@ -78,6 +91,7 @@ class GitWorktreeIdentityTests(unittest.TestCase):
 
         self.assertEqual(linked_worktree_identity(self.checkout), self.identity)
         self.assertIsNone(linked_worktree_identity(registered))
+        self.assertEqual(registered_worktrees(self.primary), ([self.identity], []))
         spoof = self.base / "lookalike through junction"
         spoof.mkdir()
         shutil.copyfile(self.checkout / ".git", spoof / ".git")
@@ -87,6 +101,7 @@ class GitWorktreeIdentityTests(unittest.TestCase):
         self._make_junction(direct_alias, self.checkout)
         backlink.write_bytes(os.fsencode(str(direct_alias / ".git")) + b"\n")
         self.assertIsNone(linked_worktree_identity(self.checkout))
+        self.assertEqual(registered_worktrees(self.primary), ([], [self.admin.name]))
 
     def _make_junction(self, alias, target):
         command = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(target)],

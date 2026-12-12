@@ -591,6 +591,30 @@ def _same_exposure_task(previous_key, task_state):
     return isinstance(previous, dict) and _exposure_task_key(previous) == _exposure_task_key(task_state)
 
 
+def _unrelated_prior_write(row, item, task_id, focus_paths, query):
+    """Defer passive drift of an unconfirmed write last auto-shown to another task."""
+    from .work_notice_delivery import file_notice
+    if (not task_id or row["task_id"] == task_id or row["shown_method"] != "hook"
+            or item.get("type") != "file_change" or item.get("state") != "unknown"
+            or item.get("validation_level") != "tool_observed" or not file_notice(item)
+            or not item.get("file_observation", {}).get("complete")
+            or set(item["_changed_file_paths"]) != set(item["_metadata_changed_file_paths"])):
+        return False
+    try:
+        shown = json.loads(row["shown_task"])
+    except (ValueError, TypeError):
+        return False
+    prior_id = shown.get("id") if isinstance(shown, dict) else None
+    if not isinstance(prior_id, str) or not prior_id or prior_id == task_id:
+        return False
+    for file in item["files"]:
+        name = file["relative_path"].rsplit("/", 1)[-1].casefold()
+        if (_file_focus_key(file) in focus_paths or name in query and re.search(
+                r"(?<![a-z0-9_.-])" + re.escape(name) + r"(?![a-z0-9_-]|\.[a-z0-9])", query)):
+            return False
+    return True
+
+
 class WorkMemoryMixin:
     def _work_verification_source(self, project, event, payload, raw, name):
         """Classify a missing-input callback using only matching recorded attempts."""
@@ -1011,7 +1035,7 @@ class WorkMemoryMixin:
 
     def _work_item(self, project, row, *, workspace=None, file_paths=None, preview_query=None,
                    _previous_file_state=None, _file_versions=None, _file_roots=None,
-                   _source_projection=None, _include_source_risk=False, _preview_mode=None):
+                   _source_projection=None, _include_source_risk=False, _preview_mode=None, _notice_gate=None):
         from .runtime import digest
         source_item, source_files, risk_kind = (_source_projection if _source_projection is not None else
             self._work_source_item(project, row, preview_query=preview_query))
@@ -1067,11 +1091,18 @@ class WorkMemoryMixin:
                     seen.add(key)
                     observe(item)
             changed_keys = {key for key, value in observed.items() if previous[key] != value}
+            # Another memory may already have shown the leading versions.
+            # Rank them after new transitions without advancing this receipt.
+            covered = set()
+            if _notice_gate is not None and len(changed_keys) > 3:
+                covered = _notice_gate.covered_paths({state_key(item): observed[state_key(item)]
+                    for item in candidates if state_key(item) in changed_keys and item.get("version_changed")
+                    and not item.get("version_unverified")})
             # Verification covers bounded previously shown identities. The
             # three-file card is chosen afterwards, so an unchanged companion
             # cannot hide a later displayed file's actual transition.
             candidates.sort(key=lambda item: (state_key(item) not in changed_keys,
-                                              state_key(item), item["relation"]))
+                                              state_key(item) in covered, state_key(item), item["relation"]))
             visible_files = candidates[:3]
             focus = {_file_focus_key(item) for item in visible_files}
             unverified = any(item.get("version_unverified") for item in candidates)
@@ -1496,7 +1527,7 @@ class WorkMemoryMixin:
         return {"recorded": count, "delivery": delivery, "model_read_confirmed": False}
 
     def work_exposure_updates(self, project, conversation, agent_id=None, limit=3, *, workspace=None,
-                              _notice_gate=None):
+                              _notice_gate=None, _focus_paths=(), _focus_query=""):
         from .work_notice_delivery import mark_file_transition, canonical_file_states, pending_source_risk
         result, risks, ordinary = [], [], []
         # Scheduling observations commit on direct calls. An outer context
@@ -1505,7 +1536,10 @@ class WorkMemoryMixin:
             owner = (project, conversation, agent_id or "")
             failed_owners = set(getattr(self, "_work_file_schedule_failures", ()))
             cursors = getattr(self, "_work_file_check_fallback", {})
-            rows = self.db.execute("SELECT m.*,x.source_version AS shown_version,x.file_state AS shown_file_state FROM work_exposures x JOIN work_memories m ON m.project=x.project AND m.id=x.memory_id WHERE x.project=? AND x.conversation=? AND x.agent=? ORDER BY x.created DESC LIMIT ?",
+            rows = self.db.execute("SELECT m.*,x.source_version AS shown_version,x.file_state AS shown_file_state,"
+                                   "x.task_key AS shown_task,x.method AS shown_method FROM work_exposures x "
+                                   "JOIN work_memories m ON m.project=x.project AND m.id=x.memory_id "
+                                   "WHERE x.project=? AND x.conversation=? AND x.agent=? ORDER BY x.created DESC LIMIT ?",
                                    (project, conversation, agent_id or "", WORK_EXPOSURE_OWNER_LIMIT)).fetchall()
             rebase_failed = False
             try:
@@ -1560,6 +1594,9 @@ class WorkMemoryMixin:
             rotation_rank = max([0, *(_file_check_rank(value.get("last_checked", 0)) for value in schedule.values())])
             from .runtime import digest
             task = self.task(project, conversation)
+            focus_id = (task.get("id") if task and not agent_id and _notice_gate is not None
+                        and _notice_gate.delivery == "persistent" else None)
+            focus_query = (_focus_query + "\n" + task.get("goal", "")).casefold() if focus_id else ""
             if agent_id:
                 context = self.db.execute("SELECT epoch FROM subagent_contexts WHERE project=? AND conversation=? AND agent=?",
                                           (project, conversation, agent_id)).fetchone()
@@ -1588,7 +1625,7 @@ class WorkMemoryMixin:
                 can_check = workspace and not source_risk and cost <= WORK_EXPOSURE_CALLBACK_FILE_LIMIT - len(versions)
                 item = self._work_item(project, row, workspace=workspace if old_files and can_check else None,
                                        file_paths=list(old_files), _previous_file_state=old_files,
-                                       _file_versions=versions, _file_roots=roots,
+                                       _file_versions=versions, _file_roots=roots, _notice_gate=_notice_gate,
                                        _source_projection=projections[row["id"]], _include_source_risk=True)
                 item["_previous_file_status"] = old_status
                 if fallback and not old_files:
@@ -1641,6 +1678,10 @@ class WorkMemoryMixin:
                         continue
                     if _notice_gate is not None and _notice_gate.deferred(item):
                         continue  # Deferred ordinary notices cannot occupy a risk update's slot.
+                    if _unrelated_prior_write(row, item, focus_id, _focus_paths, focus_query):
+                        # The original baseline remains pending. Independent
+                        # query/file recall can still select this source.
+                        continue
                     if pending_source_risk(item):
                         risks.append(item)
                     else:
@@ -1678,7 +1719,8 @@ class WorkMemoryMixin:
             links = (file_links_from_payload(name, args, workspace, observe_version=False, roots=roots)
                      if workspace and not handoff_only else [])
             result = self.work_exposure_updates(project, conversation, agent_id, limit=limit, workspace=workspace,
-                                                _notice_gate=_notice_gate)
+                                                _notice_gate=_notice_gate, _focus_query=applicability_query or query,
+                                                _focus_paths={_file_focus_key(link) for link in links})
             if not handoff_only and not links and not query.strip() and workspace and not file_only:
                 # AG 下一次 invocation 无工具参数，仅使用本会话/agent近期明确目标。
                 filters, parameters = "", [project, conversation, agent_id, *root_keys]

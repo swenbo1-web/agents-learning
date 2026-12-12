@@ -277,7 +277,7 @@ def _usage(log_path, elapsed):
                     continue
                 try:
                     event = json.loads(line)
-                except (UnicodeError, ValueError):
+                except (UnicodeError, ValueError, RecursionError):
                     incomplete |= line.lstrip().startswith(b"{")
                     protocol_incomplete |= line.lstrip().startswith(b"{")
                     failure_diagnostic = merge_codex_diagnostic(failure_diagnostic, codex_text_failure(line))

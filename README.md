@@ -299,7 +299,15 @@ python -B scripts/learning.py --workspace "$learningProject" codex-connect --ins
 
 **原生侧栏：** 更新、接线并重载 MCP 后，在提供 MCP Apps 菜单的桌面端，从对话右侧“新建标签页”→“更多工具…”选择 **Agent Learning**（部分版本直接显示）。全局连接只声明入口，实际操作经当前对话的项目连接校验，不使用“最新对话”猜测身份。连接五分钟到期后直接点击“重新连接”。
 
-**Git 工作树：** Codex Hooks 会识别由 Git 登记的关联工作树，自动使用主工作区的已验证安装和项目知识库。文件核对、任务与会话仍按当前检出和对话处理。在关联工作树的终端，用同一个主工作区导出目录执行 `codex-connect --installation "$learningPlugin"`，重载后即可使用该工作树的 MCP 和侧栏。旧会话曾单独记账时，已关闭任务且无运行中操作的会话会在下一次用户输入切到共享项目，旧任务和证据保留在原记录中。
+**Git 工作树**。Codex Hooks 可识别 Git 双向登记的工作树，共用主项目的安装和知识库。MCP 和侧栏依赖各工作树自己的连接配置。新增工作树或更新安装后，可以从本仓库检查并批量接线。
+
+```powershell
+python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --all-worktrees --check
+# 核对清单后，补齐主项目和已验证工作树的连接
+python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --all-worktrees
+```
+
+只接一棵树时，去掉 `--all-worktrees` 并把 `--workspace` 指向该工作树。在已验证工作树内省略 `--workspace` 也会选中本树。接线后重载对应的 Codex 插件连接。无效登记会跳过并返回 `partial`，遇到非受管连接会停止写入。Hook 不会改写配置。文件核对、任务与会话仍按当前检出和对话处理。曾单独记账的会话在任务关闭且操作结束后，于下一次用户输入切换到共享项目，旧记录保留。
 
 **只读检查接线：** 菜单没有出现时先运行；配置正确不等于桌面已完成渲染验收。
 
@@ -1455,7 +1463,9 @@ python -B scripts/learning.py --workspace "D:\Projects\my-project" --host dsh ad
 | `fixed` | 用户明确提供 `--model MODEL_ID` | 该平台不能使用此模型时失败，不静默换模型 |
 | `default` | 独立 CLI 的默认选择；DSH 为 SDK 中明确保存的默认 provider/model | 不承诺等于桌面当前模型；Codex 审核跳过用户配置，DSH 未保存默认选择时拒绝调用 |
 
-`first` 不随之后的新对话自动切换模型；Codex、Antigravity、DSH 分别绑定各自宿主的标识。使用 `current` 时，后台仍需确定准确源会话，历史批次要求唯一有效模型标识。需固定模型时使用 `--model-mode fixed --model "该平台可用的模型ID"`，需 CLI 默认选择时用 `--model-mode default`。CLI 参数仍保留显式项目及宿主；CLI 直接改变路由沿用原有在途失效规则，界面则要求先等待完成。
+**希望审核跟着聊天切换模型**，在「管理员设置 → 模型选择方式」选「自动跟随来源对话」并保存，CLI 对应 `--model-mode current`。各宿主分别使用来源主对话最近上报的有效模型。多个对话可各用不同模型。如果未调用的合批在排队时出现模型分歧，系统会按兼容模型重新组批。历史吸收仍要求唯一有效模型。已有项目保留原设置，`first` 继续沿用首次绑定。
+
+上次审核计划与同一来源对话的模型不同时，设置页会显示两个标识。选择自动跟随只修改表单，保存后生效。保存不会解锁旧失败或重试结果未知的调用。观察到模型不保证审核入口有权调用，模型不同也无法单独解释失败。需固定模型时使用 `--model-mode fixed --model "该平台可用的模型ID"`，需 CLI 默认选择时用 `--model-mode default`。CLI 仍需指定项目及宿主。界面要求在途审核完成后再切换，直接用 CLI 修改可能使在途审核失效。
 
 本机平台需要已有有效认证；图形界面登录不等于对应 CLI／SDK 已认证。Python Runtime 不处理凭证；DSH 由平台 SDK 读取本机平台设置及认证，审核入口禁止保存、删除和刷新写回凭证，不自动登录。调用使用该平台账户，额度及费用由平台决定。DSH 的 `first/current/fixed` 要求准确的 `PROVIDER/MODEL` 标识，缺失时等待或报告原因。自定义 CLI 路径可通过 `--command-file FILE` 提供可信 JSON 参数数组，不放令牌或模型选项。[Codex 非交互模式](https://learn.chatgpt.com/docs/non-interactive-mode) · [Antigravity Headless](https://antigravity.google/docs/cli/headless/)
 

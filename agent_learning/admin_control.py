@@ -81,6 +81,36 @@ def _control_queue(runtime, project, *, include_history=True):
             "workload": workload_summary(runtime.db, project, history_stages=include_history)}
 
 
+def _recent_model_comparison(runtime, project, routing):
+    """Compare one frozen review with its own root, never the busiest or newest chat."""
+    from .admin_routing import validate_model_identifier
+    recent = routing.get("recent_calls")
+    if not recent or routing["policy"]["provider"] not in ("host", runtime.host):
+        return None
+    last = recent[0]
+    if (last["provider"] != runtime.host or last["session_epoch"] != runtime.session_epoch()
+            or last["governance_epoch"] != runtime.host_epoch() or not last["model"]):
+        return None
+    # One indexed lookup. Keep the conversation, provider command and raw result
+    # out of the UI. A model observed later is not evidence of a failed request.
+    row = runtime.db.execute(
+        "SELECT m.model,a.state FROM admin_execution_plans e "
+        "JOIN admin_model_observations m ON m.project=e.project AND m.host_scope=e.host_scope "
+        "AND m.conversation=json_extract(e.body,'$.conversation') AND m.session_epoch=? AND m.active=1 "
+        "JOIN admin_calls a ON a.id=e.call_id AND a.project=e.project "
+        "WHERE e.call_id=? AND e.project=? AND e.host_scope=?",
+        (last["session_epoch"], last["call_id"], project, runtime._session_scope())).fetchone()
+    if not row:
+        return None
+    try:
+        review = validate_model_identifier(last["model"])
+        source = validate_model_identifier(row["model"])
+    except ValueError:
+        return None
+    return {"review_model": review, "source_model": source, "created": last["created"],
+            "different": review != source, "failed": row["state"] == "failed"}
+
+
 def control_summary(runtime, project, *, include_health=True):
     """Common settings/health projection without queue, recovery or activity detail."""
     from .admin_queue import dispatch_diagnostic
@@ -89,6 +119,9 @@ def control_summary(runtime, project, *, include_health=True):
     from .admin_review_flow import publication_policy
     from .candidate_references import policy as reference_policy
     routing = runtime.admin_routing_status(project)
+    comparison = _recent_model_comparison(runtime, project, routing)
+    if comparison:
+        routing["model_comparison"] = comparison
     policy, state = routing["policy"], control_state(runtime, project)
     phase = phase_status(runtime, project, include_health=include_health)
     diagnostic = dispatch_diagnostic(runtime, project, check_queue=include_health,

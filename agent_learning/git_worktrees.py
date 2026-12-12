@@ -67,30 +67,32 @@ def _metadata_path(base: Path, data: bytes) -> Path:
     return safe_path(candidate)
 
 
-def _registered_backlink(registration: Path, marker: Path) -> bool:
+def _registered_marker(registration: Path) -> Path:
     pointer = _read_line(registration / "gitdir")
     try:
-        return _metadata_path(registration, pointer) == marker
+        return _metadata_path(registration, pointer)
     except ValueError:
         if os.name != "nt":
-            return False
+            raise
 
     # Git can record a worktree under a junction while the host supplies the
     # physical checkout path. Only the registered backlink may use that alias.
     alias = Path(os.fsdecode(pointer))
-    if not alias.is_absolute() or ".." in alias.parts or alias.name != marker.name:
-        return False
+    if not alias.is_absolute() or ".." in alias.parts or alias.name != ".git":
+        raise ValueError("invalid Git backlink")
     for entry in (alias, *alias.parents):
         info = filesystem_path(entry).lstat()
         if stat.S_ISLNK(info.st_mode):
-            return False
+            raise ValueError("linked Git backlink")
         if not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             continue
         if (entry in (alias, alias.parent) or not stat.S_ISDIR(info.st_mode)
                 or getattr(info, "st_reparse_tag", 0) != stat.IO_REPARSE_TAG_MOUNT_POINT):
-            return False
+            raise ValueError("unsupported Git backlink alias")
     physical = alias.resolve(strict=True)
-    return physical == marker and filesystem_path(physical).samefile(filesystem_path(marker))
+    if not filesystem_path(physical).samefile(filesystem_path(alias)):
+        raise ValueError("Git backlink changed")
+    return physical
 
 
 def _checkout_configuration(path: Path) -> None:
@@ -134,7 +136,12 @@ def _nearest_checkout(workspace: Path) -> Path | None:
             if root.name.lower() == "local" and root.parent.name.lower() == "build":
                 break
             continue
-        return root if stat.S_ISREG(info.st_mode) else None
+        # Only an ordinary .git directory marks a standalone checkout. A link
+        # or malformed gitfile must go through verification, never silently
+        # redirect implicit project wiring to the primary checkout.
+        if stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+        return root
     return None
 
 
@@ -157,7 +164,7 @@ def linked_worktree_identity(workspace: str | Path) -> LinkedWorktree | None:
             return None
         if (common.parent == checkout or not filesystem_path(common).is_dir()
                 or _metadata_path(registration, _read_line(registration / "commondir")) != common
-                or not _registered_backlink(registration, marker)):
+                or _registered_marker(registration) != marker):
             return None
         if (not _HEAD.fullmatch(_read_line(registration / "HEAD"))
                 or not _HEAD.fullmatch(_read_line(common / "HEAD"))
@@ -174,3 +181,32 @@ def linked_worktree_identity(workspace: str | Path) -> LinkedWorktree | None:
                               git_dir_identity=(info.st_dev, info.st_ino))
     except (ConfigError, OSError, TypeError, ValueError, RuntimeError):
         return None
+
+
+def registered_worktrees(primary: Path) -> tuple[list[LinkedWorktree], list[str]]:
+    """Enumerate only registrations that point back to this exact checkout."""
+    primary = safe_path(primary)
+    common = safe_path(primary / ".git")
+    if not filesystem_path(common).is_dir():
+        return [], []
+    directory = safe_path(common / "worktrees")
+    try:
+        names = sorted(os.listdir(filesystem_path(directory)))
+    except FileNotFoundError:
+        return [], []
+    verified, skipped = [], []
+    for name in names:
+        try:
+            registration = safe_path(directory / name)
+            marker = _registered_marker(registration)
+            if marker.name == ".git":
+                identity = linked_worktree_identity(marker.parent)
+                if (identity and identity.checkout == marker.parent and identity.primary == primary
+                        and identity.git_dir == registration):
+                    verified.append(identity)
+                    continue
+        except (OSError, ValueError, RuntimeError):
+            pass
+        # Do not disclose an unverified backlink or create directories there.
+        skipped.append(name)
+    return verified, skipped

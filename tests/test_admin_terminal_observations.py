@@ -90,6 +90,13 @@ class TerminalUsageTests(unittest.TestCase):
         self.assertEqual(usage["token_totals"], {})
         self.assertNotIn("private", json.dumps(usage))
 
+    def test_deeply_nested_log_line_cannot_abort_failure_accounting(self):
+        line = '{"error":' + "[" * 20000
+        usage = _usage(self.log([line, {"type": "turn.failed", "error": {"code": "model_not_found"}}]), 1)
+        self.assert_protocol(usage, True, "unknown")
+        self.assertEqual(usage["provider_diagnostic"]["reason_code"], "model_unavailable")
+        self.assertEqual(usage["completeness"], "unknown")
+
     def test_stream_provider_protocol_status_does_not_imply_response_collection(self):
         for provider in ("antigravity", "dsh"):
             for status, expected in (("SUCCESS", "completed"), ("ERROR", "failed"), ("CANCELLED", "cancelled")):
@@ -181,6 +188,46 @@ class TerminalExecutionTests(unittest.TestCase):
         self.assertEqual(failure.call_args.args[3], "invalid_credential")
         self.assertFalse(result["usage"]["execution"]["protocol_terminal_observed"])
         self.assertEqual(result["usage"]["execution"]["protocol_terminal_status"], "unknown")
+
+    def test_embedded_rejection_keeps_only_fixed_diagnostic_and_preserves_failed_call_lock(self):
+        message = ('unexpected status 400 Bad Request: {"detail":"The \'private-model\' model is not supported '
+                   'when using Codex with a ChatGPT account."}, url: https://PRIVATE.invalid, request id: PRIVATE')
+        result, failure = self.run_codex([{"type": "turn.started"}, {"type": "error", "message": message},
+                                         {"type": "turn.failed", "error": {"message": "PRIVATE"}}],
+                                        code=1, response=None)
+        self.assertEqual(failure.call_args.args[3], "model_unavailable")
+        self.assertEqual(result["status"], "failed")
+        usage = result["usage"]
+        self.assertEqual(usage["completeness"], "unknown")
+        self.assertEqual(usage["token_totals"], {})
+        execution = usage["execution"]
+        self.assertTrue(execution["input_submission_attempted"])
+        self.assertEqual(execution["protocol_terminal_status"], "failed")
+        self.assertFalse(execution["response_collected"])
+        diagnostic = execution["provider_diagnostic"]
+        self.assertEqual(diagnostic["reason_code"], "model_unavailable")
+        self.assertIsNone(diagnostic["http_status"])
+        self.assertFalse(diagnostic["http_response_observed"])
+        self.assertFalse(diagnostic["usage_observed"])
+        self.assertEqual(diagnostic["retry_policy"], "no_automatic_retry")
+        stored = self.r.db.execute("SELECT retry_allowed,usage FROM admin_calls").fetchone()
+        self.assertEqual(stored[0], 0)
+        for text in (stored[1], json.dumps(result), self.r.db.execute(
+                "SELECT details FROM admin_dispatch_diagnostics").fetchone()[0]):
+            self.assertNotIn("private", text.lower())
+
+    def test_failed_protocol_and_nonzero_exit_alone_do_not_identify_a_provider_cause(self):
+        result, failure = self.run_codex([{"type": "turn.started"}, {"type": "turn.failed", "error": {
+            "message": "unrecognized model or account hint PRIVATE"}}], code=1, response=None)
+        execution = result["usage"]["execution"]
+        self.assertEqual(failure.call_args.args[3], "model_request_failed")
+        self.assertEqual(execution["protocol_terminal_status"], "failed")
+        self.assertEqual(execution["returncode"], 1)
+        self.assertFalse(execution["response_collected"])
+        self.assertIsNone(execution["provider_diagnostic"]["http_status"])
+        self.assertEqual(result["usage"]["completeness"], "unknown")
+        self.assertEqual(self.r.db.execute("SELECT retry_allowed FROM admin_calls").fetchone()[0], 0)
+        self.assertNotIn("PRIVATE", json.dumps(result))
 
     def test_intermediate_provider_error_does_not_replace_local_response_failure(self):
         events = [{"type": "error", "error": {"code": "rate_limit_exceeded"}},

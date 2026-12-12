@@ -577,6 +577,26 @@ def _batch_trigger(phases, cfg, routine_ids, now):
     return None
 
 
+def _source_models_compatible(runtime, project, frozen):
+    """A batch's representative cannot silently choose a model for a different root."""
+    if runtime.admin_policy(project)["model_mode"] != "current":
+        return True
+    ids = frozen["phase_ids"]
+    if not ids or len(ids) > 20:
+        return False
+    # Same boundary as resolve_admin_executor(current). Validate the other
+    # members in one bounded lookup without probing the CLI for each phase.
+    rows = runtime.db.execute(
+        "SELECT p.conversation,m.model FROM review_phases p "
+        "JOIN admin_model_observations m ON m.project=p.project AND m.host_scope=p.host_scope "
+        "AND m.session_epoch=p.session_epoch AND m.conversation=p.conversation AND m.active=1 "
+        "WHERE p.project=? AND p.host_scope=? AND p.session_epoch=? AND p.governance_epoch=? "
+        "AND p.id IN (" + ",".join("?" for _ in ids) + ")",
+        (project, runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch(), *ids)).fetchall()
+    return (len(rows) == len(ids) and len({row["model"] for row in rows}) == 1
+            and any(row["conversation"] == frozen["executor_conversation"] for row in rows))
+
+
 def prepare(runtime, project, *, force=False, _page_budget=3):
     """Called only in a writer transaction; viewing status never creates jobs."""
     from .review_evidence import prefer_short_refs, raw_packet
@@ -612,6 +632,16 @@ def prepare(runtime, project, *, force=False, _page_budget=3):
         if not changed and not active:
             frozen = json.loads(old["packet"])
             changed = _batch_sources_invalidated(runtime, project, old, frozen)
+            if not changed and not _source_models_compatible(runtime, project, frozen):
+                # An explicitly reopened paid attempt must not fan out into
+                # multiple new calls. Keep its original evidence and identity.
+                if runtime.db.execute("SELECT 1 FROM admin_calls WHERE project=? AND problem=? "
+                                      "AND state NOT IN ('not_started','deduplicated') LIMIT 1",
+                                      (project, old["problem_id"])).fetchone():
+                    runtime.db.execute("UPDATE phase_review_batches SET state='executor_waiting' WHERE problem_id=?",
+                                       (old["problem_id"],))
+                    continue
+                changed = True
         if not changed and not active:
             try:
                 live_cfg = _review_configuration(runtime.admin_effective_config(project),
@@ -891,6 +921,10 @@ def prepare(runtime, project, *, force=False, _page_budget=3):
         held_fresh = {identity for identity in ids if fresh_requires_continuation and identity in fresh_ids
                       and not scan_updates[identity]["included"].intersection(retained)}
         body["phase_ids"] = [identity for identity in ids if identity not in held_fresh]
+        if held_fresh and body["phase_ids"]:
+            remaining = [row for row in phases if row["id"] not in held_fresh]
+            body["executor_conversation"] = next((row["conversation"] for row in reversed(remaining)
+                if row["id"] not in routine_ids), remaining[-1]["conversation"])
         # Removing a representative can also remove its duplicate-reuse proof.
         # Account for those diagnostics before the final size check, not after.
         body["omitted_problem_ids"] = (base_omitted_ids + removed_ids + unsupported_ids)[:32]
@@ -975,6 +1009,8 @@ def packet(runtime, project, problem_id, *, _local_recheck=False):
     frozen = json.loads(row["packet"])
     if _batch_sources_invalidated(runtime, project, row, frozen):
         raise ContractError("phase review source invalidated")
+    if not _source_models_compatible(runtime, project, frozen):
+        raise ContractError("phase review source model changed")
     return frozen
 
 

@@ -96,6 +96,76 @@ class CodexFailureDiagnosticTests(unittest.TestCase):
     def test_lowercase_cli_prefix_and_utf8_bytes_are_supported(self):
         self.assert_reason(codex_text_failure(b"error: unexpected argument '--bad' found\n"), "invalid_arguments")
 
+    def test_explicit_error_fields_and_direct_detail_are_classified(self):
+        for code, reason in (
+            ("model_not_supported", "model_unavailable"), ("model_access_denied", "model_unavailable"),
+            ("refresh_token_expired", "invalid_credential"), ("refresh_token_revoked", "invalid_credential"),
+            ("usage_limit_exceeded", "provider_quota_exceeded"), ("rate_limited", "provider_quota_exceeded"),
+        ):
+            with self.subTest(code=code):
+                self.assert_reason(codex_failure({"type": "turn.failed", "error": {"code": code}}), reason)
+        self.assert_reason(codex_failure({"type": "error", "http_status_code": 429}),
+                           "provider_quota_exceeded", 429)
+        self.assert_reason(codex_failure({"type": "turn.failed", "error": {
+            "detail": 'The requested model "test-1" is not available for your account.'}}), "model_unavailable")
+        self.assert_reason(codex_text_failure("ERROR: Your access token could not be refreshed because your "
+            "refresh token has expired. Please log out and sign in again."), "invalid_credential")
+        self.assert_reason(codex_failure({"type": "error", "message": "You've hit your usage limit. Upgrade to Pro "
+            "(https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more "
+            "credits or try again at 10:15 AM."}), "provider_quota_exceeded")
+
+    def test_serialized_error_bodies_have_bounded_fields_and_no_text_status_guess(self):
+        for body, reason, status in (
+            ({"detail": "The 'test-1' model is not supported when using Codex with a ChatGPT account."},
+             "model_unavailable", None),
+            ({"error": {"code": "invalid_api_key", "message": "PRIVATE token"}}, "invalid_credential", None),
+            ({"type": "error", "error": {"code": "model_not_found"}, "status": 404}, "model_unavailable", 404),
+            ({"error": {"type": "usage_limit_reached", "http_status": 429}}, "provider_quota_exceeded", 429),
+            ({"error": {"message": "Invalid JSON schema: PRIVATE"}}, "invalid_response_schema", None),
+            ({"error": {"message": "PRIVATE", "status_code": 503}}, "model_request_failed", 503),
+        ):
+            with self.subTest(reason=reason):
+                message = json.dumps(body)
+                self.assert_reason(codex_failure({"type": "turn.failed", "error": {"message": message}}),
+                                   reason, status)
+                self.assert_reason(codex_text_failure("ERROR: " + message), reason, status)
+                self.assertIsNone(codex_text_failure(message))
+        wrapped = ('unexpected status 400 Bad Request: {"error":{"code":"model_not_found"}}, '
+                   'url: https://private.invalid/PRIVATE, cf-ray: PRIVATE, request id: PRIVATE')
+        for value in (codex_failure({"type": "error", "message": wrapped}), codex_text_failure("ERROR: " + wrapped)):
+            self.assert_reason(value, "model_unavailable")
+            self.assertNotIn("PRIVATE", json.dumps(value))
+
+    def test_embedded_messages_cannot_overrule_outer_fields_or_combine_statuses(self):
+        message = json.dumps({"error": {"code": "invalid_api_key", "status": 401}})
+        self.assert_reason(codex_failure({"type": "error", "message": message, "code": "model_not_supported"}),
+                           "model_unavailable")
+        self.assert_reason(codex_failure({"type": "error", "message": message, "status": 403}),
+                           "model_request_failed", 403)
+        self.assert_reason(codex_failure({"type": "error", "message": '{"error":{"status":500}}',
+                           "detail": "Not logged in"}), "invalid_credential")
+
+    def test_only_one_complete_bounded_error_body_is_allowed(self):
+        body = '{"error":{"code":"model_not_found"}}'
+        for message in (
+            "Example: " + body, body + " trailing text", body + body, body + ", url: https://private.invalid",
+            "unexpected status 401 Unauthorized: " + body + ", arbitrary: PRIVATE",
+            "unexpected status 429 Too Many Requests: PRIVATE", '{"detail":"HTTP 401"}',
+            '{"type":"item.completed","error":{"code":"model_not_found"}}',
+            '{"error":{"code":"invalid_api_key","code":"model_not_found"}}',
+            '{"error":{"code":"model_not_found"},"status":NaN}',
+            '{"error":{"error":{"code":"model_not_found"}}}', '{"error":"Not logged in","more":',
+            json.dumps({"error": {"message": body}}), json.dumps({"data": {"code": "invalid_api_key"}}),
+            json.dumps({"detail": "Not logged in\nError: Not logged in"}),
+            json.dumps({"error": {"code": "invalid_api_key", "message": "x" * 4096}}),
+            '{"error":' + "[" * 1500 + "]" * 1500 + "}",
+        ):
+            with self.subTest(prefix=message[:60]):
+                self.assert_reason(codex_failure({"type": "turn.failed", "error": {"message": message}}),
+                                   "model_request_failed")
+                self.assertIsNone(codex_text_failure("ERROR: " + message))
+        self.assertIsNone(codex_failure({"type": "item.completed", "message": body}))
+
     def test_normal_protocol_or_user_content_is_not_an_error(self):
         text = "Error: Your authentication token has expired. Please try signing in again."
         for kind in ("item.completed", "turn.completed", "turn.started", "message", "thinking"):
