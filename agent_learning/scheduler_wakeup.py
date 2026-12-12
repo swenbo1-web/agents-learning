@@ -4,6 +4,14 @@ from __future__ import annotations
 import time
 
 
+# A launcher has one initial wake interval to acknowledge its reservation.
+# Older copies stored the entire run allowance even before a worker started.
+STARTUP_SECONDS = 30
+WORKER_DEADLINE_SQL = (
+    f"CASE WHEN state='reserved' THEN MIN(lease_until,created+{STARTUP_SECONDS}) ELSE lease_until END"
+)
+
+
 def install(runtime):
     runtime.db.execute("""CREATE TABLE IF NOT EXISTS scheduler_wake_requests(
         project TEXT NOT NULL,host_scope TEXT NOT NULL,session_epoch INTEGER NOT NULL,
@@ -74,10 +82,10 @@ def reserve_attempt(runtime, project, *, event_id=None):
     now = time.time()
     if row["next_try"] > now:
         return False
-    if runtime.db.execute("SELECT 1 FROM scheduler_worker WHERE host_epoch=? AND lease_until>?",
+    if runtime.db.execute(f"SELECT 1 FROM scheduler_worker WHERE host_epoch=? AND {WORKER_DEADLINE_SQL}>?",
                           (runtime.host_epoch(), now)).fetchone():
         return False  # A busy lease is not a failed launch or a new retry cost.
-    delay = min(300, 30 * 2 ** min(row["attempts"], 4))
+    delay = min(300, STARTUP_SECONDS * 2 ** min(row["attempts"], 4))
     runtime.db.execute("UPDATE scheduler_wake_requests SET attempts=attempts+1,next_try=? "
         "WHERE project=? AND host_scope=? AND event_id=?", (now + delay, project,
         row["host_scope"], row["event_id"]))

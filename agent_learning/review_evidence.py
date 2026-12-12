@@ -48,7 +48,7 @@ def available_event_sql(event):
 
 def invalidated_case_refs(runtime, project, problem_id):
     return [row[0] for row in runtime.db.execute(
-        "SELECT e.id FROM problem_events p JOIN events e ON e.id=p.event AND e.project=? "
+        "SELECT e.id FROM problem_events p CROSS JOIN events e ON e.id=p.event AND e.project=? "
         f"WHERE p.problem=? AND p.role!='history_related' AND NOT {available_event_sql('e')} ORDER BY e.id",
         (project, problem_id))]
 
@@ -57,7 +57,7 @@ def invalidated_refs(runtime, project, refs):
     from .runtime import encode
 
     return bool(refs and runtime.db.execute(
-        f"SELECT 1 FROM json_each(?) ref JOIN events e ON e.id=ref.value AND e.project=? "
+        f"SELECT 1 FROM json_each(?) ref CROSS JOIN events e ON e.id=ref.value AND e.project=? "
         f"WHERE NOT {available_event_sql('e')} LIMIT 1", (encode(refs), project)).fetchone())
 
 
@@ -93,15 +93,13 @@ def _cases(packet, *, include_parent=False):
 
 def assert_available_review_events(runtime, project, packet, *, source_epoch=None):
     """Fence a frozen model request against invalidation after it was selected."""
-    from .runtime import ContractError, digest, encode
+    from .runtime import ContractError, digest
 
     cases = list(_cases(packet, include_parent=True))
     event_ids = sorted({event["id"] for case in cases
                         for group in _event_groups(case) for event in group
                         if isinstance(event, dict) and isinstance(event.get("id"), str)})
-    if event_ids and runtime.db.execute(
-            f"SELECT 1 FROM json_each(?) ref JOIN events e ON e.id=ref.value AND e.project=? "
-            f"WHERE NOT {available_event_sql('e')} LIMIT 1", (encode(event_ids), project)).fetchone():
+    if invalidated_refs(runtime, project, event_ids):
         raise ContractError("review evidence was invalidated; request a fresh packet")
     for case in cases:
         candidates = case.get("related_candidates") or []

@@ -64,6 +64,48 @@ class ReviewSQLiteCompatibilityTests(unittest.TestCase):
         knowledge, _ = (runtime or self.r)._review_related(self.p, self.problem["id"], query)
         return [item["knowledge_id"] for item in knowledge]
 
+    def test_case_and_file_lookup_ignore_unrelated_project_volume(self):
+        from agent_learning.review_evidence import invalidated_refs
+        db = self.r.db
+        event = db.execute("SELECT event FROM problem_events WHERE problem=?", (self.problem["id"],)).fetchone()[0]
+        with self.r.transaction():
+            links = [(event, "main", "write_target")]
+            for kid, checkout, relation in ((self.alpha, "main", "write_target"),
+                                            (self.beta, "other", "write_target"),
+                                            (self.third, "main", "read_target")):
+                source = db.execute("SELECT p.event FROM problem_events p JOIN knowledge_sources s "
+                                    "ON p.problem=s.problem_id WHERE s.project=? AND s.knowledge_id=?",
+                                    (self.p, kid)).fetchone()[0]
+                links.append((source, checkout, relation))
+            db.executemany("INSERT INTO work_file_links VALUES(?,?,?,'focus.py','focus.py',?,'{}')",
+                           [(self.p, *link) for link in links])
+        self.assertEqual(self.related(""), [self.alpha])
+        before = self.r.review_packet(self.p, self.problem["id"])
+        with self.r.transaction():
+            db.executemany("INSERT INTO events(id,project,conversation,type,outcome,payload,created) "
+                           "VALUES(?,?,'other','PostToolUse','unknown','{}',42)",
+                           ((f"noise-{i}", self.p) for i in range(6000)))
+            db.executemany("INSERT INTO work_file_links VALUES(?,?,'main',?,?,'write_target','{}')",
+                           ((self.p, f"noise-{i}", str(i), str(i)) for i in range(6000)))
+        # Count SQLite VM instructions, not wall time on a particular machine.
+        for operation in ("files", "references", "packet"):
+            with self.subTest(operation=operation):
+                budget = iter(range(60))
+                db.set_progress_handler(lambda: next(budget, None) is None, 1000)
+                try:
+                    if operation == "files":
+                        self.assertEqual(self.related(""), [self.alpha])
+                    elif operation == "references":
+                        self.assertFalse(invalidated_refs(self.r, self.p, [event]))
+                    else:
+                        self.assertEqual(self.r.review_packet(self.p, self.problem["id"]), before)
+                finally:
+                    db.set_progress_handler(None, 0)
+        db.execute("DROP INDEX work_files_target")
+        self.assertEqual(self.r.review_packet(self.p, self.problem["id"]), before)
+        db.execute("UPDATE events SET outcome='invalidated' WHERE id=?", (event,))
+        self.assertTrue(invalidated_refs(self.r, self.p, [event]))
+
     def test_active_old_score_cursor_remains_valid_during_new_reviews(self):
         # The old implementation replaced this exact function while its statement was active.
         self.r.db.create_function("alp_packet_score", 1, lambda body: 7)

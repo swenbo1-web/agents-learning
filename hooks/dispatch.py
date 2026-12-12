@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from typing import Any
 
@@ -33,9 +34,22 @@ def _emit(output: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def _failure(kind: str | None, mode: str | None, code: str) -> None:
+def _runtime_reason(exc: Exception) -> str:
+    if isinstance(exc, sqlite3.Error):
+        from agent_learning.sqlite_policy import is_busy_error
+        return "database_busy" if is_busy_error(exc) else "storage_error"
+    if isinstance(exc, OSError):
+        return "io_error"
+    if isinstance(exc, (TypeError, ValueError)):
+        return "invalid_state"
+    return "unexpected_error"
+
+
+def _failure(kind: str | None, mode: str | None, code: str, *, diagnostic: str = "") -> None:
     # 只输出固定分类；原始输入、路径和异常可能带凭据，不能进入宿主反馈。
     message = "Agent Learning [" + code + "]: " + FAILURES[code]
+    if diagnostic:
+        message += f" ({kind}/{diagnostic})"
     if kind == "PreToolUse" and mode == "enforce":
         _emit({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
@@ -149,6 +163,7 @@ def main(arguments: list[str] | None = None) -> int:
     except Exception:
         _failure(kind, mode, "release_unverified")
         return 0
+    stage = "open_runtime"
     try:
         from agent_learning.runtime import Runtime
 
@@ -162,6 +177,7 @@ def main(arguments: list[str] | None = None) -> int:
             os.environ.update(ALP_HOME=str(home), ALP_CONFIG=str(config))
         runtime = Runtime()
         try:
+            stage = "bind_project"
             if "checkout" not in binding:
                 # 已验证的非 Git 子目录沿用安装根，但保留显式路径别名。
                 runtime.project(binding["workspace"])
@@ -169,12 +185,15 @@ def main(arguments: list[str] | None = None) -> int:
             trusted_mode = explicit_mode or environment_mode
             mode = trusted_mode or ("enforce" if runtime.config["enforce_task_policy"] else "observe")
             runtime.config["enforce_task_policy"] = mode == "enforce"
+            stage = "handle_hook"
             if "checkout" in binding:
                 output = runtime.handle_hook(event, _project_binding=binding)
             else:
                 output = runtime.handle_hook(event)
+            stage = "close_runtime"
         finally:
             runtime.close()
+        stage = "emit_response"
         if not isinstance(output, dict):
             _failure(kind, mode, "response_invalid")
             return 0
@@ -185,7 +204,8 @@ def main(arguments: list[str] | None = None) -> int:
             "worktree_project_rebind_requires_closed_task",
             "worktree_project_rebind_requires_idle_operations",
         }
-        _failure(kind, mode, "worktree_binding_pending" if pending else "runtime_unavailable")
+        _failure(kind, mode, "worktree_binding_pending" if pending else "runtime_unavailable",
+                 diagnostic="" if pending else stage + "/" + _runtime_reason(exc))
     return 0
 
 

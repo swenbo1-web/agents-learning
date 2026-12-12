@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 from .phase_review import scope as phase_scope
+from .scheduler_wakeup import STARTUP_SECONDS, WORKER_DEADLINE_SQL
 
 import json
 import math
+import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 
 
 SCHEDULER_DEFAULTS = {
@@ -109,7 +111,7 @@ class SchedulerMixin:
         # 日额度跨项目共享，因此未启动预留的安全回收也必须覆盖全部项目。
         recover_calls(self)
         now, epoch = time.time(), self.host_epoch()
-        self.db.execute("DELETE FROM scheduler_worker WHERE lease_until<=? OR host_epoch!=?", (now, epoch))
+        self.db.execute(f"DELETE FROM scheduler_worker WHERE {WORKER_DEADLINE_SQL}<=? OR host_epoch!=?", (now, epoch))
         self.db.execute("UPDATE scheduler_jobs SET state='waiting',wait_reason='interrupted',owner=NULL,"
                         "lease_until=NULL,next_due=NULL,updated=? WHERE state='running' "
                         "AND (lease_until<=? OR host_epoch!=?)", (now, now, epoch))
@@ -309,7 +311,24 @@ class SchedulerMixin:
                 "signature=excluded.signature,next_due=excluded.next_due,wait_reason=excluded.wait_reason,updated=excluded.updated",
                 (project, kind, state, signature, due, reason, now, now))
 
-    def scheduler_wake(self, project, *, expected_epoch=None, _phase_guard=None, event_id=None):
+    def _scheduler_wake_due(self, project, cfg):
+        self._scheduler_recover()
+        self._scheduler_refresh(project, cfg)
+        return bool(self.db.execute("SELECT 1 FROM scheduler_jobs WHERE project=? AND state IN ('ready','waiting') "
+                                    "AND next_due<=? LIMIT 1", (project, time.time() + cfg["max_run_seconds"])).fetchone())
+
+    def _scheduler_probe_needed(self, project, cfg):
+        from .admin_control import admission_enabled
+        if cfg["auto_release"] or (cfg["sync_enabled"] and self.config["hindsight"]["enabled"]):
+            return True
+        for scope in self._scheduler_admin_scopes(project):
+            with self._scheduler_host_scope(scope):
+                if self.admin_policy(project)["enabled"] and admission_enabled(self, project):
+                    return True
+        return False
+
+    def scheduler_wake(self, project, *, expected_epoch=None, _phase_guard=None, event_id=None,
+                       _defer_refresh=False):
         cfg = self._scheduler_config()
         self._scheduler_projects(project)
         if not cfg["enabled"]:
@@ -324,10 +343,11 @@ class SchedulerMixin:
                 # Heavy source scans, routing and budgets run in the existing
                 # finite runner, rather than consuming a synchronous Hook.
                 return bool(hinted)
-            self._scheduler_recover()
-            self._scheduler_refresh(project, cfg)
-            return bool(self.db.execute("SELECT 1 FROM scheduler_jobs WHERE project=? AND state IN ('ready','waiting') "
-                                         "AND next_due<=? LIMIT 1", (project, time.time() + cfg["max_run_seconds"])).fetchone())
+            if _defer_refresh:
+                # No durable Stop hint. Move the full eligibility scan off the
+                # SessionStart critical path, keeping its original project gate.
+                return "check_wake" if self._scheduler_probe_needed(project, cfg) else False
+            return self._scheduler_wake_due(project, cfg)
 
     def claim_scheduler_worker(self, *, expected_epoch=None, _phase_guard=None):
         cfg = self._scheduler_config()
@@ -339,13 +359,13 @@ class SchedulerMixin:
                 _phase_guard()
             # Claiming a local launcher does not need to recover every model
             # call or refresh project queues. The runner does that before work.
-            self.db.execute("DELETE FROM scheduler_worker WHERE lease_until<=? OR host_epoch!=?",
+            self.db.execute(f"DELETE FROM scheduler_worker WHERE {WORKER_DEADLINE_SQL}<=? OR host_epoch!=?",
                             (time.time(), self.host_epoch()))
             if self.db.execute("SELECT 1 FROM scheduler_worker").fetchone():
                 return None
             now, token = time.time(), str(uuid.uuid4())
             self.db.execute("INSERT INTO scheduler_worker VALUES(1,?,?,'reserved',?,?)",
-                            (token, self.host_epoch(), now + max(cfg["max_run_seconds"], cfg["max_tick_seconds"]) + 30, now))
+                            (token, self.host_epoch(), now + STARTUP_SECONDS, now))
             return token
 
     def release_scheduler_worker(self, token):
@@ -360,7 +380,7 @@ class SchedulerMixin:
         with self.transaction():
             now = time.time()
             changed = self.db.execute("UPDATE scheduler_worker SET state='running',lease_until=? WHERE token=? AND state='reserved' "
-                "AND host_epoch=? AND lease_until>?", (now + seconds + 30, token, self.host_epoch(), now)).rowcount
+                f"AND host_epoch=? AND {WORKER_DEADLINE_SQL}>?", (now + seconds + 30, token, self.host_epoch(), now)).rowcount
             if not changed:
                 raise ContractError("scheduler worker already started or ownership expired")
 
@@ -368,6 +388,21 @@ class SchedulerMixin:
         self.assert_host_epoch(epoch)
         return self.db.execute("SELECT 1 FROM scheduler_worker WHERE token=? AND state='running' AND host_epoch=? "
                                "AND lease_until>?", (token, epoch, time.time())).fetchone() is not None
+
+    def _scheduler_accept_worker(self, token, seconds, *, background=False):
+        # The parent Stop may still hold the writer for its final projections.
+        # Wait only for acknowledgement and debit the existing runner budget.
+        from .sqlite_policy import busy_timeout
+        wait = busy_timeout(self.db, min(12000, int(seconds * 1000))) if background else nullcontext()
+        try:
+            with wait:
+                self._scheduler_start_worker(token, seconds)
+        except Exception:
+            # A second lock error must not hide the startup error. The short
+            # reservation expires even if we cannot release it here.
+            with suppress(sqlite3.Error), self.transaction():
+                self.db.execute("DELETE FROM scheduler_worker WHERE token=? AND state='reserved'", (token,))
+            raise
 
     @staticmethod
     def _scheduler_summary(result):
@@ -529,39 +564,42 @@ class SchedulerMixin:
         token = self.claim_scheduler_worker()
         if not token:
             return {"status": "busy", "items": [], "processed": 0}
-        try:
-            self._scheduler_start_worker(token, seconds)
-        except Exception:
-            with self.transaction():
-                self.db.execute("DELETE FROM scheduler_worker WHERE token=? AND state='reserved'", (token,))
-            raise
+        self._scheduler_accept_worker(token, seconds)
         try:
             return self._scheduler_tick(project, max_jobs, time.monotonic() + seconds, token, epoch)
         finally:
             self.release_scheduler_worker(token)
 
-    def scheduler_run(self, project=None, max_seconds=None, worker_token=None):
+    def scheduler_run(self, project=None, max_seconds=None, worker_token=None, *, _wake_project=None, _wake_epoch=None):
+        from .runtime import ContractError
+        from .sqlite_policy import busy_timeout
         cfg = self._scheduler_config()
         seconds = _seconds(max_seconds, cfg["max_run_seconds"], 3600)
         self._scheduler_projects(project)
+        probe = _wake_project is not None
+        if probe and (worker_token is not None or type(_wake_epoch) is not int or project not in (None, _wake_project)):
+            raise ContractError("scheduler probe requires the original project and epoch without a worker")
         if not cfg["enabled"]:
             if worker_token:
                 # 禁用后的迟到启动只能取消自己的未启动预留，不能释放活动 runner。
                 with self.transaction():
                     self.db.execute("DELETE FROM scheduler_worker WHERE token=? AND state='reserved'", (worker_token,))
             return {"status": "disabled", "processed": 0, "ticks": 0}
-        token = worker_token or self.claim_scheduler_worker()
+        started, processed, ticks = time.monotonic(), 0, 0
+        if probe:
+            # No global reservation until this project has work. A concurrent
+            # Stop in another project must still be able to launch its runner.
+            with busy_timeout(self.db, min(12000, int(seconds * 1000))):
+                if not self.scheduler_wake(_wake_project, expected_epoch=_wake_epoch):
+                    return {"status": "idle", "processed": 0, "ticks": 0}
+            if time.monotonic() >= started + seconds:
+                return {"status": "completed", "processed": 0, "ticks": 0, "budget_exhausted": True}
+        token = worker_token or self.claim_scheduler_worker(expected_epoch=_wake_epoch)
         if not token:
             return {"status": "busy", "processed": 0, "ticks": 0}
-        started, processed, ticks = time.monotonic(), 0, 0
         admin_run_limits = {}
         exhausted = set()
-        try:
-            self._scheduler_start_worker(token, seconds)
-        except Exception:
-            with self.transaction():
-                self.db.execute("DELETE FROM scheduler_worker WHERE token=? AND state='reserved'", (token,))
-            raise
+        self._scheduler_accept_worker(token, seconds, background=bool(worker_token))
         try:
             epoch, deadline = self.host_epoch(), started + seconds
             while time.monotonic() < deadline:
@@ -592,7 +630,8 @@ class SchedulerMixin:
             item = dict(row)
             item["summary"] = json.loads(item["summary"])
             items.append(item)
-        worker = self.db.execute("SELECT state,host_epoch,lease_until,created FROM scheduler_worker").fetchone()
+        worker = self.db.execute(f"SELECT state,host_epoch,{WORKER_DEADLINE_SQL} AS lease_until,created "
+                                 "FROM scheduler_worker").fetchone()
         now = time.time()
         wakeups = [dict(row) for row in self.db.execute(
             "SELECT w.project,w.host_scope,w.created,w.next_try,w.attempts FROM scheduler_wake_requests w "

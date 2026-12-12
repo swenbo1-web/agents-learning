@@ -1303,8 +1303,16 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         prompt_origin = None
         staged_stop = None
         staged_seal = False
-        with self.transaction():
+        # A lost prompt leaves the previous turn closed and prevents the new
+        # delivery from matching its Stop. Wait only for the first writer at
+        # these boundaries, without replaying an event or delaying tool Hooks.
+        from .sqlite_policy import busy_timeout
+        native_boundary = self.host == "codex" and not agent_id and kind in {"SessionStart", "UserPromptSubmit"}
+        native_start = native_boundary and kind == "SessionStart"
+        initial_wait = busy_timeout(self.db, 3500) if native_boundary else contextlib.nullcontext()
+        with initial_wait, self.transaction():
             epoch = self.assert_session_epoch(expected_epoch)
+            startup_epoch = self.host_epoch() if native_start else None
             if _phase_guard:
                 _phase_guard()
             if (inherited_worktree and not agent_id
@@ -1592,8 +1600,9 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                                    and raw.get("source") in {None, "startup", "resume"}))
         if update_notice_event and kind == "SessionStart":
             schedule_warning = self._schedule_software_update(raw["cwd"])
-        if (not early_wake and (fresh and kind in {"Stop", "SessionStart"} or wake_request is not None)
-                and self.config["scheduler"]["enabled"]):
+        dispatch_wake = (not early_wake and (fresh and kind in {"Stop", "SessionStart"} or wake_request is not None)
+                         and self.config["scheduler"]["enabled"])
+        if dispatch_wake and not native_start:
             warning = self._dispatch_scheduler_wake(project, project_workspace)
             schedule_warning = "\n".join(filter(None, (schedule_warning, warning))) or None
         if fresh and kind == "SessionStart" and not agent_id and raw.get("source") in {None, "startup", "resume"} and self.admin_policy(project)["enabled"] and not self.config["scheduler"]["enabled"]:
@@ -1637,10 +1646,26 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             query = raw.get("prompt", "")
             if prompt_origin and prompt_origin != source_event:
                 query, source_event = "", None
-            text = self._context(project, conversation, query, compact=kind == "SessionStart" and raw.get("source") in {"compact", "clear"},
-                                 agent_id=agent_id, context_handle=access["context_handle"], expected_epoch=access["host_epoch"],
-                                 _outcome=_context_outcome, workspace=raw["cwd"], raw=raw,
-                                 _source_event_id=source_event)
+            try:
+                text = self._context(project, conversation, query, compact=kind == "SessionStart" and raw.get("source") in {"compact", "clear"},
+                                     agent_id=agent_id, context_handle=access["context_handle"], expected_epoch=access["host_epoch"],
+                                     _outcome=_context_outcome, workspace=raw["cwd"], raw=raw,
+                                     _source_event_id=source_event)
+            except sqlite3.OperationalError as exc:
+                from .sqlite_policy import is_busy_error
+                if not native_start or not is_busy_error(exc):
+                    raise
+                # The event transaction committed above. Never replay it or
+                # return an unchecked context from an incomplete assembly.
+                warning = "Agent Learning [event_recorded] (SessionStart/context/database_busy) 启动事件已保存，数据库繁忙，本次未返回知识上下文。"
+                return {"systemMessage": "\n".join(filter(None, (schedule_warning, warning)))}
+            if dispatch_wake and native_start:
+                # Finish the checked context before a finite runner can acquire
+                # the writer. A busy optional wake must not lose that context.
+                with busy_timeout(self.db, 100):
+                    warning = self._dispatch_scheduler_wake(project, project_workspace, defer_refresh=True,
+                                                            expected_epoch=startup_epoch)
+                schedule_warning = "\n".join(filter(None, (schedule_warning, warning))) or None
             if text:
                 result = {"hookSpecificOutput": {"hookEventName": kind, "additionalContext": text[:self.config["injection_max_chars"]]}}
                 if schedule_warning:
@@ -1695,10 +1720,16 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
     def _launch_scheduler(self, workspace, worker_token):
         self._launch_background(workspace, "scheduler-run", ["--all", "--worker-token", worker_token])
 
-    def _dispatch_scheduler_wake(self, project, workspace, *, event_id=None, expected_epoch=None, _phase_guard=None):
+    def _dispatch_scheduler_wake(self, project, workspace, *, event_id=None, expected_epoch=None, _phase_guard=None,
+                                 defer_refresh=False):
         token = None
         try:
-            if self.scheduler_wake(project, expected_epoch=expected_epoch, _phase_guard=_phase_guard, event_id=event_id):
+            wake = self.scheduler_wake(project, expected_epoch=expected_epoch, _phase_guard=_phase_guard,
+                                       event_id=event_id, _defer_refresh=defer_refresh)
+            if wake == "check_wake":
+                # A speculative check must not occupy the shared worker slot.
+                self._launch_background(workspace, "scheduler-run", ["--all", "--check-wake", str(expected_epoch)])
+            elif wake:
                 token = self.claim_scheduler_worker(expected_epoch=expected_epoch, _phase_guard=_phase_guard)
                 if token:
                     self._launch_scheduler(workspace, token)

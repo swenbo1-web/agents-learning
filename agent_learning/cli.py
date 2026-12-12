@@ -119,7 +119,9 @@ def parser():
         if name == "scheduler-tick":
             scheduled.add_argument("--max-jobs", type=int)
         if name == "scheduler-run":
-            scheduled.add_argument("--worker-token", help=argparse.SUPPRESS)
+            launch = scheduled.add_mutually_exclusive_group()
+            launch.add_argument("--worker-token", help=argparse.SUPPRESS)
+            launch.add_argument("--check-wake", type=int, help=argparse.SUPPRESS)
     serve = sub.add_parser("serve")
     serve.add_argument("--host", choices=["codex", "antigravity", "dsh"], default=argparse.SUPPRESS)
     serve.add_argument("--role", choices=["worker", "admin"], default="worker")
@@ -794,7 +796,8 @@ def main(argv=None):
         elif args.command == "scheduler-tick": result = runtime.scheduler_tick(
             None if args.all else project, max_jobs=args.max_jobs, max_seconds=args.max_seconds)
         elif args.command == "scheduler-run": result = runtime.scheduler_run(
-            None if args.all else project, max_seconds=args.max_seconds, worker_token=args.worker_token)
+            None if args.all else project, max_seconds=args.max_seconds, worker_token=args.worker_token,
+            _wake_project=project if args.check_wake is not None else None, _wake_epoch=args.check_wake)
         elif args.command == "session-bind": result = runtime.register_context(project, args.conversation, agent_id=args.agent_id)
         elif args.command == "task": result = runtime.task_update(project, args.conversation, args.goal,
                                                 json.loads(args.scope) if args.scope is not None else None,

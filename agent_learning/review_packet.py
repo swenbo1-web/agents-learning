@@ -159,8 +159,10 @@ class ReviewPacketMixin:
         unavailable = invalidated_case_refs(self, project, problem_id) if total != count else []
         if unavailable:
             problem["summary"] = invalidated_case_summary(problem["summary"])
+        # Keep the small case link set outermost. Otherwise SQLite can test
+        # every project event for availability before checking case membership.
         origin = self.db.execute(
-            "SELECT e.task_write_version,e.task_status FROM events e JOIN problem_events p ON p.event=e.id "
+            "SELECT e.task_write_version,e.task_status FROM problem_events p CROSS JOIN events e ON p.event=e.id "
             f"WHERE p.problem=? AND e.project=? AND {available} AND e.type IN ('Feedback','Stop','PostToolUse') "
             # 系统时钟可能给连续事件同一时点；并列时按真实入库顺序取历史起点。
             "ORDER BY e.created,e.rowid LIMIT 1", (problem_id, project)).fetchone()
@@ -301,7 +303,7 @@ class ReviewPacketMixin:
                 # The bounded window may retain an earlier public delivery while
                 # the real latest Stop or segment is omitted. Never recall from that
                 # stale conclusion merely because it fits the packet budget.
-                latest = self.db.execute("SELECT e.id FROM problem_events p JOIN events e ON e.id=p.event "
+                latest = self.db.execute("SELECT e.id FROM problem_events p CROSS JOIN events e ON e.id=p.event "
                     f"WHERE p.problem=? AND p.role!='history_related' AND e.project=? AND {available} AND (e.type='Stop' OR "
                     "(e.type='PublicMessageSegment' AND json_extract(e.payload,'$.memory_type')='public_summary')) "
                     "ORDER BY e.created DESC,e.id DESC LIMIT 1", (problem_id, project)).fetchone()
@@ -536,9 +538,9 @@ class ReviewPacketMixin:
         knowledge = []
         seen_kids = set()
         # 1. 优先召回同源绑定知识或日后跨会话修改同一目标文件（write_target）的活跃正式知识
-        has_file_links = self.db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_file_links'"
-        ).fetchone()
+        file_schema = {row[0] for row in self.db.execute(
+            "SELECT name FROM sqlite_master WHERE tbl_name='work_file_links' "
+            "AND name IN ('work_file_links','work_files_target')")}
         from .knowledge_store import problem_feedback_target
         problem = self.db.execute("SELECT * FROM problems WHERE project=? AND id=?", (project, problem_id)).fetchone()
         feedback_target = problem_feedback_target(self, project, problem) if problem else (None, None)
@@ -552,16 +554,20 @@ class ReviewPacketMixin:
             "WHERE p.project=? AND p.id=? AND p.knowledge_id=? "
         )
         bound_args = [project, problem_id, project, problem_id, feedback_target[0]]
-        if has_file_links:
+        if "work_file_links" in file_schema:
+            # Start at this case's writes, then look up the same path in the
+            # same checkout. Older read-only stores may lack the derived index.
+            target_index = "INDEXED BY work_files_target " if "work_files_target" in file_schema else ""
             bound_sql += (
                 "UNION "
-                "SELECT DISTINCT k.* FROM problem_events pe "
-                "JOIN work_file_links wfl ON wfl.project=? AND wfl.event_id=pe.event "
-                "JOIN work_file_links kwfl ON kwfl.project=wfl.project AND kwfl.checkout_key=wfl.checkout_key AND kwfl.path_key=wfl.path_key "
-                "JOIN problem_events kpe ON kpe.event=kwfl.event_id "
-                "JOIN knowledge_sources ks ON ks.project=kwfl.project AND ks.problem_id=kpe.problem "
-                "JOIN active a ON a.project=ks.project AND a.id=ks.knowledge_id AND a.revision=ks.revision "
-                "JOIN knowledge k ON k.project=a.project AND k.id=a.id AND k.revision=a.revision "
+                "SELECT k.* FROM problem_events pe "
+                "CROSS JOIN work_file_links wfl ON wfl.project=? AND wfl.event_id=pe.event "
+                f"CROSS JOIN work_file_links kwfl {target_index}ON kwfl.project=wfl.project "
+                "AND kwfl.checkout_key=wfl.checkout_key AND kwfl.path_key=wfl.path_key "
+                "CROSS JOIN problem_events kpe ON kpe.event=kwfl.event_id "
+                "CROSS JOIN knowledge_sources ks ON ks.project=kwfl.project AND ks.problem_id=kpe.problem "
+                "CROSS JOIN active a ON a.project=ks.project AND a.id=ks.knowledge_id AND a.revision=ks.revision "
+                "CROSS JOIN knowledge k ON k.project=a.project AND k.id=a.id AND k.revision=a.revision "
                 "WHERE pe.problem=? AND wfl.relation='write_target' AND kwfl.relation='write_target' "
             )
             bound_args.extend([project, problem_id])

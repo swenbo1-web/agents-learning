@@ -286,11 +286,12 @@ def seal_phase(runtime, project, phase, event_id):
               first_sequence, stop_sequence, first_write, row["delivery_version"])
     from .phase_delivery_groups import chunk_sources, _FIELDS
     fields = ",".join("e." + key for key in _FIELDS)
+    source_limit = 2000
     refs = runtime.db.execute("SELECT " + fields + ",length(e.payload) AS chars,"
         "CASE WHEN e.type='PublicMessageSegment' THEN substr(e.payload,1,6001) END public_payload,"
         "(SELECT conflict FROM operations WHERE project=e.project AND id=e.operation) operation_conflict,"
         "(SELECT decision FROM operations WHERE project=e.project AND id=e.operation) operation_decision" + sources +
-        " ORDER BY COALESCE(origin.created,e.created),e.created,e.rowid LIMIT 2000", params).fetchall()
+        " ORDER BY COALESCE(origin.created,e.created),e.created,e.rowid LIMIT ?", (*params, source_limit)).fetchall()
     chunks = chunk_sources(runtime, project, task, refs)
     cases = []
     for index, chunk in enumerate(chunks):
@@ -299,7 +300,10 @@ def seal_phase(runtime, project, phase, event_id):
         cases.append((problem, chunk))
     from .phase_tool_evidence import attach as attach_tool_context
     attach_tool_context(runtime, project, row, task, stop, cases)
-    total = runtime.db.execute("SELECT COUNT(*)" + sources, params).fetchone()[0]
+    # A short page already contains every matching source in this transaction.
+    total = len(refs)
+    if total == source_limit:
+        total = runtime.db.execute("SELECT COUNT(*)" + sources, params).fetchone()[0]
     runtime.db.execute("UPDATE review_phases SET state='sealed',event_id=?,omitted_sources=? WHERE id=?",
                        (event_id, max(0, total-len(refs)), row["id"]))
     return True
@@ -506,18 +510,15 @@ def _case_source(runtime, project, phase):
 
 
 def _batch_sources_invalidated(runtime, project, batch, frozen):
-    if runtime.db.execute("SELECT 1 FROM json_each(?) ids JOIN review_phases p ON p.id=ids.value "
-                          "JOIN events e ON e.project=p.project AND e.id=p.event_id "
+    if runtime.db.execute("SELECT 1 FROM json_each(?) ids CROSS JOIN review_phases p ON p.id=ids.value "
+                          "CROSS JOIN events e ON e.project=p.project AND e.id=p.event_id "
                           "WHERE p.project=? AND NOT " + available_event_sql("e") + " LIMIT 1",
                           (batch["phase_ids"], project)).fetchone():
         return True
-    from .runtime import encode
+    from .review_evidence import invalidated_refs
     refs = {source["id"] for item in frozen["items"] for key in ("events", "missing_refs")
             for source in item.get(key, ()) if isinstance(source, dict) and isinstance(source.get("id"), str)}
-    return bool(refs and runtime.db.execute(
-        "SELECT 1 FROM json_each(?) refs JOIN events e ON e.id=refs.value "
-        "WHERE e.project=? AND NOT " + available_event_sql("e") + " LIMIT 1",
-        (encode(sorted(refs)), project)).fetchone())
+    return invalidated_refs(runtime, project, sorted(refs))
 
 
 def _scan_progress(runtime, project, phase, cfg):

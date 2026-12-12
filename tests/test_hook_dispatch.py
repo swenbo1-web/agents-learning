@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -43,12 +44,13 @@ class HookDispatchTests(unittest.TestCase):
         (self.home / "config.json").write_text(json.dumps(value), encoding="utf-8")
 
     def invoke(self, body=None, *, arguments=None, environment=None, runtime_error=None,
-               validation_error=None, response=None, buffer=None):
+               validation_error=None, response=None, buffer=None, hook_error=None):
         body = json.dumps(self.event).encode("utf-8") if body is None else body
         output = io.StringIO()
         runtime = Mock()
         runtime.config = {"enforce_task_policy": False}
         runtime.handle_hook.return_value = {} if response is None else response
+        runtime.handle_hook.side_effect = hook_error
         factory = Mock(return_value=runtime, side_effect=runtime_error)
         release = types.ModuleType("agent_learning.release")
         release.validate_entry = Mock(side_effect=validation_error)
@@ -139,6 +141,21 @@ class HookDispatchTests(unittest.TestCase):
             runtime_error=OSError("private-fault-detail"))
         self.assertIn("runtime_unavailable", result["systemMessage"])
         self.assertNotIn("hookSpecificOutput", result)
+
+    def test_session_start_diagnoses_contention_without_replaying_the_hook_or_exposing_details(self):
+        raw = json.dumps(dict(self.event, hook_event_name="SessionStart", source="compact")).encode()
+        for failure, reason in ((sqlite3.OperationalError("database is locked: private-fault-detail"), "database_busy"),
+                                (sqlite3.OperationalError("private-fault-detail"), "storage_error"),
+                                (ValueError("private-fault-detail"), "invalid_state")):
+            with self.subTest(reason=reason):
+                result, runtime, _, _ = self.invoke(raw, arguments=["--event", "SessionStart"], hook_error=failure)
+                message = result["systemMessage"]
+                for token in ("runtime_unavailable", "SessionStart", "handle_hook", reason):
+                    self.assertIn(token, message)
+                self.assertNotIn("private-fault-detail", message)
+                self.assertNotIn("hookSpecificOutput", result)
+                runtime.handle_hook.assert_called_once()
+                runtime.close.assert_called_once()
 
     def test_release_guard_runs_before_runtime_and_fails_closed(self):
         result, _, factory, release = self.invoke(

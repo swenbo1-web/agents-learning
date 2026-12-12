@@ -4,11 +4,12 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from agent_learning.phase_review import configure, policy
-from agent_learning.runtime import Runtime
+from agent_learning.runtime import ContractError, Runtime
 from tests import test_phase_host_integration as fixtures
 
 
@@ -286,6 +287,77 @@ class SchedulerWakeup1452Tests(unittest.TestCase):
         spawn.assert_called_once()
         self.assertNotEqual(first, r.db.execute("SELECT token FROM scheduler_worker").fetchone()[0])
         self.assertIsNotNone(self.intent(r, p))
+
+    def test_unacknowledged_worker_expires_at_first_wake_retry_across_hosts(self):
+        for host in ("codex", "dsh", "antigravity"):
+            with self.subTest(host=host):
+                r, p, send, _, spawn = self.start(host)
+                r.config["scheduler"].update(max_tick_seconds=600, max_run_seconds=3600)
+                with patch("time.time", return_value=time.time()) as clock:
+                    send("stop", turn=1, text="Delivered the original project convention")
+                    spawn.assert_called_once()
+                    first = spawn.call_args.args[1]
+                    request = self.intent(r, p)
+                    self.assertEqual(request["next_try"], clock.return_value + 30)
+                    self.assertEqual(r.scheduler_status(p)["worker"]["lease_until"], request["next_try"])
+                    clock.return_value += 29
+                    send("prompt", turn=2)
+                    spawn.assert_called_once()
+                    clock.return_value += 1
+                    send("prompt", turn=3)
+                    self.assertEqual(spawn.call_count, 2)
+                    second = spawn.call_args.args[1]
+                    self.assertNotEqual(first, second)
+                    self.assertEqual(self.intent(r, p)["event_id"], request["event_id"])
+                    self.assertEqual(self.intent(r, p)["next_try"], clock.return_value + 60)
+                    with self.assertRaises(ContractError):
+                        r.scheduler_run(worker_token=first)
+                    clock.return_value += 29
+                    r._scheduler_start_worker(second, 180)
+                    self.assertEqual(r.scheduler_status(p)["worker"]["lease_until"], clock.return_value + 210)
+                    clock.return_value += 61
+                    send("prompt", turn=4)
+                    self.assertEqual(spawn.call_count, 2)
+                    self.assertTrue(r._scheduler_worker_valid(second, r.host_epoch()))
+                    self.assertEqual(r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
+
+    def test_empty_session_probe_does_not_take_another_projects_stop_reservation(self):
+        r, p, send, _, spawn = self.start()
+        idle = self.root / "idle"
+        idle.mkdir()
+        other = r.project(idle)
+        r.config["scheduler"]["auto_release"] = True
+        with patch.object(r, "_launch_background") as probe:
+            r.handle_hook({"hook_event_name": "SessionStart", "session_id": "idle",
+                           "cwd": str(idle), "source": "resume"})
+        probe.assert_called_once()
+        self.assertIn("--check-wake", probe.call_args.args[2])
+        self.assertIsNone(r.scheduler_status(other)["worker"])
+        send("stop", turn=1, text="Delivered the original project convention")
+        spawn.assert_called_once()
+        self.assertEqual(self.intent(r, p)["attempts"], 1)
+        with patch.object(r, "_scheduler_wake_due", return_value=False):
+            self.assertEqual(r.scheduler_run(_wake_project=other, _wake_epoch=r.host_epoch())["status"], "idle")
+        self.assertEqual(r.db.execute("SELECT token FROM scheduler_worker").fetchone()[0], spawn.call_args.args[1])
+        self.assertEqual(r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
+
+    def test_old_unacknowledged_lease_cannot_keep_a_worker_or_block_the_wake(self):
+        r, p, send, _, spawn = self.start()
+        with patch("time.time", return_value=time.time()) as clock:
+            send("stop", turn=1, text="Delivered the original project convention")
+            abandoned = spawn.call_args.args[1]
+            r.db.execute("UPDATE scheduler_worker SET lease_until=created+210")
+            clock.return_value += 31
+            changes = r.db.total_changes
+            status = r.scheduler_status(p)
+            self.assertEqual(status["pending_wakeups"][0]["state"], "wake_pending")
+            self.assertLessEqual(status["worker"]["lease_until"], clock.return_value)
+            self.assertEqual(r.db.total_changes, changes)
+            with self.assertRaises(ContractError):
+                r._scheduler_start_worker(abandoned, 180)
+            send("prompt", turn=2)
+            self.assertEqual(spawn.call_count, 2)
+            self.assertNotEqual(spawn.call_args.args[1], abandoned)
 
     def test_refresh_acknowledgement_rolls_back_with_derived_jobs(self):
         r, p, send, c, spawn = self.start()

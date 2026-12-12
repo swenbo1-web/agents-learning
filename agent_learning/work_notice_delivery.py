@@ -344,10 +344,21 @@ class FileNoticeGate:
     def _update_key(item, card):
         """Identify a whole file-only notice and its current verified facts."""
         from .runtime import digest
-        if (not item.get("file_state_changed") or not card.get("files")
+        if (not item.get("file_state_changed")
                 or not visible_file_keys(card).issubset(item.get("file_state") or {})
                 or card.get("source_files_unverified")):
             return None
+        restored = ()
+        if not card.get("files"):
+            # Only a pure restoration reminder can be remembered without a
+            # path. It never acknowledges that file or covers its full card.
+            restored = sorted(set(item.get("_restored_file_paths", ())))
+            if (not restored or restored != sorted(item.get("_changed_file_paths", ()))
+                    or item.get("_same_exposed_source") is not True or item.get("_unseen_file_paths")
+                    or not item.get("file_observation", {}).get("complete") or item.get("_notice_members")
+                    or card.get("read_required") is not True or card.get("file_version_changed")
+                    or card.get("related_memories") or card.get("summary")):
+                return None
         identities = []
         for member in item.get("_notice_members", [item]):
             if (member.get("state") not in {"unknown", "reported", "model_reported", "succeeded", "call_completed"}
@@ -374,14 +385,23 @@ class FileNoticeGate:
             # them. A new unshown fact must remain eligible for its own notice.
             identities.append((member["memory_id"], member["revision"], member["source_version"],
                                sorted(set(facts))))
+        if restored:
+            return "restored:" + digest([card, identities, restored])
         return digest([card, identities])
 
     @staticmethod
-    def _unverified_update_facts(item, card):
+    def _unverified_update_facts(item, card, *, persistent_receipt=False):
         """Identify a pure uncertainty warning, independently of delivery policy."""
         paths = item.get("_unverified_file_paths")
+        # A mixed summary may include an old failed step. Only an identical
+        # already-exposed source can share this pathless recheck receipt. This
+        # never acknowledges a hidden path or shortens ephemeral input.
+        stable_failure = (persistent_receipt and item.get("_source_risk_kind") == "source_failed"
+                          and item.get("_same_exposed_source") is True and not item.get("_pending_source_risk")
+                          and item.get("type") == "work_summary" and item.get("state") == "model_reported"
+                          and not card.get("files") and not card.get("related_memories") and not card.get("summary"))
         if (not paths or not card.get("source_files_unverified") or card.get("read_required") is not True
-                or item.get("source_changed") or item.get("_source_risk_kind") in SOURCE_RISK_KINDS
+                or item.get("source_changed") or (item.get("_source_risk_kind") in SOURCE_RISK_KINDS and not stable_failure)
                 or item.get("candidate_reference_risk") or item.get("published_knowledge_risk")
                 or item.get("pending_counterexample_count") or item.get("file_projection_incomplete")
                 or item.get("completion", "complete") != "complete" or not item.get("source_version")
@@ -406,7 +426,7 @@ class FileNoticeGate:
     def _unverified_update_key(cls, item, card):
         """Remember a displayed recheck, without acknowledging omitted file observations."""
         from .runtime import digest
-        facts = cls._unverified_update_facts(item, card)
+        facts = cls._unverified_update_facts(item, card, persistent_receipt=True)
         if facts is None:
             return None
         return "unverified:" + digest([card, item["revision"], item["source_version"], facts])
@@ -497,9 +517,9 @@ class FileNoticeGate:
         previous = self.r.db.execute("SELECT source_version,file_state FROM work_exposures "
             "WHERE project=? AND conversation=? AND agent=? AND memory_id=?",
             (self.project, self.conversation, self.agent, item["memory_id"])).fetchone()
-        if previous is not None:
-            if previous["source_version"] != item["source_version"]:
-                item["source_changed"] = True
+        item["_same_exposed_source"] = bool(previous and previous["source_version"] == item["source_version"])
+        if previous is not None and not item["_same_exposed_source"]:
+            item["source_changed"] = True
         item["_pending_source_risk"] = bool(previous and item.get("_source_risk_kind") in SOURCE_RISK_KINDS
                                              and previous["source_version"] != item["source_version"])
         fallback = json.loads(previous["file_state"]) if previous and previous["file_state"] else {}

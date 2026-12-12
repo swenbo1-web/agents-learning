@@ -59,10 +59,10 @@ class WorkExposureFullCheckTests(unittest.TestCase):
     def state_key(self, root):
         return 'same.py' if root == self.main else checkout_key(root) + ':same.py'
 
-    def context(self, step=0):
+    def context(self, step=0, *, delivery='persistent'):
         with patch('agent_learning.work_notice_delivery.time.time', return_value=self.now + step * 31):
             text = self.r._context(self.p, 'reader', query='parser transaction boundary',
-                context_handle=self.handle, workspace=self.main, tool_only=True)
+                context_handle=self.handle, workspace=self.main, tool_only=True, delivery=delivery)
         return [json.loads(line.split(' ', 1)[1]) for line in text.splitlines() if line.startswith('[工作历史] ')]
 
     def test_public_mcp_tail_file_change_reaches_actual_context(self):
@@ -152,6 +152,41 @@ class WorkExposureFullCheckTests(unittest.TestCase):
         self.assertFalse(any(file.get('version_changed') for card in restored for file in card.get('files', [])))
         self.assertFalse(any(card.get('file_version_changed') for card in restored))
 
+    def test_pathless_verified_restoration_warns_once_without_acknowledging_the_file(self):
+        self.expose_all()
+        baseline = self.exposure()
+        path, saved = self.main / 'same.py', self.base / 'saved.py'
+        path.rename(saved)
+        unavailable = self.context()
+        self.assertTrue(unavailable[0]['source_files_unverified'])
+        missing = self.exposure()
+        self.assertNotEqual(missing['same.py'], baseline['same.py'])
+
+        saved.rename(path)
+        self.r.config['work_memory']['max_context_chars'] = 350
+        first = self.context(1)
+        self.assertEqual(len(first), 1)
+        self.assertTrue(first[0]['file_state_changed'])
+        self.assertFalse(first[0].get('file_version_changed'))
+        self.assertFalse(first[0].get('source_files_unverified'))
+        self.assertNotIn('files', first[0])
+        self.assertEqual(self.context(2), [])
+        self.assertEqual(self.context(2, delivery='ephemeral'), first)
+        self.assertEqual(self.exposure(), missing)
+
+        self.r.config['work_memory']['max_context_chars'] = 1800
+        visible = self.context(3)
+        self.assertEqual(visible_file_keys(visible[0]), {'same.py'})
+        self.assertEqual(self.exposure(), baseline)
+        self.assertEqual(self.context(4), [])
+
+        path.rename(saved)
+        self.assertTrue(self.context(5)[0]['source_files_unverified'])
+        saved.rename(path)
+        self.r.config['work_memory']['max_context_chars'] = 350
+        self.assertEqual(self.context(6), first)
+        self.assertEqual(self.context(7), [])
+
     def test_primary_workspace_switch_retains_original_checkout_identity(self):
         self.expose_all()
         other = self.roots[1]
@@ -217,6 +252,141 @@ class WorkExposureFullCheckTests(unittest.TestCase):
         self.assertEqual(len(source_update), 1)
         self.assertTrue(source_update[0]['source_changed'])
         self.assertNotIn('summary', source_update[0])
+
+    def test_multiple_revisions_cannot_displace_a_different_changed_path_at_delivery(self):
+        sources = []
+        for index, name in enumerate(('alpha.py', 'alpha.py', 'alpha.py', 'beta.py')):
+            path = self.main / name
+            path.write_text('snapshot-' + 'x' * index, encoding='utf-8')
+            raw = {'tool_name': 'apply_patch',
+                   'tool_input': f'*** Begin Patch\n*** Update File: {path}\n*** End Patch',
+                   'tool_response': {'exit_code': 0, 'output': f'saved revision {index}'}}
+            with self.r.transaction():
+                event, _ = self.r._event(self.p, 'author', 'PostToolUse', raw, outcome='succeeded')
+                self.r._work_capture_event(self.p, event['id'], self.main, raw=raw)
+                sources.append(self.r.work_source_snapshot(self.p, event['id']))
+        summary = self.r.record_work_summary(self.p, 'revisions', {
+            'title': 'Multiple edits', 'summary': 'Edited alpha three times, then beta.'}, sources, 'author')
+        row = self.r.db.execute('SELECT * FROM work_memories WHERE project=? AND id=?',
+                                (self.p, summary['memory_id'])).fetchone()
+        for name in ('alpha.py', 'beta.py'):
+            item = self.r._work_item(self.p, row, workspace=self.main, file_paths=[name])
+            self.r.work_record_exposure(self.p, 'reader', [item], method='mcp')
+        baseline = self.exposure()
+        self.assertEqual(set(baseline), {'alpha.py', 'beta.py'})
+        self.assertEqual(self.context(), [])
+        for step, name in enumerate(('beta.py', 'alpha.py', 'beta.py'), 1):
+            (self.main / name).write_text('revised after exposure-' + 'x' * step, encoding='utf-8')
+            cards = self.context(step * 2)
+            self.assertEqual(len(cards), 1)
+            self.assertEqual(visible_file_keys(cards[0]), {name})
+            self.assertEqual(len(cards[0]['files']), 1)
+            self.assertEqual(cards[0]['reference_role'], 'source_update')
+            self.assertNotIn('summary', cards[0])
+            after = self.exposure()
+            self.assertEqual({key for key in after if after[key] != baseline[key]}, {name})
+            self.assertEqual(self.context(step * 2 + 1), [])
+            baseline = after
+
+    def test_old_unavailable_revision_does_not_mask_current_observation_or_restoration(self):
+        path = self.main / 'alpha.py'
+        sources = []
+        for index, action in enumerate(('Delete', 'Add')):
+            if action == 'Add':
+                path.write_text('baseline', encoding='utf-8')
+            raw = {'tool_name': 'apply_patch',
+                   'tool_input': f'*** Begin Patch\n*** {action} File: {path}\n*** End Patch',
+                   'tool_response': {'exit_code': 0, 'output': f'completed step {index}'}}
+            with self.r.transaction():
+                event, _ = self.r._event(self.p, 'author', 'PostToolUse', raw, outcome='succeeded')
+                self.r._work_capture_event(self.p, event['id'], self.main, raw=raw)
+                sources.append(self.r.work_source_snapshot(self.p, event['id']))
+        summary = self.r.record_work_summary(self.p, 'recreated', {
+            'title': 'Recreated alpha', 'summary': 'Removed and then recreated alpha.'}, sources, 'author')
+        server = Server(self.r, self.p, context_handle=self.handle, workspace=self.main)
+        self.addCleanup(server.close)
+        record = server.call('work_memory_read', {'memory_id': summary['memory_id']})
+        self.assertCountEqual([file['version']['status'] for file in record['files']], ['unavailable', 'stat_observed'])
+        self.assertEqual(self.context(), [])
+
+        def check_notice(step, *, changed=False, unavailable=False):
+            cards = self.context(step)
+            self.assertEqual(len(cards), 1)
+            card = cards[0]
+            self.assertEqual(card['reference_role'], 'source_update')
+            self.assertEqual(visible_file_keys(card), {'alpha.py'})
+            self.assertEqual(len(card['files']), 1)
+            self.assertEqual(bool(card.get('file_version_changed')), changed)
+            self.assertEqual(bool(card.get('source_files_unverified')), unavailable)
+            self.assertEqual(bool(card['files'][0].get('version_unverified')), unavailable)
+            self.assertEqual(self.context(step + 1), [])
+
+        original = self.base / 'saved.py'
+        path.rename(original)
+        path.write_text('different current version', encoding='utf-8')
+        check_notice(1, changed=True)
+        path.unlink()
+        check_notice(3, unavailable=True)
+        original.rename(path)
+        check_notice(5)
+
+    def test_old_failed_attempt_does_not_replay_the_same_pathless_summary_warning(self):
+        paths = [self.main / name for name in ('draft.py', 'final.py', 'audit.md')]
+        for path in paths:
+            path.write_text('original', encoding='utf-8')
+        failed = {'tool_name': 'Bash', 'tool_input': {'command': 'run-checks'},
+                  'tool_response': {'exit_code': 1, 'output': 'initial check failed'}}
+        patched = {'tool_name': 'apply_patch', 'tool_input': '*** Begin Patch\n' + ''.join(
+            f'*** Update File: {path}\n' for path in paths) + '*** End Patch',
+            'tool_response': {'exit_code': 0, 'output': 'edits completed'}}
+        sources = []
+        with self.r.transaction():
+            for raw, outcome in ((failed, 'failed'), (patched, 'succeeded')):
+                event, _ = self.r._event(self.p, 'author', 'PostToolUse', raw, outcome=outcome)
+                self.r._work_capture_event(self.p, event['id'], self.main, raw=raw)
+                sources.append(self.r.work_source_snapshot(self.p, event['id']))
+        summary = self.r.record_work_summary(self.p, 'mixed-outcomes', {
+            'title': 'Draft review', 'summary': 'Initial check failed before the edits.'}, sources, 'author')
+        server = Server(self.r, self.p, context_handle=self.handle, workspace=self.main)
+        self.addCleanup(server.close)
+        server.call('work_memory_read', {'memory_id': summary['memory_id']})
+        baseline = self.exposure()
+        self.assertEqual(len(baseline), 3)
+
+        self.r.config['work_memory']['max_context_chars'] = 420
+        paths[0].unlink()
+        first = self.context()
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]['state'], 'model_reported')
+        self.assertTrue(first[0]['source_files_unverified'])
+        self.assertNotIn('files', first[0])
+        self.assertNotIn('summary', first[0])
+        self.assertEqual(self.context(1), [])
+        self.assertEqual(self.exposure(), baseline)
+
+        # A different unavailable path must warn even when the rendered text is identical.
+        paths[1].unlink()
+        self.assertEqual(self.context(2), first)
+        self.assertEqual(self.context(3), [])
+        self.r.config['work_memory']['max_context_chars'] = 1800
+        shown = self.context(4)
+        self.assertEqual(visible_file_keys(shown[0]), {'draft.py', 'final.py'})
+        self.assertEqual(self.context(5), [])
+        paths[0].write_text('restored', encoding='utf-8')
+        restored = self.context(6)
+        self.assertEqual(visible_file_keys(restored[0]), {'draft.py'})
+        self.assertFalse(restored[0].get('file_version_changed'))
+        self.assertEqual(self.context(7), [])
+
+        self.r.config['work_memory']['max_context_chars'] = 420
+        paths[0].unlink()
+        self.assertEqual(self.context(8), first)
+        self.assertEqual(self.context(9), [])
+        self.r.db.execute('UPDATE events SET payload=? WHERE id=?',
+                          (json.dumps({'error': 'corrected failure evidence'}), sources[0]['event_id']))
+        changed = self.context(10)
+        self.assertTrue(changed[0]['source_changed'])
+        self.assertNotIn('summary', changed[0])
 
     def test_stale_derived_status_cannot_override_independently_updated_core(self):
         self.expose_all()

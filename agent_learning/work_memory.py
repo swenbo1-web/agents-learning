@@ -1011,7 +1011,7 @@ class WorkMemoryMixin:
 
     def _work_item(self, project, row, *, workspace=None, file_paths=None, preview_query=None,
                    _previous_file_state=None, _file_versions=None, _file_roots=None,
-                   _source_projection=None, _include_source_risk=False):
+                   _source_projection=None, _include_source_risk=False, _preview_mode=None):
         from .runtime import digest
         source_item, source_files, risk_kind = (_source_projection if _source_projection is not None else
             self._work_source_item(project, row, preview_query=preview_query))
@@ -1020,6 +1020,17 @@ class WorkMemoryMixin:
         if focus:
             files.sort(key=lambda item: (item["relative_path"] not in focus and _file_focus_key(item) not in focus,
                                          item["checkout_key"], item["relative_path"], item["relation"]))
+        # Recall and delivery must spend the preview budget on the same file
+        # identities. Several historical edits of one file are still separate
+        # evidence in the source and in explicit reads.
+        history = {}
+        if _preview_mode or _previous_file_state:
+            for file in files:
+                key = _file_focus_key(file)
+                if _preview_mode == "transition" and focus and key not in focus:
+                    continue
+                history.setdefault(key, []).append(file)
+            files = [group[0] for group in history.values()]
         roots = (_file_roots if _file_roots is not None else file_workspace_roots(self, project, workspace)) if workspace else []
         primary_key = next((root["checkout_key"] for root in roots if root.get("primary")), None)
         versions = {} if _file_versions is None else _file_versions
@@ -1033,9 +1044,14 @@ class WorkMemoryMixin:
                 versions[identity] = current_file_version(item["relative_path"], workspace,
                     file_checkout=item["checkout_key"], roots=roots)
             item["current_version"] = versions[identity]
-            comparison = compare_file_versions(item["version"], item["current_version"])
-            item["version_changed"] = comparison["changed"]
-            if comparison["unverified"]:
+            comparisons = [compare_file_versions(link["version"], item["current_version"])
+                           for link in history.get(_file_focus_key(item), [item])]
+            item["version_changed"] = any(check["changed"] for check in comparisons)
+            # A transition compares the current stat with the displayed
+            # baseline. An older unavailable revision must not mask a verified
+            # restoration. General history indices still flag incomplete history.
+            uncertain = all if _previous_file_state or _preview_mode == "transition" else any
+            if uncertain(check["unverified"] for check in comparisons):
                 item["version_unverified"] = True
             observed[state_key(item)] = digest(item["current_version"])
         file_observation = None
@@ -2046,8 +2062,10 @@ class WorkMemoryMixin:
         for item in items[:20]:
             row = self.db.execute("SELECT * FROM work_memories WHERE project=? AND id=?", (project, item.get("memory_id"))).fetchone()
             if row is not None and row["revision"] == item.get("revision"):
+                refresh_notice = isinstance(item.get("file_observation"), dict) and bool(item.get("file_state_changed"))
                 current = self._work_item(project, row, workspace=workspace, file_paths=item.get("file_focus"),
-                                          preview_query=item.get("_preview_query"), _include_source_risk=True)
+                                          preview_query=item.get("_preview_query"), _include_source_risk=True,
+                                          _preview_mode="transition" if refresh_notice else "index")
                 if current["state"] == "invalidated":
                     continue
                 if isinstance(item.get("file_observation"), dict):
@@ -2093,6 +2111,10 @@ class WorkMemoryMixin:
                     # Files may have changed again since recall. Recompute the
                     # transition against current exposure, not recalled paths.
                     _notice_gate.annotate(current)
+                    if refresh_notice and not current.get("source_changed") and not current.get("file_state_changed"):
+                        # Another delivery may have covered the transition
+                        # during recall. Do not turn it into an unrelated index.
+                        continue
                 elif (item.get("_pending_source_risk") and current.get("_source_risk_kind")
                       and current["source_version"] == item["source_version"]):
                     current["_pending_source_risk"] = True

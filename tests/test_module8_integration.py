@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -143,6 +144,136 @@ class Module8IntegrationTests(unittest.TestCase):
              patch.object(self.r, "_launch_scheduler") as spawn:
             self.r.handle_hook({"hook_event_name": "SessionStart", "session_id": "chat", "cwd": str(self.work), "source": "resume"})
         spawn.assert_called_once_with(str(self.work), "reserved-worker")
+
+    def test_codex_session_context_precedes_background_queue_probe(self):
+        self.r.config["scheduler"].update(enabled=True, auto_release=True)
+        for source in ("resume", "compact"):
+            with self.subTest(source=source), patch.object(self.r, "_launch_background") as launch, \
+                    patch.object(self.r, "_scheduler_refresh", side_effect=AssertionError("foreground queue scan")):
+                result = self.r.handle_hook({"hook_event_name": "SessionStart", "session_id": "chat",
+                                             "cwd": str(self.work), "source": source})
+                self.assertIn("context_handle", result["hookSpecificOutput"]["additionalContext"])
+                launch.assert_called_once()
+                args = launch.call_args.args[2]
+                self.assertIn("--check-wake", args)
+                self.assertEqual(int(args[args.index("--check-wake")+1]), self.r.host_epoch())
+                self.assertNotIn("--worker-token", args)
+                self.assertIsNone(self.r.scheduler_status(self.p)["worker"])
+                with patch.object(Runtime, "scheduler_run", return_value={"status": "idle"}) as run:
+                    self.assertEqual(self.cli("scheduler-run", *args)[0], 0)
+                run.assert_called_once_with(None, max_seconds=None, worker_token=None,
+                                            _wake_project=self.p, _wake_epoch=self.r.host_epoch())
+
+    def test_deferred_probe_cannot_wake_other_projects_if_origin_has_no_work(self):
+        self.r.config["scheduler"]["enabled"] = True
+        with patch.object(self.r, "_scheduler_tick") as tick, patch.object(self.r, "claim_scheduler_worker") as claim:
+            result = self.r.scheduler_run(_wake_project=self.p, _wake_epoch=self.r.host_epoch())
+            with self.assertRaisesRegex(ContractError, "reconnect_required"):
+                self.r.scheduler_run(_wake_project=self.p, _wake_epoch=self.r.host_epoch()+1)
+        self.assertEqual(result["processed"], 0)
+        tick.assert_not_called()
+        claim.assert_not_called()
+        self.assertIsNone(self.r.scheduler_status(self.p)["worker"])
+
+    def test_two_cold_starts_leave_the_worker_available_for_the_busy_project(self):
+        second = self.home.parent / "second"
+        second.mkdir()
+        other = self.r.project(second)
+        self.r.config["scheduler"].update(enabled=True, auto_release=True)
+        with patch.object(self.r, "_launch_background") as launch:
+            for workspace in (self.work, second):
+                self.r.handle_hook({"hook_event_name": "SessionStart", "session_id": workspace.name,
+                                    "cwd": str(workspace), "source": "resume"})
+        self.assertEqual(launch.call_count, 2)
+        self.assertIsNone(self.r.scheduler_status(self.p)["worker"])
+        epoch = self.r.host_epoch()
+        with patch.object(self.r, "_scheduler_wake_due", side_effect=lambda p, cfg: p == other), \
+                patch.object(self.r, "_scheduler_tick", return_value={"processed": 0,
+                             "admin_run_exhausted_projects": []}) as tick:
+            self.assertEqual(self.r.scheduler_run(_wake_project=self.p, _wake_epoch=epoch)["status"], "idle")
+            self.assertEqual(self.r.scheduler_run(_wake_project=other, _wake_epoch=epoch)["ticks"], 1)
+        tick.assert_called_once()
+        self.assertIsNone(self.r.scheduler_status(other)["worker"])
+
+    @contextlib.contextmanager
+    def competing_writer(self):
+        # Make the normal connection wait shorter than a real, transient write.
+        from agent_learning.sqlite_policy import busy_timeout
+        writer = sqlite3.connect(self.home / "runtime.sqlite3", check_same_thread=False)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            with busy_timeout(self.r.db, 20):
+                timer = threading.Timer(0.25, writer.rollback)
+                timer.start()
+                try:
+                    yield
+                    self.assertEqual(self.r.db.execute("PRAGMA busy_timeout").fetchone()[0], 20)
+                finally:
+                    timer.join()
+        finally:
+            writer.close()
+
+    def test_codex_session_start_waits_for_transient_writer_only_once(self):
+        with self.competing_writer():
+            result = self.r.handle_hook({"hook_event_name": "SessionStart", "session_id": "new-chat",
+                                         "cwd": str(self.work), "source": "compact"})
+        self.assertIn("context_handle", result["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM events WHERE project=? AND conversation=? "
+                                          "AND type='SessionStart'", (self.p, "new-chat")).fetchone()[0], 1)
+
+    def test_prompt_waits_for_writer_and_only_matching_stop_can_close_new_delivery(self):
+        from agent_learning.phase_review import configure
+        configure(self.r, self.p, {"mode": "phase"}, 0)
+        common = {"session_id": "handoff", "cwd": str(self.work)}
+        def send(kind, turn, **body):
+            return self.r.handle_hook(dict(common, hook_event_name=kind, turn_id=turn, **body))
+        send("UserPromptSubmit", "old", prompt="Check the previous result")
+        send("Stop", "old", last_assistant_message="Previous result checked")
+        with self.competing_writer():
+            send("UserPromptSubmit", "new", prompt="Review the new project convention")
+        task = self.r.task_update(self.p, "handoff", "Review the new project convention", new_task=True)
+        self.r.task_update(self.p, "handoff", task["goal"], status="delivered")
+        query = ("SELECT b.stop_event FROM review_phases p JOIN phase_delivery_turns b ON b.phase_id=p.id "
+                 "WHERE p.project=? AND p.task_id=?")
+        send("Stop", "old", last_assistant_message="Delayed previous result")
+        self.assertIsNone(self.r.db.execute(query, (self.p, task["id"])).fetchone()[0])
+        send("Stop", "new", last_assistant_message="Verified the new convention")
+        stop = self.r.db.execute(query, (self.p, task["id"])).fetchone()[0]
+        self.assertIsNotNone(stop)
+        self.assertEqual(self.r.db.execute("SELECT task_id FROM events WHERE id=?", (stop,)).fetchone()[0], task["id"])
+
+    def test_context_lock_after_startup_commit_does_not_replay_or_return_unchecked_context(self):
+        event = {"hook_event_name": "SessionStart", "session_id": "late-lock", "cwd": str(self.work), "source": "resume"}
+        with patch.object(self.r, "_context", side_effect=sqlite3.OperationalError("database is locked: hidden")) as ctx:
+            result = self.r.handle_hook(event)
+        ctx.assert_called_once()
+        self.assertEqual(set(result), {"systemMessage"})
+        self.assertIn("[event_recorded] (SessionStart/context/database_busy)", result["systemMessage"])
+        self.assertNotIn("hidden", result["systemMessage"])
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM events WHERE project=? AND conversation=? "
+                                          "AND type='SessionStart'", (self.p, "late-lock")).fetchone()[0], 1)
+        with patch.object(self.r, "_context", side_effect=sqlite3.OperationalError("no such table")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.r.handle_hook(event)
+
+    def test_optional_scheduler_contention_does_not_discard_ready_context(self):
+        self.r.config["scheduler"]["enabled"] = True
+        with patch.object(self.r, "scheduler_wake", side_effect=sqlite3.OperationalError("database is locked")):
+            result = self.r.handle_hook({"hook_event_name": "SessionStart", "session_id": "optional",
+                                         "cwd": str(self.work), "source": "compact"})
+        self.assertIn("context_handle", result["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("事件已保存", result["systemMessage"])
+
+    def test_background_ack_waits_for_stop_writer_before_tick(self):
+        self.r.config["scheduler"]["enabled"] = True
+        token = self.r.claim_scheduler_worker()
+        with self.competing_writer(), patch.object(self.r, "_scheduler_tick", return_value={
+                "processed": 0, "admin_run_exhausted_projects": []}) as tick:
+            result = self.r.scheduler_run(worker_token=token)
+        self.assertEqual(result["ticks"], 1)
+        tick.assert_called_once()
+        self.assertIsNone(self.r.scheduler_status(self.p)["worker"])
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
 
     def test_stop_uses_scheduler_instead_of_legacy_dispatch(self):
         self.r.config["scheduler"]["enabled"] = True
