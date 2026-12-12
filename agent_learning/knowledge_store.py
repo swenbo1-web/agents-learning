@@ -405,8 +405,8 @@ class KnowledgeStoreMixin:
                 evidence.append({"event_id": ref, "outcome": "missing", "health": "missing", "current_tool_success": False})
                 continue
             invalidated = not row["source_available"]
-            health = ("conflicted" if invalidated or row["conflict"] else
-                      "denied" if row["decision"] == "denied" else "valid")
+            health = ("conflicted" if invalidated or row["conflict"] or row["outcome"] == "conflict" else
+                      "denied" if row["decision"] == "denied" or row["outcome"] == "denied" else "valid")
             lineage = source_state(self, project, [ref], evaluation=_lineage_evaluation)
             if lineage["blocked"]:
                 health = "conflicted"
@@ -443,7 +443,11 @@ class KnowledgeStoreMixin:
                             "health": self._source_health(evidence), "current_tool_success": any(item["current_tool_success"] for item in evidence),
                             "evidence": evidence})
             for item in evidence:
-                combined[item["event_id"]] = item
+                # An event can be linked to several source cases. A valid link
+                # in one case cannot repair a missing link in another.
+                previous = combined.get(item["event_id"])
+                if previous is None or self._source_health((previous, item)) != previous["health"]:
+                    combined[item["event_id"]] = item
         if not sources:
             # 迁移无法恢复某个旧来源时仍可展示历史证据，但不会凭空生成 source。
             combined = {item["event_id"]: item for item in self._source_evidence(project, body["evidence_refs"], body.get("problem_id"),
@@ -455,7 +459,7 @@ class KnowledgeStoreMixin:
                 **{k: body[k] for k in ("title", "content", "category", "applicability", "limitations", "validation_level")},
                 "knowledge_kind": body.get("knowledge_kind", "solution"), "metadata": metadata(body.get("metadata")),
                 "knowledge_tier": knowledge_tier(body),
-                "sources": sources, "source_health": self._source_health(evidence),
+                "sources": sources, "source_health": self._source_health(sources or evidence),
                 "current_tool_success": any(item["current_tool_success"] for item in evidence), "evidence": evidence,
                 "source_version": source_version[0] if source_version else 0,
                 "problem_changed": any(source["problem_changed"] for source in sources),

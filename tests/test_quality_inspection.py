@@ -64,6 +64,29 @@ class QualityInspectionTests(unittest.TestCase):
                          [{"host_scope": "codex:default", "current": 1, "historical": 1, "unknown": 0}])
         self.assertEqual(result["projects"][0]["events"]["status"], "ok")
 
+    def test_summary_counts_projects_separately_even_without_examples(self):
+        for project in (self.p, "zzz"):
+            self.r.db.execute("INSERT INTO knowledge VALUES(?, 'same-id', 1, '{}', 1)", (project,))
+            self.r.db.execute("INSERT INTO active VALUES(?, 'same-id', 1)", (project,))
+            cards = json.dumps([{"kind": kind, "item_id": "same", "digest": "same", "chars": chars}
+                                for kind, chars in (("work_index", 40), ("file_update", 50))])
+            for i in range(2):
+                self.r.db.execute("INSERT INTO context_output_observations VALUES(?,?, 'c','','host',1,'s','task',"
+                                  "1,'',1,'persistent',90,'raw',?,strftime('%s','now'))",
+                                  (f"{project}-{i}", project, cards))
+        report = inspect_quality(self.home, all_projects=True, examples=0)
+        context = report["page_summary"]["context"]
+        self.assertEqual(context["cards_by_kind"], {"work_index": 4, "file_update": 4})
+        self.assertEqual(context["repeats_by_kind"], {"work_index": 2, "file_update": 2})
+        self.assertEqual(context["repeat_chars_by_kind"], {"work_index": 80, "file_update": 100})
+        self.assertFalse(context["truncated"])
+        self.assertEqual(report["page_summary"]["review_priority"],
+                         {"checked": 2, "recommended": 2, "by_reason": {"source_risk": 2}, "truncated": False})
+        for project in report["projects"]:
+            self.assertEqual(project["review_priority"]["recommended"], 1)
+            self.assertEqual(project["review_priority"]["examples"], [])
+        self.assertEqual(report["database_changes"], 0)
+
     def test_interrupted_source_query_keeps_completed_sections_and_reports_partial(self):
         self.r.db.executemany("INSERT INTO work_memories VALUES(?,?,NULL,1,'{}','hash','ws','c',NULL,NULL,NULL,1)",
                              [(self.p, "first"), (self.p, "second")])
@@ -103,5 +126,7 @@ class QualityInspectionTests(unittest.TestCase):
         self.assertEqual(result["projects"][0]["reason"], "query_budget_exceeded")
         self.assertEqual(result["projects"][1]["status"], "ok")
         self.assertEqual(result["page_summary"]["projects_unavailable"], 1)
+        self.assertTrue(result["page_summary"]["review_priority"]["truncated"])
+        self.assertTrue(result["page_summary"]["context"]["truncated"])
         self.assertEqual(result["page_summary"]["projects_checked"], 1)
         self.assertEqual(result["database_changes"], 0)

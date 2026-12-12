@@ -77,6 +77,12 @@ def _work_file_risk(item):
                        for file in files))
 
 
+def _work_source_recheck(item):
+    """Keep disputed history auditable without repeating it as a suggestion."""
+    return bool(item.get("state") in {"missing", "conflicted", "denied", "source_changed", "invalidated"}
+                or item.get("candidate_reference_risk") or item.get("published_knowledge_risk"))
+
+
 def _work_prompt_metadata(item):
     return item.get("type") in {"user_request", "user_correction"} and (
         _is_thread_wrapper(item.get("summary", ""))
@@ -933,10 +939,14 @@ class WorkMemoryMixin:
         operation = self.db.execute("SELECT * FROM operations WHERE project=? AND id=?",
             (project, event.get("operation"))).fetchone() if event.get("operation") else None
         current = dict(operation) if operation else {}
-        state = "conflicted" if current.get("conflict") or current.get("state") == "conflict" else (
-            "denied" if current.get("decision") == "denied" else current.get("observation", event["outcome"]))
-        if event["type"] in {"Stop", "UserPromptSubmit", "PublicMessageSegment"}:
+        if current.get("conflict") or current.get("state") == "conflict" or event["outcome"] == "conflict":
+            state = "conflicted"
+        elif current.get("decision") == "denied" or event["outcome"] == "denied":
+            state = "denied"
+        elif event["type"] in {"Stop", "UserPromptSubmit", "PublicMessageSegment"}:
             state = "reported"
+        else:
+            state = current.get("observation", event["outcome"])
         signature = {key: current.get(key) for key in ("decision", "observation", "conflict", "state", "last_event")}
         return {"event_id": event_id, "capture_digest": event.get("capture_digest") or digest(json.loads(event["payload"])),
                 "state": state, "source_version": digest([event["id"], event["payload"], signature])}
@@ -968,9 +978,11 @@ class WorkMemoryMixin:
                      "title": "工作记录来源已失效", "summary": "", "files_count": 0}, [], "source_invalidated")
         mismatch = any(snapshot.get("capture_digest") != source["source_hash"] for source, snapshot in zip(sources, snapshots))
         changed = any(snapshot["source_version"] != source["source_version"] for source, snapshot in zip(sources, snapshots))
-        state = ("missing" if any(s["state"] == "missing" for s in snapshots) else "source_changed" if mismatch else
-                 "conflicted" if any(s["state"] == "conflicted" for s in snapshots) else
-                 "denied" if any(s["state"] == "denied" for s in snapshots) else
+        dependency_states = {s["state"] for s in dependencies}
+        state = ("missing" if not sources or "missing" in dependency_states else
+                 "conflicted" if "conflicted" in dependency_states else
+                 "denied" if "denied" in dependency_states else
+                 "source_changed" if mismatch else
                  "source_changed" if row["event_id"] is None and changed else
                  snapshots[0]["state"] if row["event_id"] is not None and len(snapshots) == 1 else "model_reported")
         files = []
@@ -1011,15 +1023,19 @@ class WorkMemoryMixin:
         # Keep healthy legacy fingerprints stable; only append the missing risk.
         if mismatch:
             source_identity.append({"capture_state": state})
-        risk_kind = ("source_missing" if any(snapshot["state"] == "missing" for snapshot in snapshots) else
+        if state in {"missing", "conflicted", "denied"} and not any(s["state"] == state for s in snapshots):
+            source_identity.append({"dependency_state": state})
+        risk_kind = ("source_missing" if state == "missing" else
                      "capture_mismatch" if mismatch else
-                     "operation_conflict" if any(snapshot["state"] == "conflicted" for snapshot in snapshots) else
-                     "operation_denied" if any(snapshot["state"] == "denied" for snapshot in snapshots) else
+                     "operation_conflict" if state == "conflicted" else
+                     "operation_denied" if state == "denied" else
                      "source_failed" if any(snapshot["state"] == "failed" for snapshot in snapshots) else
+                     "summary_source_changed" if state == "source_changed" else
                      "candidate_reference_risk" if reference_risks else
                      "published_knowledge_risk" if publication_risks else None)
         return ({"memory_id": row["id"], "revision": row["revision"],
                 "source_version": digest(source_identity), "state": state,
+                **({"automatic_eligible": False} if state in {"missing", "conflicted", "denied", "source_changed"} else {}),
                 **({"automatic_eligible": False, "file_projection_incomplete": True}
                    if body.get("coverage", {}).get("file_projection_complete") is False else {}),
                 **({"candidate_reference_risk": reference_risks, "automatic_eligible": False} if reference_risks else {}),
@@ -1126,7 +1142,10 @@ class WorkMemoryMixin:
         result = dict(source_item, files=visible_files, file_state=file_state, file_focus=sorted(focus))
         # The source identity is cached, but a filename-focused index keeps
         # the same title ordering as its visible file relationship preview.
-        if result["state"] != "invalidated":
+        if _work_source_recheck(result):
+            result.update(title="工作历史来源需复核", summary="", reference_status="source_recheck",
+                          automatic_eligible=False)
+        else:
             result["title"] = _work_display_title(_body_projection(row), files)
         if file_observation is not None:
             result["file_observation"] = file_observation
@@ -1309,7 +1328,7 @@ class WorkMemoryMixin:
                     roots=file_workspace_roots(self, project, workspace)) if file_path and workspace else None
                 card = self._work_item(project, row, workspace=workspace,
                                        file_paths=[_file_focus_key(target)] if target else None)
-                if _work_file_risk(card):
+                if not _work_source_recheck(card) and _work_file_risk(card):
                     card.update(title="历史文件资料，需复核", summary="", reference_status="file_recheck")
                 elif _work_prompt_metadata(card):
                     card.update(title="历史对话引用", summary="", reference_status="prompt_metadata")
@@ -1357,7 +1376,7 @@ class WorkMemoryMixin:
             result = self._work_item(project, row, workspace=workspace)
             if result["state"] == "invalidated":
                 raise ContractError("work source invalidated; search again")
-            if _work_file_risk(result):
+            if not _work_source_recheck(result) and _work_file_risk(result):
                 result["reference_status"] = "file_recheck"
             elif _work_prompt_metadata(result):
                 result["reference_status"] = "prompt_metadata"
@@ -1763,7 +1782,7 @@ class WorkMemoryMixin:
                     item = self._work_item(project, row, workspace=workspace,
                         file_paths=[_file_focus_key(link) for link in links[:3]])
                     _notice_gate.annotate(item)
-                    return not item.get("published_knowledge_risk") and not _notice_gate.deferred(item)
+                    return not _work_source_recheck(item) and not _notice_gate.deferred(item)
             rows = []
             for link in links[:3]:
                 rows.extend(self._work_search_rows(project, query[:8000],
@@ -1823,8 +1842,15 @@ class WorkMemoryMixin:
                         file_paths=[_file_focus_key(link) for link in links[:3]], preview_query=preview_query)
                 if item.get("file_projection_incomplete"):
                     continue
-                if item.get("published_knowledge_risk"):
+                if item.get("published_knowledge_risk") or item.get("candidate_reference_risk"):
                     continue  # Existing exposures receive a neutral update through the separate notice lane.
+                if _work_source_recheck(item):
+                    # Diagnostic recall can return a neutral identity. An
+                    # automatic consumer must use the separate warning lane.
+                    if _notice_gate is not None:
+                        continue
+                    item.update(title="工作历史来源需复核", summary="", reference_status="source_recheck",
+                                automatic_eligible=False)
                 item["_preview_query"] = preview_query
                 if handoff_scope:
                     if not self._work_handoff_usable(item):
@@ -2170,7 +2196,7 @@ class WorkMemoryMixin:
                 from .work_notice_delivery import pending_source_risk
                 if current.get("file_projection_incomplete") and not pending_source_risk(current):
                     continue
-                if current.get("published_knowledge_risk") and not current.get("source_changed"):
+                if _work_source_recheck(current) and not pending_source_risk(current):
                     continue
                 if (not current.get("source_changed") and not current.get("file_state_changed")
                         and not _work_version_applicable(body, applicability_query or item.get("_preview_query"), workspace)):

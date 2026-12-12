@@ -8,8 +8,12 @@ def card(item, max_chars=400):
             "publication_state": "unpublished", "validation_level": item.get("validation_level", "reported"),
             "title": clip(item.get("title", ""), 36), "execution_authority": False, "read_required": True}
     note = "[待定参考 / unpublished; 非验证结论] "
-    if item.get("source_files_unverified"):
-        body.update(title="待定历史资料，需复核", source_files_unverified=True)
+    if item.get("source_files_unverified") or item.get("reference_status") == "historical_scope":
+        body.update(title="待定历史资料，需复核")
+        if item.get("source_files_unverified"):
+            body["source_files_unverified"] = True
+        if item.get("reference_status"):
+            body["reference_status"] = item["reference_status"]
         output = note + encode(body)
         return output if len(output) <= max_chars else None
     for key, value in (("limitations", clip(item.get("limitations", ""), 48)),

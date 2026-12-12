@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-import gzip
 from hashlib import sha256
 import json
 import math
@@ -18,6 +17,7 @@ from .host_sessions import host_scope_key
 from .runtime import ContractError
 from .runtime_storage import STORAGE_SCHEMA
 from .storage_cleanup_preview import _BATCH_LIMIT, cleanup_batch, cleanup_plan_id, encode_cleanup
+from .storage_compression import compression_for, compression_reader, compression_writer
 from .workspace_links import open_workspace_link_view, workspace_project
 
 
@@ -141,7 +141,7 @@ def _read_archive(path):
     if not path.is_file() or path.stat().st_size > _ARCHIVE_LIMIT + 65536:
         raise ContractError("diagnostic archive must be an existing bounded file")
     try:
-        with gzip.open(path, "rb") as stream:
+        with compression_reader(path) as stream:
             raw = stream.read(_ARCHIVE_LIMIT + 1)
         return _decode_archive(raw), sha256(raw).hexdigest()
     except (EOFError, OSError, ValueError, RecursionError, zlib.error) as exc:
@@ -164,7 +164,7 @@ def _publish_archive(path, project, cutoff, plan_id, rows):
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".diagnostics-", delete=False) as stream:
             temporary = Path(stream.name)
-            with gzip.GzipFile(filename="", mode="wb", fileobj=stream, mtime=0) as archive:
+            with compression_writer(stream, compression_for(path), gzip_level=9) as archive:
                 archive.write(raw)
             stream.flush()
             os.fsync(stream.fileno())

@@ -6,7 +6,7 @@ import hashlib
 import re
 import sqlite3
 from .query_language import LANGUAGE_VERSION, canonical_text, recall_terms, matched_labels
-from .automatic_relevance import automatic_action_plan, automatic_state_exclusion
+from .automatic_relevance import automatic_action_plan, automatic_state_exclusion, generic_action_overlap
 from .semantic_retrieval import SemanticRetrievalMixin
 from .knowledge_topics import focused_settings, topic_body
 
@@ -40,8 +40,9 @@ _MAX_QUERY_CHARS = 65536
 _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
-_MATCH_POLICY_VERSION = 13
-_RANK_POLICY_VERSION = 3
+_MATCH_POLICY_VERSION = 14
+_RANK_POLICY_VERSION = 4
+_RECHECK_LOOKAHEAD = 8
 _RECALL_POLICY_VERSION = 1
 _TOOL_FIELDS = {"exit_code", "return_code", "returncode", "is_error", "tool_response", "tool_name"}
 # These transport/tool names describe how an operation was performed. Unlike a
@@ -300,6 +301,7 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
     focused_title = bool(focus) and set(focus) <= set(match_terms(positive_body.get("title", "")))
     if exact and focused_title and technical <= positive and scope_matched:
         eligible = True
+    action_overlap = False
     if not eligible and strong:
         # 长中文请求会降低全句覆盖；连续四字的问题短语仍可作为明确命中依据。
         positive_text = " ".join(positive_body.get(key, "") for key in ("title", "content", "applicability")
@@ -308,6 +310,8 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
             for index in range(len(segment) - 3):
                 if exact and segment[index:index + 4] in positive_text:
                     eligible = True
+                    if _intent and not _intent.get("action_only") and not anchors:
+                        action_overlap = generic_action_overlap(query, segment[index:index + 4], strong)
                     break
             if eligible:
                 break
@@ -353,11 +357,10 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
                 result.pop("auto_exclusion_reason", None)
             else:
                 result["auto_exclusion_reason"] = "tool_context_business_mismatch"
-    # Consumers opt into the original-query rule. Review-packet comparison
-    # still needs old records for deduplication; concrete questions add no
-    # extra full-body JSON parse just to test this optional material gate.
-    if _intent and _intent.get("action_only"):
-        exclusion = automatic_state_exclusion(json.loads(body_json), _intent)
+    # A delivery verb in a longer task cannot revive unrelated status reports.
+    # Review-packet comparison still needs these records for deduplication.
+    if _intent:
+        exclusion = automatic_state_exclusion(body, _intent, action_overlap=action_overlap)
         if exclusion:
             result.update(auto_eligible=False, auto_exclusion_reason=exclusion)
     if len(values) > 3:
@@ -490,6 +493,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
 
     def search(self, project, query, limit=5, filters=None, *, _automatic=False, _environment=None):
         from .runtime import ContractError, digest, encode, knowledge_filters
+        from .knowledge_output import automatic_source_usable, reference_status
 
         if not isinstance(query, str):
             raise ContractError("query must be a string")
@@ -525,7 +529,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
             source_epoch = manifest.pop("source_epoch")
             cache_identity = [self.semantic_signature(project), "hybrid"] if hybrid else "local-fts"
             key = digest([project, plan, limit, filters, manifest, cache_identity, INDEX_VERSION,
-                          bool(_automatic), source_epoch if _automatic else None,
+                          bool(_automatic), source_epoch,
                           _environment if _automatic else None])
             cached = self.db.execute("SELECT rowid,body,(SELECT MAX(rowid) FROM cache) AS newest_rowid,"
                                      "(SELECT COUNT(*) FROM cache) AS cache_size FROM cache WHERE key=?", (key,)).fetchone()
@@ -579,7 +583,11 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
             def lexical_order(row):
                 values = analyze(row)
                 exact = all(anchor in values[2] for anchor in plan["exact_anchors"])
-                return (-int(exact), -values[3][0], -values[1], -values[3][1], -values[0], row["id"])
+                # Break topical ties before limiting the more expensive evidence
+                # lookups. Historical references still qualify on their own.
+                historical = (_automatic and len(values) > 4
+                              and reference_status(values[4]["body"]) == "historical_scope")
+                return (-int(exact), -values[3][0], historical, -values[1], -values[3][1], -values[0], row["id"])
             if references is None:
                 rows = lexical_rows(self.db, project, recall_plan, filters, diagnostics=page_state)
                 recall["pages"] = 1
@@ -594,7 +602,8 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                     rows = sorted(merged.values(), key=lambda row: (-fusion(row["id"]), row["id"]))
             # 正文及来源都在同一快照读取，禁止通过 read() 跳转到刚发布的新修订。
             items = []
-            retained = []
+            deferred = []
+            lookahead_end = None
             seen = set()
             # Refill only when rejected records would otherwise crowd out useful
             # knowledge. Each query stays bounded to four FTS pages; no health
@@ -654,14 +663,24 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                         from .knowledge_applicability import automatic_applicability, automatic_version_usable
                         if not automatic_version_usable(automatic_applicability(item, _environment, query=query)):
                             explanation["auto_eligible"] = False
-                    if item is not None and (item.get("source_health") in {"conflicted", "denied", "missing"}
-                            or item.get("pending_counterexample_count", 0)):
+                    # Manual-only weak/partial matches must not outrank exact
+                    # matches merely because a source needs review.
+                    relevant = explanation["auto_eligible"]
+                    if item is not None and not automatic_source_usable(item):
                         explanation["auto_eligible"] = False
                     if item is not None and (not _automatic or explanation["auto_eligible"]):
                         item["match"] = explanation
-                        items.append(item)
-                        retained.append({"knowledge_id": row["id"], "revision": row["revision"]})
-                if len(items) == limit:
+                        if (relevant and reference_status(item)) or (not relevant and deferred):
+                            deferred.append(item)
+                        else:
+                            items.append(item)
+                if len(items) >= limit:
+                    break
+                # Preserve normal fast-path costs. Only search a bounded extra
+                # suffix when recheck-only matches occupy a requested slot.
+                if lookahead_end is None and len(items) + len(deferred) >= limit:
+                    lookahead_end = recall["examined"] + _RECHECK_LOOKAHEAD
+                if lookahead_end is not None and recall["examined"] >= lookahead_end:
                     break
                 while not rows and _automatic and not from_cache and page_state.get("page_may_have_more"):
                     if recall["pages"] >= _MAX_RECALL_PAGES:
@@ -673,7 +692,8 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                                                  diagnostics=page_state)
                         recall["pages"] += 1
                         rows = sorted((item for item in next_page if item["id"] not in seen), key=lexical_order)
-            references = retained
+            items.extend(deferred[:limit - len(items)])
+            references = [{"knowledge_id": item["knowledge_id"], "revision": item["revision"]} for item in items]
             if owns_snapshot:
                 self.db.execute("COMMIT")
         except BaseException:

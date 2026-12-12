@@ -134,6 +134,7 @@ _ACTION = re.compile("|".join(_ZH_ACTIONS) + r"|(?<![a-z0-9_./:\\-])(?:" + _EN_A
 _STATE_TITLE = re.compile(r"(?:交付|发布|部署|安装|测试|升级|更新|提交)(?:状态|记录|回执|结果)|"
     r"\b(?:delivery|release|deployment|installation|test|upgrade)\s+(?:status|record|receipt|result|report)\b", re.I)
 _STATE_CLAIM = re.compile(r"(?:已经|已|尚未|还未|未)(?:完成)?(?:推送|安装|部署|提交|升级|更新)|"
+    r"本地提交(?:为|是|了|号为)?[\s：:`]*[a-f0-9]{7,64}(?![a-f0-9])|"
     r"(?:推送|安装|部署|提交|升级|更新)(?:已完成|完成了|完毕)|(?:测试|验收|检查)(?:已)?(?:通过|完成)|"
     r"\b(?:has|have|had|was|were|is|are)\s+(?:not\s+)?(?:yet\s+)?(?:been\s+)?"
     r"(?:pushed|installed|deployed|committed|updated|upgraded)\b|"
@@ -165,8 +166,19 @@ def automatic_action_plan(query):
     return {"action_only": bool(_ACTION.search(text)) and not remainder}
 
 
-def automatic_state_exclusion(body, intent):
-    if not intent.get("action_only") or body.get("validation_level") not in {"reported", "model_reported"}:
+def generic_action_overlap(query, phrase, matches):
+    """A generic four-character phrase can be the only overlap in a long task."""
+    if not all(token in phrase for token in matches) or not automatic_action_plan(phrase)["action_only"]:
+        return False
+    # Retain direct requests for a past action even without a version number.
+    return not re.search(r"(?:上一?[次轮]|最后一次|之前|此前|最近|最新|历史|以往|过去|旧版)的?\s*"
+                         + re.escape(phrase), query)
+
+
+def automatic_state_exclusion(body, intent, *, action_overlap=False):
+    if not (intent.get("action_only") or action_overlap):
+        return None
+    if body.get("validation_level") not in {"reported", "model_reported"}:
         return None
     title = body.get("title", "") if isinstance(body.get("title", ""), str) else ""
     content = body.get("content", "") if isinstance(body.get("content", ""), str) else ""

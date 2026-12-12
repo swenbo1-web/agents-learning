@@ -10,7 +10,8 @@ import time
 
 DEFER_SECONDS = 30
 MAX_FILE_VIEWS = 4
-SOURCE_RISK_KINDS = frozenset({"capture_mismatch", "source_missing", "operation_conflict", "operation_denied",
+SOURCE_RISK_KINDS = frozenset({"capture_mismatch", "source_missing", "summary_source_changed",
+                               "operation_conflict", "operation_denied",
                                "source_failed", "candidate_reference_risk", "published_knowledge_risk"})
 
 

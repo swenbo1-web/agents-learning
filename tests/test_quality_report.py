@@ -97,6 +97,29 @@ class ProjectQualityTests(unittest.TestCase):
         self.assertEqual(result["examples"][0]["knowledge_id"], record["knowledge_id"])
         self.assertEqual(self.f.authority(), before)
 
+    def test_work_batches_keep_per_memory_limits_and_distinct_expected_hashes(self):
+        _, events = self.f.source(("succeeded",))
+        key = events[0]["id"]
+        self.db.execute("UPDATE events SET capture_digest='live' WHERE project=? AND id=?", (self.p, key))
+        batch = quality_report._WORK_BATCH
+        count = batch * 2 + 2
+        self.db.executemany("INSERT INTO work_memories VALUES(?,?,NULL,1,'{}','hash','ws','c',NULL,NULL,NULL,?)",
+                            ((self.p, f"w{i:03}", self.now) for i in range(count)))
+        self.db.executemany("INSERT INTO work_memory_sources VALUES(?,?,?,?,'1')",
+                            ((self.p, f"w{i:03}", key, "old" if i in (batch - 1, batch) else "live")
+                             for i in range(count)))
+        self.db.executemany("INSERT INTO work_memory_sources VALUES(?, 'w000',?,'gone','1')",
+                            ((self.p, f"extra-{i:03}") for i in range(quality_report.knowledge_health.MAX_REFS + 1)))
+        queries = []
+        self.reader.set_trace_callback(queries.append)
+        try:
+            result = self.inspect()["work"]
+        finally:
+            self.reader.set_trace_callback(None)
+        self.assertEqual(result["checked"], count)
+        self.assertEqual(result["issue_counts"], {"source_changed": 2, "source_missing": 1, "source_check_partial": 1})
+        self.assertEqual(sum("ref CROSS JOIN events e" in sql for sql in queries), 3)
+
     def test_claimed_tool_success_must_have_current_support(self):
         record, events = self.f.source(("succeeded",))
         self.f.replace_body(record, {**self.f.body(record), "validation_level": "tool_success"})
@@ -186,6 +209,8 @@ class ProjectQualityTests(unittest.TestCase):
         self.assertEqual(result["cards_by_kind"], {"file_update": 4})
         self.assertEqual(result["persistent_exact_repeats"], 1)
         self.assertEqual(result["repeat_chars"], 110)
+        self.assertEqual(result["repeats_by_kind"], {"file_update": 1})
+        self.assertEqual(result["repeat_chars_by_kind"], {"file_update": 110})
         with patch.object(quality_report, "OUTPUT_LIMIT", 3):
             result = self.inspect()["context"]
             self.assertEqual(result["outputs"], 3)

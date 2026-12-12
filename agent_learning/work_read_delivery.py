@@ -58,7 +58,7 @@ class WorkReadDelivery:
     def _fingerprint(result):
         return _hash({"read_projection_version": 2, **{key: result.get(key) for key in (
             "revision", "source_version", "state", "completion", "source_changed",
-            "file_check", "section_length")}})
+            "file_check", "section_length", "reference_status", "automatic_eligible")}})
 
     @staticmethod
     def _receipt(result):
@@ -69,6 +69,8 @@ class WorkReadDelivery:
             limits.update(file_projection_incomplete=True, automatic_eligible=False)
         if result.get("automatic_eligible") is False:
             limits["automatic_eligible"] = False
+        if result.get("reference_status"):
+            limits["reference_status"] = result["reference_status"]
         if result.get("completion") not in (None, "complete"):
             limits["completion"] = result["completion"]
         restricted = coverage_limits(result.get("coverage"))

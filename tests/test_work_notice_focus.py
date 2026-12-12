@@ -228,7 +228,11 @@ class WorkNoticeFocusTests(unittest.TestCase):
         self.assertEqual(self.context(4), [])
         self.r.db.execute("UPDATE events SET payload=? WHERE id=?",
             (encode({"tool_response": "revised source"}), source["event"]["id"]))
-        self.assertTrue(self.context(5)[0]["source_changed"])
+        changed, = self.context(5)
+        self.assertTrue(changed["source_changed"])
+        self.assertNotIn("summary", changed)
+        self.assertNotIn("revised source", str(changed))
+        self.assertFalse(any(item.get("source_changed") for item in self.context(6)))
 
     def test_expanding_a_pathless_warning_does_not_restart_its_automatic_cycle(self):
         from agent_learning.mcp import Server

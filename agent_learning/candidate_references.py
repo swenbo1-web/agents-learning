@@ -550,7 +550,7 @@ def search(runtime, project, query, limit=1, context_handle=None, *, delivery=No
         return []
     if context_handle is not None:
         access = _access(runtime, project, context_handle)[0]
-    from .knowledge_index import normalized_query_plan, _match_info, _positive_anchors_allowed
+    from .knowledge_index import normalized_query_plan, _match_info, _positive_anchors_allowed, _RECHECK_LOOKAHEAD
     plan = normalized_query_plan(query)
     selected = plan["terms"]
     if not selected or not plan["automatic_safe"]:
@@ -574,8 +574,12 @@ def search(runtime, project, query, limit=1, context_handle=None, *, delivery=No
         ranked.append((row["candidate_id"], info))
     ranked.sort(key=lambda match: (-match[1]["score"], match[0]))
     matches = []
+    rechecks = []
+    lookahead_end = None
     evaluation = _Assessment()
-    for identity, info in ranked:
+    for index, (identity, info) in enumerate(ranked):
+        if lookahead_end is not None and index >= lookahead_end:
+            break
         item = assess(runtime, project, identity, _evaluation=evaluation)
         if evaluation.exhausted:
             break
@@ -591,10 +595,15 @@ def search(runtime, project, query, limit=1, context_handle=None, *, delivery=No
                 continue
             item["matched_terms"] = info["matched_terms"]
             item["match_score"] = info["score"]
+            if delivery is not None and (item.get("reference_status") or item.get("source_files_unverified")):
+                rechecks.append(item)
+                if lookahead_end is None and len(matches) + len(rechecks) >= limit:
+                    lookahead_end = index + 1 + _RECHECK_LOOKAHEAD
+                continue
             matches.append(item)
             if len(matches) >= limit:
                 break
-    return matches[:limit]
+    return (matches + rechecks)[:limit]
 
 
 def _environment_state(runtime, project, item, workspace):
@@ -649,6 +658,9 @@ def _environment_check(runtime, project, item, workspace, *, query="", automatic
         if row is None:
             return None
         comparison = json.loads(row["body"])
+        from .knowledge_output import reference_status
+        if reference_status(comparison) == "historical_scope":
+            item["reference_status"] = "historical_scope"
     environment = project_environment(workspace)
     applicability = (automatic_applicability(comparison, environment, query=query) if query
                      else _manifest_applicability(comparison, environment))
@@ -753,6 +765,9 @@ def read(runtime, project, context_handle, candidate_id, expected_version, secti
             "reference_only": True, "execution_authority": False, "validation_level": item["validation_level"], "source_health": "valid",
             "warning": "Unpublished; verify before use.", "section": section, "offset": offset,
             "total_chars": len(content), "content": "", "next_offset": offset}
+        from .knowledge_output import reference_status
+        if reference_status(body) == "historical_scope":
+            result["reference_status"] = "historical_scope"
         if item.get("source_files_unverified"):
             result["source_files_unverified"] = True
         remaining = max(0, len(content) - offset)

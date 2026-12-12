@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import closing, nullcontext
-import gzip
 import hashlib
 import json
 import os
@@ -18,6 +17,7 @@ from .context_handle_redaction import has_context_handle_text, redact_context_ha
 from .host_sessions import host_scope_key
 from .runtime import ContractError, clean, encode
 from .storage_archive_corrections import affected_archive_rows, correction_projection
+from .storage_compression import compression_for, compression_reader, compression_writer
 from .runtime_storage import STORAGE_SCHEMA
 from .storage_paths import require_no_sqlite_companions
 from .tool_event_input import SOURCE_FIELD, logical_payload
@@ -467,7 +467,7 @@ def _checksum(path):
 
 def _unpack(source, target=None, *, require_private_projection=False):
     try:
-        with gzip.open(source, "rb") as archive:
+        with compression_reader(source) as archive:
             header = archive.readline(_MAX_HEADER + 1)
             if len(header) > _MAX_HEADER or not header.endswith(b"\n"):
                 raise ContractError("project archive has an invalid manifest")
@@ -506,6 +506,7 @@ def _unpack(source, target=None, *, require_private_projection=False):
 def export_project_archive(home, workspace, destination, *, host="codex", host_instance="default"):
     """Export selected evidence without creating or modifying a live Runtime."""
     target = _new_path(destination)
+    codec = compression_for(target)
     try:
         with tempfile.TemporaryDirectory(prefix=".alp-project-", dir=target.parent) as directory:
             staging = Path(directory)
@@ -519,9 +520,9 @@ def export_project_archive(home, workspace, destination, *, host="codex", host_i
             header = encode({"metadata": metadata, "database_bytes": size, "sha256": checksum}).encode("utf-8")
             if len(header) + 1 > _MAX_HEADER:
                 raise ContractError("project archive manifest exceeded the supported size")
-            staged = staging / "archive.gz"
+            staged = staging / "archive.compressed"
             with staged.open("xb") as out, database.open("rb") as records:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=out, compresslevel=4, mtime=0) as compressed:
+                with compression_writer(out, codec) as compressed:
                     compressed.write(header + b"\n")
                     while data := records.read(_CHUNK):
                         compressed.write(data)
@@ -530,12 +531,14 @@ def export_project_archive(home, workspace, destination, *, host="codex", host_i
             verified = _unpack(staged)
             if verified["sha256"] != checksum or verified["archive_id"] != metadata["archive_id"]:
                 raise ContractError("project archive round-trip identity changed")
+            archive_bytes = staged.stat().st_size
             _publish(staged, target)
     except ContractError:
         raise
     except (OSError, sqlite3.Error, ValueError, RecursionError) as exc:
         raise ContractError("project archive export failed") from exc
-    return {**metadata, "database_bytes": size, "sha256": checksum, "status": "exported", "path": str(target)}
+    return {**metadata, "database_bytes": size, "sha256": checksum, "status": "exported", "path": str(target),
+            "compression": codec, "archive_bytes": archive_bytes}
 
 
 def verify_project_archive(source, *, require_private_projection=False):

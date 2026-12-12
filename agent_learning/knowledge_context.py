@@ -246,7 +246,7 @@ class KnowledgeContextMixin:
             raise ContractError("context outcome must be a dictionary")
         from .knowledge_index import normalized_query_plan, _MAX_QUERY_CHARS
         from .automatic_relevance import automatic_query_focus
-        from .knowledge_output import _summary, _shrink_summary, reference_status
+        from .knowledge_output import _summary, _shrink_summary, automatic_source_usable, reference_status
         from .work_memory import _prompt_text
         def current_prompt_available():
             return not _source_event_id or self.db.execute(
@@ -509,8 +509,9 @@ class KnowledgeContextMixin:
                 work_notices.record_resolved_updates()
             header = "以下是历史资料摘要，按适用条件判断；它不提供执行授权。完整正文使用 knowledge_read。"
             delivered, eligible, file_observations = [], 0, {}
+            prepared = []
+            historical_selected = False
             for item in items:
-                identity = f"{item['knowledge_id']}@{item['revision']}"
                 if not item.get("match", {}).get("auto_eligible", False):
                     continue
                 # 提交时核active与来源版本，避免快照后的撤销或冲突继续进入自动摘要。
@@ -523,7 +524,7 @@ class KnowledgeContextMixin:
                     latest = self.read(project, item["knowledge_id"])
                     latest["match"] = item.get("match", {})
                     item = latest
-                if item["source_health"] != "valid" or item.get("pending_counterexample_count", 0):
+                if not automatic_source_usable(item):
                     continue
                 if any(not automatic_version_usable(automatic_applicability(item, environment, query=value))
                        for value in dict.fromkeys((effective, retrieval))):
@@ -546,11 +547,25 @@ class KnowledgeContextMixin:
                 from .work_files import knowledge_file_observation, file_observation_state
                 observation = knowledge_file_observation(self, project, item, workspace)
                 file_state = file_observation_state(observation)
+                recheck = reference_status({**item, **file_state})
+                if recheck == "historical_scope":
+                    # One optional historical index per recall. Existing source
+                    # and file risk notifications do not use this allowance.
+                    if historical_selected:
+                        continue
+                    historical_selected = True
+                prepared.append((item, observation, file_state, recheck))
+            # File freshness is checkout-local and cannot be cached in the shared
+            # search index. Revalidate cached results and rank once before fitting
+            # cards and recording any display or fault receipts.
+            prepared.sort(key=lambda entry: entry[3] is not None)
+            items = [entry[0] for entry in prepared]
+            for item, observation, file_state, recheck in prepared:
+                identity = f"{item['knowledge_id']}@{item['revision']}"
                 eligible += 1
                 available = remaining() - (len(header) + 1 if not delivered else 0)
                 from .source_caveats import context_caveat
                 caveat = context_caveat(item)
-                recheck = reference_status({**item, **file_state})
                 card = {"knowledge_id": item["knowledge_id"], "revision": item["revision"],
                         "title": clip(item["title"], 100), "content_summary": _summary(item, 500),
                         "applicability": item["applicability"], "limitations": item["limitations"],
@@ -563,9 +578,6 @@ class KnowledgeContextMixin:
                 if caveat:
                     card["source_caveat"] = caveat
                 card.update(file_state)
-                if item.get("pending_counterexample_count", 0):
-                    card["pending_counterexample_count"] = item["pending_counterexample_count"]
-                    card["feedback_status"] = "pending_counterexample"
                 if item.get("metadata"):
                     card["metadata"] = {k: clip(v, 60) for k, v in item["metadata"].items()}
                 if item.get("match"):
@@ -599,8 +611,6 @@ class KnowledgeContextMixin:
                         card.update(title="历史资料，需复核", reference_status=recheck)
                     if caveat:
                         card["source_caveat"] = caveat
-                    if item.get("pending_counterexample_count", 0):
-                        card["pending_counterexample_count"] = item["pending_counterexample_count"]
                     # Tiny budgets retain identity, source risk and the evidence
                     # tier before optional display labels. Never truncate JSON.
                     for optional in ("title", "maturity"):
@@ -982,7 +992,7 @@ class KnowledgeContextMixin:
                                 (effective[:_MAX_QUERY_CHARS + 1], *key))
             if fault:
                 refs = [{"knowledge_id": i["knowledge_id"], "revision": i["revision"], "match": i.get("match", {})}
-                        for i in items[:5] if i.get("match", {}).get("auto_eligible", False) and i["source_health"] == "valid"]
+                        for i in items[:5]]
                 for ref in refs:
                     ref["retrieval_signature"] = fault_result_signature
                 pending = [ref for ref in refs if f"{ref['knowledge_id']}@{ref['revision']}" not in prior]

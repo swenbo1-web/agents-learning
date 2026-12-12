@@ -8,6 +8,7 @@ import time
 
 from . import knowledge_health
 from .knowledge_output import reference_status
+from .quality_priority import review_priority
 from .review_evidence import available_event_sql
 
 
@@ -16,10 +17,11 @@ FORMAL_LIMIT = 512
 CANDIDATE_LIMIT = 512
 WORK_LIMIT = 256
 DEEP_WORK_LIMIT = 20_000
+_WORK_BATCH = 64
 OUTPUT_LIMIT = 512
 
 
-def _formal(db, project, examples):
+def _formal(db, project, examples, since, until):
     from .runtime import digest, knowledge_fingerprint
 
     total, revisions, revoked = db.execute(
@@ -37,10 +39,13 @@ def _formal(db, project, examples):
     for row in rows:
         body, findings = knowledge_health.inspect_active(db, project, row, offline=True)
         level = body.get("validation_level")
-        levels[level if level in ("reported", "tool_success") else "unknown"] += 1
+        level = level if level in ("reported", "tool_success") else "unknown"
+        levels[level] += 1
         identity = {"knowledge_id": row["id"], "revision": row["revision"]}
-        findings_by_id[row["id"]] = {**identity, "issues": findings}
-        if reference_status(body) == "historical_scope":
+        scoped = reference_status(body) == "historical_scope"
+        findings_by_id[row["id"]] = {**identity, "issues": findings, "validation_level": level,
+                                     "historical_scope": scoped}
+        if scoped:
             historical.append(identity)
         # Stored fingerprints are a projection. Confirm equality from current bodies
         # including applicability, limitations, evidence grade and metadata.
@@ -64,8 +69,11 @@ def _formal(db, project, examples):
         for item in items:
             findings_by_id[item["knowledge_id"]]["issues"].append("exact_duplicate")
     similar = [list(titles.values()) for titles in texts.values() if len(titles) > 1]
-    affected = [item for item in findings_by_id.values() if item["issues"]]
+    affected = [{key: item[key] for key in ("knowledge_id", "revision", "issues")}
+                for item in findings_by_id.values() if item["issues"]]
     issues = Counter(code for item in affected for code in item["issues"])
+    priority = review_priority(db, project, since, until, findings_by_id,
+                               truncated=active > FORMAL_LIMIT, examples=examples)
     return {"total_ids": total, "revisions": revisions, "active": active, "revoked": revoked,
             "cached_health": {key: snapshot[key] for key in ("state", "snapshot_current", "scanned", "affected")},
             "sample": "active_by_id", "checked": sum(levels.values()), "truncated": active > FORMAL_LIMIT,
@@ -75,7 +83,7 @@ def _formal(db, project, examples):
             "same_content_groups": len(similar),
             "same_content_examples": [items[:examples] for items in similar[:examples]],
             "exact_groups": len(groups), "exact_extra_items": sum(len(items) - 1 for items in groups),
-            "duplicate_examples": [items[:examples] for items in groups[:examples]]}
+            "duplicate_examples": [items[:examples] for items in groups[:examples]]}, priority
 
 
 def _pending_evidence(db, project, row):
@@ -165,40 +173,51 @@ def _candidates(db, project, examples):
 
 
 def _work_findings(db, project, limit):
-    event = (f"SELECT e.capture_digest,e.outcome,{available_event_sql('e')} AS available,o.conflict,o.decision "
-             "FROM events e LEFT JOIN operations o ON o.project=e.project AND o.id=e.operation "
-             "WHERE e.project=? AND e.id=?")
-    for mid, primary, valid, classified in db.execute(
-            "SELECT id,event_id,CASE WHEN json_valid(body) THEN json_type(body)='object' END,"
-            "json_extract(CASE WHEN json_valid(body) THEN body END,'$.classification_source_event') "
-            "FROM work_memories WHERE project=? ORDER BY id LIMIT ?", (project, limit)):
-        refs = db.execute(
-            "SELECT event_id,source_hash FROM work_memory_sources WHERE project=? AND memory_id=? "
-            "ORDER BY event_id LIMIT ?", (project, mid, knowledge_health.MAX_REFS + 1)).fetchall()
-        findings = set()
-        if not valid:
-            findings.add("body_invalid")
-        if len(refs) > knowledge_health.MAX_REFS:
-            findings.add("source_check_partial")
-        if not refs:
-            findings.add("source_links_missing")
-        sources = dict(refs[:knowledge_health.MAX_REFS])
-        for ref in (primary, classified):
-            if isinstance(ref, str):
-                sources.setdefault(ref, None)
-        for ref, expected in sources.items():
-            row = db.execute(event, (project, ref)).fetchone()
-            if not row:
-                findings.add("source_missing")
-            elif not row["available"]:
-                findings.add("source_unavailable")
-            elif row["conflict"] or row["outcome"] == "conflict":
-                findings.add("source_conflicted")
-            elif row["decision"] == "denied" or row["outcome"] == "denied":
-                findings.add("source_denied")
-            elif expected and row["capture_digest"] and expected != row["capture_digest"]:
-                findings.add("source_changed")
-        yield mid, primary is None, findings
+    # Limit each memory's own references, then look up a small page of unique
+    # events. A large summary must not starve its neighbours or expand the page.
+    memories = db.execute("""
+        SELECT m.id,m.event_id,CASE WHEN json_valid(m.body) THEN json_type(m.body)='object' END,
+               json_extract(CASE WHEN json_valid(m.body) THEN m.body END,'$.classification_source_event'),
+               (SELECT json_group_array(json_array(event_id,source_hash)) FROM (
+                  SELECT s.event_id,s.source_hash FROM work_memory_sources s
+                   WHERE s.project=m.project AND s.memory_id=m.id ORDER BY s.event_id LIMIT ?))
+          FROM work_memories m WHERE m.project=? ORDER BY m.id LIMIT ?
+        """, (knowledge_health.MAX_REFS + 1, project, limit))
+    event_sql = (f"SELECT e.id,e.capture_digest,e.outcome,{available_event_sql('e')} AS available,o.conflict,o.decision "
+                 "FROM json_each(?) ref CROSS JOIN events e ON e.id=ref.value AND e.project=? "
+                 "LEFT JOIN operations o ON o.project=e.project AND o.id=e.operation")
+    while batch := memories.fetchmany(_WORK_BATCH):
+        keys, plans = set(), []
+        for mid, primary, valid, classified, raw in batch:
+            refs = json.loads(raw)
+            findings = set()
+            if not valid:
+                findings.add("body_invalid")
+            if len(refs) > knowledge_health.MAX_REFS:
+                findings.add("source_check_partial")
+            if not refs:
+                findings.add("source_links_missing")
+            sources = dict(refs[:knowledge_health.MAX_REFS])
+            for ref in (primary, classified):
+                if isinstance(ref, str):
+                    sources.setdefault(ref, None)
+            keys.update(sources)
+            plans.append((mid, primary is None, findings, sources))
+        events = {r["id"]: r for r in db.execute(event_sql, (json.dumps(sorted(keys)), project))}
+        for mid, summary, findings, sources in plans:
+            for ref, expected in sources.items():
+                row = events.get(ref)
+                if not row:
+                    findings.add("source_missing")
+                elif not row["available"]:
+                    findings.add("source_unavailable")
+                elif row["conflict"] or row["outcome"] == "conflict":
+                    findings.add("source_conflicted")
+                elif row["decision"] == "denied" or row["outcome"] == "denied":
+                    findings.add("source_denied")
+                elif expected and row["capture_digest"] and expected != row["capture_digest"]:
+                    findings.add("source_changed")
+            yield mid, summary, findings
 
 
 def _work(db, project, limit, deadline, example_limit):
@@ -241,7 +260,8 @@ def _context(db, project, since, until, examples):
         "ORDER BY created DESC,rowid DESC LIMIT ?) ORDER BY created DESC,rowid DESC",
         (knowledge_health.MAX_BODY + 1, project, since, until, OUTPUT_LIMIT + 1))
     kinds, repeated, previous = Counter(), Counter(), {}
-    outputs = output_chars = metadata_only = malformed = repeated_chars = 0
+    repeats_by_kind, repeat_chars_by_kind = Counter(), Counter()
+    outputs = output_chars = metadata_only = malformed = 0
     truncated = False
     for scope, delivery, chars, raw in rows:
         if outputs == OUTPUT_LIMIT:
@@ -271,12 +291,14 @@ def _context(db, project, since, until, examples):
                 version = card.get("revision"), card["digest"]
                 if previous.get(key) == version:
                     repeated[(kind, card["item_id"])] += 1
-                    repeated_chars += card["chars"]
+                    repeats_by_kind[kind] += 1
+                    repeat_chars_by_kind[kind] += card["chars"]
                 previous[key] = version
     return {"sample": "latest_retained", "outputs": outputs, "truncated": truncated,
             "output_chars": output_chars, "metadata_only": metadata_only, "malformed": malformed,
             "cards_by_kind": dict(kinds), "persistent_exact_repeats": sum(repeated.values()),
-            "repeat_chars": repeated_chars, "repeat_examples": [
+            "repeats_by_kind": dict(repeats_by_kind), "repeat_chars_by_kind": dict(repeat_chars_by_kind),
+            "repeat_chars": sum(repeat_chars_by_kind.values()), "repeat_examples": [
                 {"kind": kind, "item_id": identity, "repeats": n}
                 for (kind, identity), n in repeated.most_common(examples)]}
 
@@ -311,8 +333,9 @@ def project_quality(db, project, *, now=None, deep_work=False, deadline=None, ex
             db.execute("BEGIN")
         if not db.execute("SELECT 1 FROM projects WHERE id=?", (project,)).fetchone():
             raise ValueError("unknown project")
+        formal, priority = _formal(db, project, examples, since, until)
         return {"project_id": project, "read_only": True, "as_of": until, "window_days": WINDOW_DAYS,
-                "semantic_verification": False, "formal": _formal(db, project, examples),
+                "semantic_verification": False, "formal": formal, "review_priority": priority,
                 "candidates": _candidates(db, project, examples),
                 "context": _context(db, project, since, until, examples), "usage": _usage(db, project, since, until),
                 "work": _work(db, project, DEEP_WORK_LIMIT if deep_work else WORK_LIMIT, deadline, examples)}

@@ -69,6 +69,8 @@ def assess(runtime, project, summary, source_refs):
     text. Over-limit comparison is explicitly unknown and cannot grant advice.
     Original events, knowledge and work records are not modified.
     """
+    from .knowledge_health import inspect_active, MAX_BODY
+    from .knowledge_output import reference_status
     refs = list(dict.fromkeys(source_refs))
     if not refs:
         return []
@@ -81,29 +83,36 @@ def assess(runtime, project, summary, source_refs):
         "CROSS JOIN knowledge_sources s INDEXED BY knowledge_sources_problem ON s.problem_id=pe.problem AND s.project=? "
         f"WHERE pe.event IN ({marks}) AND EXISTS(SELECT 1 FROM json_each("
         "CASE WHEN json_valid(s.evidence_refs) THEN s.evidence_refs ELSE '[]' END) ref WHERE ref.value=pe.event) LIMIT ?) "
-        "SELECT k.id,k.revision,CASE WHEN a.revision IS NOT k.revision OR EXISTS(SELECT 1 FROM knowledge_feedback f "
-        "WHERE f.project=k.project AND f.knowledge_id=k.id AND f.revision=k.revision "
-        "AND f.kind='counterexample' AND f.disposition='unresolved') THEN k.body END AS body,"
+        "SELECT k.id,k.revision,substr(k.body,1,?) AS body,"
         "a.revision AS active_revision,EXISTS(SELECT 1 FROM knowledge_feedback f "
         "WHERE f.project=k.project AND f.knowledge_id=k.id AND f.revision=k.revision "
         "AND f.kind='counterexample' AND f.disposition='unresolved') AS disputed "
         "FROM related s JOIN knowledge k ON k.project=s.project AND k.id=s.knowledge_id AND k.revision=s.revision "
         "LEFT JOIN active a ON a.project=k.project AND a.id=k.id",
-        (project, *refs, MAX_PUBLICATIONS + 1)).fetchall()
+        (project, *refs, MAX_PUBLICATIONS + 1, MAX_BODY + 1)).fetchall()
     if len(rows) > MAX_PUBLICATIONS:
         return [{"blocked": True, "reason": "publication_comparison_limit"}]
     result = []
     for row in rows:
-        if row["active_revision"] == row["revision"] and not row["disputed"]:
-            continue
         try:
-            content = json.loads(row["body"]).get("content")
-        except (ValueError, AttributeError):
+            body = json.loads(row["body"])
+            content = body.get("content")
+        except (ValueError, TypeError, AttributeError, RecursionError):
             return [{"blocked": True, "reason": "publication_material_unavailable"}]
         if not isinstance(content, str):
             return [{"blocked": True, "reason": "publication_material_unavailable"}]
         if not _same_material(summary, content):
             continue
-        reason = ("disputed" if row["disputed"] else "revoked" if row["active_revision"] is None else "superseded")
+        if row["active_revision"] == row["revision"] and not row["disputed"]:
+            # Only compare an identical, cited statement. A different statement
+            # in the same public message keeps its independent eligibility.
+            reason = reference_status(body)
+            if not reason:
+                _, findings = inspect_active(runtime.db, project, row, offline=True)
+                if not any(code.startswith(("source_", "sources_", "unresolved_")) for code in findings):
+                    continue
+                reason = "source_recheck"
+        else:
+            reason = ("disputed" if row["disputed"] else "revoked" if row["active_revision"] is None else "superseded")
         result.append({"knowledge_id": row["id"], "revision": row["revision"], "reason": reason, "blocked": True})
     return sorted(result, key=lambda risk: (risk["knowledge_id"], risk["revision"]))

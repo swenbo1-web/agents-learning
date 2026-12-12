@@ -33,12 +33,18 @@ def _text(value):
     return value if isinstance(value, str) else ""
 
 
+def automatic_source_usable(item):
+    """Hard conflicts stay available for explicit review, never as automatic matches."""
+    return item.get("source_health") == "valid" and not item.get("pending_counterexample_count")
+
+
 def reference_status(item):
     """Use observed risks and explicit scope, never age alone, for safe previews."""
     from .source_caveats import context_caveat
     if (item.get("source_health", "valid") != "valid" or ("sources" in item and not item["sources"])
             or item.get("pending_counterexample_count")
-            or context_caveat(item) or item.get("problem_changed")):
+            or context_caveat(item) or item.get("problem_changed")
+            or (item.get("validation_level") == "tool_success" and item.get("current_tool_success") is False)):
         return "source_recheck"
     if item.get("source_files_changed") or item.get("source_files_unverified"):
         return "file_recheck"

@@ -1,6 +1,7 @@
 """Operator-only quality report over an existing shared database."""
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 import sqlite3
 import time
@@ -80,6 +81,7 @@ def _page_summary(reports):
     for section, fields in (
         ("formal", ("active", "checked", "historical_scope", "with_findings", "exact_extra_items",
                     "same_content_groups")),
+        ("review_priority", ("checked", "recommended")),
         ("candidates", ("pending", "pending_problem_missing", "pending_problem_changed",
                         "evidence_checked", "evidence_with_findings", "with_findings")),
         ("work", ("total", "checked", "with_findings")),
@@ -88,6 +90,14 @@ def _page_summary(reports):
     ):
         totals[section] = {key: sum(r[section][key] for r in ready) if ready and
                            all(r[section].get(key) is not None for r in ready) else None for key in fields}
+    for section, fields in (("review_priority", ("by_reason",)),
+                            ("context", ("cards_by_kind", "repeats_by_kind", "repeat_chars_by_kind"))):
+        for field in fields:
+            counts = Counter()
+            for report in ready:
+                counts.update(report[section][field])
+            totals[section][field] = dict(counts)
+        totals[section]["truncated"] = len(ready) < len(reports) or any(r[section]["truncated"] for r in ready)
     return totals
 
 

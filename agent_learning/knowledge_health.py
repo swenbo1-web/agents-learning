@@ -82,8 +82,8 @@ def _issues(runtime, project, row):
 def inspect_active(db, project, row, *, offline=False):
     """Read one active revision. The offline audit also checks withdrawn evidence.
 
-    Keep incremental rule v2 and its cached findings unchanged. Only the explicit
-    audit pays the cost of checking feedback ancestors and derived events.
+    Keep incremental rule v2 and its cached findings unchanged. The full check
+    also serves an exact work-history replay of a cited publication.
     """
     from .runtime import CATEGORIES, KNOWLEDGE_KINDS, VALIDATION_LEVELS
     from .review_evidence import available_event_sql

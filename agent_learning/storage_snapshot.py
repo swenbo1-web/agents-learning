@@ -14,6 +14,7 @@ import zlib
 
 from .runtime import ContractError
 from .runtime_storage import STORAGE_SCHEMA
+from .storage_compression import compression_for, compression_reader, compression_writer
 from .storage_paths import require_no_sqlite_companions
 from .workspace_links import open_workspace_link_view
 
@@ -188,10 +189,11 @@ def _sqlite_snapshot(path, *, deadline=None):
 
 def backup_compressed(home, destination, *, host="codex", host_instance="default"):
     """Capture the whole shared database without opening a writable Runtime."""
-    target = _target(destination, ".gz")
+    target = _target(destination, ".xz" if Path(destination).suffix.lower() == ".xz" else ".gz")
+    codec = compression_for(target)
     with TemporaryDirectory(prefix=".alp-snapshot-", dir=target.parent) as temporary:
         raw = Path(temporary) / "snapshot.sqlite3"
-        staged = Path(temporary) / "snapshot.sqlite3.gz"
+        staged = Path(temporary) / "snapshot.compressed"
         deadline = time.monotonic() + _BACKUP_SECONDS
 
         def check_deadline(_status, _remaining, _total):
@@ -207,14 +209,14 @@ def backup_compressed(home, destination, *, host="codex", host_instance="default
             view.db.backup(backup, pages=256, progress=check_deadline, sleep=0.1)
         schema = _sqlite_snapshot(raw)
         with raw.open("rb") as source, staged.open("xb") as output:
-            with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0, compresslevel=4) as archive:
+            with compression_writer(output, codec) as archive:
                 size, digest = _copy(source, archive, limit=_MAX_RESTORED_BYTES)
-        with gzip.open(staged, "rb") as archive:
+        with compression_reader(staged) as archive:
             if _copy(archive, limit=size) != (size, digest):
                 raise ContractError("compressed snapshot verification failed")
         archive_bytes = staged.stat().st_size
         _publish(staged, target)
-    return {"status": "backed_up", "scope": "shared_database", "format": "sqlite3+gzip", "path": str(target),
+    return {"status": "backed_up", "scope": "shared_database", "format": "sqlite3+" + codec, "path": str(target),
             "schema_version": schema, "database_bytes": size, "archive_bytes": archive_bytes, "sha256": digest}
 
 
@@ -231,7 +233,7 @@ def unpack_compressed_backup(source, destination, *, expected_sha256=None):
     with TemporaryDirectory(prefix=".alp-snapshot-", dir=target.parent) as temporary:
         staged = Path(temporary) / "snapshot.sqlite3"
         try:
-            with gzip.open(archive, "rb") as contents, staged.open("xb") as output:
+            with compression_reader(archive) as contents, staged.open("xb") as output:
                 size, digest = _copy(contents, output, limit=_MAX_RESTORED_BYTES)
         except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
             raise ContractError("compressed snapshot is invalid or incomplete") from exc

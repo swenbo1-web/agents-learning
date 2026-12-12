@@ -1335,9 +1335,11 @@ python -B scripts/learning.py --workspace "D:\Projects\your-project" quality-rep
 
 每页最多 50 个登记项目，按项目 ID 隔离。若返回 `next_after`，用 `quality-report --all-projects --after 上一页的值` 继续。不同项目分别取只读快照。单项受限会标记为 `partial` 或 `unavailable`。事件字节只统计已保存的载荷，不等于可回收的磁盘空间。
 
+- 先看 `page_summary.review_priority` 的汇总，再看各项目的 `review_priority.examples`。优先核查来源风险、版本变化与核验不全的条目。其后关注已报告采用或至少两个任务展示的低证据资料、展示过的历史参考等。最近 30 天每类最多检查 4096 条回执，只统计当前知识版本，按会话、宿主周期和任务去重。展示不等于采用，复核建议不会触发模型调用或改写知识。
+- 相关性相近时，自动注入优先展示当前适用的资料。每次最多带一条仅适用于旧阶段的正式知识索引，手动检索仍可查多条。冲突资料与同来源、同内容的工作历史均受限。已展示过的资料如有来源或文件变化，仍会提示重新核对。
 - 先查 `formal.examples` 中的来源变化、证据失效、未解决反例。候选的来源版本和引用证据分别看 `candidates.problem_examples`、`candidates.evidence_examples`，`candidates.with_findings` 按候选 ID 去重。反馈引用、操作冲突和未恢复的失败分别列出。用 `--examples 100` 可把每类示例从默认 5 条提高到 100 条。
 - 每项目按 ID 检查前 512 条现行正式知识和 256 条工作历史，核对所有待审候选的来源版本及最近 512 条的引用证据。加 `--deep-work` 可将工作历史上限提高到每项目 2 万条，保留查询时限。先看 `truncated` 和实际检查数量。工作历史查询超时会保留已查完的结果。按 ID 核对原始依据和适用范围，同正文异标题仅供人工比对。
-- 再查 `context.repeat_examples`。最近 30 天每项目最多抽取 512 次仍保留的输出，统计同一持久上下文内相同版本与卡片文字的重复。压缩后恢复、跨任务与临时上下文分别处理。相同文字可能对应不同文件状态。仅来源陈述、仅适用于历史阶段和未报告采用，都不能单独作为删除理由。
+- 用 `page_summary.context.repeats_by_kind` 区分文件提醒、工作历史与正式知识的重复次数。`repeat_chars_by_kind` 按字符统计。再查各项目的 `context.repeat_examples`。最近 30 天每项目最多抽取 512 次仍保留的输出，统计同一持久上下文内相同条目、版本与卡片文字的重复。压缩后恢复、跨任务与临时上下文分别处理。相同文字可能对应不同文件状态。仅来源陈述、仅适用于历史阶段和未报告采用，都不能单独作为删除理由。
 - `awaiting_stop` 单列当前和历史周期。Codex 跨对话派发可能缺少用户提示事件。只有能核对主代理同轮、同一次任务交付操作的前后回执、任务版本变化和完整 Stop 时，才会补充交付关联。复用旧子代理不会变更原派发归属，`session_context` 在父任务已变更时提示重新派发。
 
 **历史阶段恢复**。用 `python -B scripts/learning.py --workspace "D:\Projects\your-project" phase-recovery-plan` 只读预览当前周期最近 32 个待封存阶段。可加 `--conversation 原生对话ID` 或 `--phase-id 阶段ID`。仅当 `eligible=true` 且决定恢复这一个阶段时，在同一工作区使用 `phase-recovery-apply --phase-id 阶段ID --plan-id 预览编号 --confirm`。命令重新核验、补齐原 Stop 的任务归属并封存，保留原文和时间。后续自动调度可能按现有设置消耗模型额度。
@@ -1365,7 +1367,9 @@ python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-app
 python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-restore "D:\backups\project-diagnostics.json.gz" --confirm
 ```
 
-**整库快照与项目证据归档。** `backup --compressed` 固定共享 SQLite 的读取快照，允许其他连接继续提交，再将快照压缩到新的 `.gz` 文件并返回原始数据库 SHA-256。`storage-backup-unpack` 可校验并恢复到新的离线 `.sqlite3`。单项目使用 `storage-project-export`，产物附带项目身份、记录数量、原事件顺序和校验信息。`storage-project-verify` 校验归档，`storage-project-restore` 恢复为独立的只读证据用途数据库。恢复目标须使用尚无同名 SQLite 日志（`-wal`、`-shm`、`-journal`）的新路径。任务权限、会话凭据和运行租约由宿主另行建立。
+**整库快照与项目证据归档。** `backup --compressed` 固定共享 SQLite 的读取快照，允许其他连接继续提交，再将快照压缩到新的 `.gz` 或 `.xz` 文件并返回原始数据库 SHA-256。`storage-backup-unpack` 可校验并恢复到新的离线 `.sqlite3`。单项目使用 `storage-project-export`，产物附带项目身份、记录数量、原事件顺序和校验信息。`storage-project-verify` 校验归档，`storage-project-restore` 恢复为独立的只读证据用途数据库。恢复目标须使用尚无同名 SQLite 日志（`-wal`、`-shm`、`-journal`）的新路径。任务权限、会话凭据和运行租约由宿主另行建立。
+
+整库压缩备份、单项目证据导出和诊断清理归档默认使用 gzip。目标文件名以 `.xz` 结尾时使用 XZ，写入和读取都需要 Python 的 `lzma` 模块。XZ 通常更省空间、打包更慢。压缩仅影响归档文件。要用旧版插件恢复，请保留 `.gz` 格式。
 
 获得离线整库副本后，可用 `storage-compact-copy 源.sqlite3 新副本.sqlite3 --sha256 <备份SHA256>` 测量重新排布页后的空间收益。只有副本更小且通过 SQLite 完整性、记录与行号比对时才输出新文件。此命令只接受离线快照，需要 SQLite 3.45 或更新版本。共库宿主须停止写入后才能考虑切换，在线生成的旧快照不能直接替代正在写入的库。
 

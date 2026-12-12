@@ -76,6 +76,33 @@ class AutomaticActionRelevanceTests(unittest.TestCase):
         self.assertNotIn(old, self.automatic_ids())
         self.assertIn(guide, self.automatic_ids())
 
+    def test_unrelated_commit_phrase_does_not_match_a_different_task(self):
+        query = "优化知识生命周期治理，处理过期降权、冲突隔离、优先复核与无损存储优化，隔离回归后本地提交"
+        title = "旧版图标交付"
+        content = "侧栏图标改为圆形，本地提交为ab12cd3。"
+        old = self.publish(title, content)
+        related = self.publish("冲突隔离验证", "冲突隔离使用单独的核验步骤，本地提交为cd34ef5。")
+        constraint = self.publish("分支要求", "本地提交必须附带测试结果。")
+        for _ in range(2):
+            ids = self.automatic_ids(query)
+            self.assertNotIn(old, ids)
+            self.assertIn(related, ids)
+            self.assertIn(constraint, ids)
+        self.assertIn(old, [item["knowledge_id"] for item in self.r.search(self.p, query)["items"]])
+        self.assertIn(old, self.automatic_ids("旧版图标交付的本地提交"))
+        self.assertIn(old, self.automatic_ids("上次的本地提交是什么"))
+        memory = self.work(content)
+        self.assertNotIn(memory, [row["memory_id"] for row in self.r.work_context_items(
+            self.p, "reader", query, workspace=self.workspace)])
+
+    def test_mixed_task_action_overlap_filters_candidates_but_retains_history_requests(self):
+        old = self.candidate("图标更换", "图标已经调整，本地提交为ab12cd3，尚未推送。")
+        refs.configure(self.r, self.p, True, 0)
+        self.assertTrue(refs.assess(self.r, self.p, old)["eligible"])
+        query = "核对归档恢复与压缩边界，完成后本地提交"
+        self.assertNotIn(old, [row["candidate_id"] for row in refs.search(self.r, self.p, query)])
+        self.assertIn(old, [row["candidate_id"] for row in refs.search(self.r, self.p, "上一次的本地提交是什么")])
+
     def test_english_action_rejects_previous_delivery_but_preserves_procedure(self):
         old = self.publish("Previous push install local test delivery record",
             "This release has been pushed and installed. The local test passed.")
