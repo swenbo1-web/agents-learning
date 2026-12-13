@@ -2,12 +2,14 @@
 import copy
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import uuid
 
 from agent_learning.admin import RESPONSE_SCHEMA, _fingerprint, admin_once
 from agent_learning.mcp import CANDIDATE
@@ -53,20 +55,23 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':123,'cached_in
 
 class AdminOptimizationTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="alp-admin-test-")
-        self.home = Path(self.temp.name) / "state"
-        self.workspace = Path(self.temp.name) / "project"
+        # The reviewer path becomes a command argument. A default random
+        # directory name can contain a reserved credential prefix such as ghp_.
+        root = Path(tempfile.gettempdir()).resolve() / ("alp-admin-test-" + uuid.uuid4().hex)
+        root.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree, root)
+        self.home = root / "state"
+        self.workspace = root / "project"
         self.workspace.mkdir()
         self.runtime = Runtime(self.home)
         self.project = self.runtime.project(self.workspace)
         self.runtime.task_update(self.project, "chat-a", "Review tools", {"environment": "A"})
-        self.reviewer = Path(self.temp.name) / "isolated-reviewer.py"
+        self.reviewer = root / "isolated-reviewer.py"
         self.reviewer.write_text(REVIEWER, encoding="utf-8")
         self.configure()
 
     def tearDown(self):
         self.runtime.close()
-        self.temp.cleanup()
 
     def configure(self, mode="candidate", **options):
         settings = dict(enabled=True, command=[sys.executable, str(self.reviewer), mode],
