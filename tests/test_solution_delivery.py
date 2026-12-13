@@ -390,6 +390,40 @@ class SolutionDeliveryTests(unittest.TestCase):
             self.assertEqual(solution_scope(body, other["named_query"]), "subject_mismatch")
             self.assertEqual(split.call_count, 2)
 
+    def test_missing_reply_can_inherit_only_an_unresolved_action_across_one_comma(self):
+        key = self.solution("canyon 签署协议超时", "canyon 法务")
+        for q in ("canyon 我点了签署协议，一直等不到回复", "canyon 签署协议时卡住，始终等不到回执",
+                  "canyon 签署协议时卡在请求处理中，等不到回执", "canyon 签署协议后停在加载中，等不到回复"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [key])
+        for q in ("canyon 签署协议成功，一直等不到回复", "canyon 签署协议，确认付款一直等不到回复",
+                  "canyon 签署协议后开始确认付款，一直等不到回复", "canyon 签署协议后卡在付款处理中，等不到回复",
+                  "canyon 签署协议。一直等不到回执", "canyon 取消签署协议，等不到回执"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+
+    def test_unsuccessful_action_does_not_turn_a_following_failure_into_its_own(self):
+        key = self.solution("marl 夜间自动同步失败", "marl 备份")
+        for q in ("marl 昨晚的自动同步没成功，如何排查", "marl 夜间自动同步一直没有成功"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [key])
+        for q in ("marl 夜间自动同步成功，校验没成功", "marl 夜间自动同步完校验没成功",
+                  "marl 夜间自动同步成功，但手动同步没有成功", "marl 取消夜间自动同步没成功",
+                  "marl 夜间自动同步后手动同步没成功", "marl 夜间自动同步并非没成功",
+                  "marl 白天自动同步没成功", "marl 夜间自动同步后白天自动同步没成功"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+
+    def test_prior_owner_and_affected_field_have_to_match_together(self):
+        key = self.solution("dusk 切换门店后店徽未刷新", "dusk 营业台")
+        for word in ("仍然显示前一个", "仍然显示上一个", "仍显示上一个"):
+            q = f"dusk 切完门店{word}门店的店徽，怎么办？"
+            self.assertEqual(self.shown(q), [key])
+            for other in (q.replace("的店徽", "的店徽颜色"), q.replace("的店徽", "的地址"),
+                          q.replace(word + "门店", word + "用户")):
+                with self.subTest(q=other):
+                    self.assertEqual(self.shown(other), [])
+
     def test_same_fault_different_object_never_backfills_at_any_budget(self):
         want = self.solution("kepler 结算表列数异常", "kepler 结算表专用")
         for table in ("活动表", "订单表", "报名表", "学生表"):

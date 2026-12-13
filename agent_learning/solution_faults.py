@@ -36,7 +36,8 @@ FAULT_TITLES = {
 }
 _SPOKEN = re.compile(
     r"(?P<order>(?:的?先后)?顺序(?:经常|常常|总是|有时)?(?:不对|错了|是?错的|乱了|乱的)|前后颠倒)"
-    r"|(?P<stale>(?:还是|仍然?是|仍显示|依然是|又?变回)(?:旧的?|之前的|原来的|上一个)|没(?:有)?跟着变)"
+    r"|(?P<stale>(?:还是|仍然?是|仍显示|依然是|又?变回)"
+    r"(?:旧的?|之前的|原来的|上一个(?![\u3400-\u9fff]{1,8}的[\u3400-\u9fff]{2}))|没(?:有)?跟着变)"
     r"|(?P<lost>不见了|弄丢了|(?:全|都)?没(?:有)?了)"
     r"|(?P<encoding>(?:全是|都是|变成了?)(?:一堆|一串)?方[块框])"
     r"|(?P<effect>(?:一直|就|完全|根本)?(?:不生效|[没不]起作用))"
@@ -54,11 +55,17 @@ ARTEFACT = re.compile(
 _CLAUSE_BREAK = re.compile(r"([，,。；;！!？?\r\n]|但(?!是?(?:又|再))是?|而是|不过)")
 _DENIAL = re.compile(r"(?:并非|不是|没有|并未|没|未|不再|无|不|排除|否认|(?:no|without|not) )\s*$")
 _UNCERTAIN = re.compile(r"是否|是不是|有没有|不确定")
-_HEALTHY = re.compile(r"(?<![不未])(?:正常|成功|正确)|没(?:有)?问题|还在$|并未")
+_HEALTHY = re.compile(r"(?<![不未没])(?<!没有)(?:正常|成功|正确)|没(?:有)?问题|还在$|并未")
+_ADVERBS = re.compile(r"(?:却|还|也)?(?:一直|始终|仍然?|经常|总是|偶尔|有时|还是|依然)?")
+_WAIT_SUFFIX = re.compile(
+    r"(?:时|后|以后|之后|的时候)?(?:卡住|卡死|一直转圈|"
+    r"(?:卡|停)在(?:这|(?:请求|正在)?(?:处理|加载|排队)中))?了?")
 _FAULT_VARIANTS = {
-    "stale": re.compile(r"没(?:有)?(?:刷新|更新)|还(?:停留|停)在|还是上一"),
+    "stale": re.compile(r"没(?:有)?(?:刷新|更新)|还(?:停留|停)在|还是上一"
+                        r"|(?:仍然?|依然|还)(?:显示|展示)(?:前|上)一?个"
+                        r"(?P<owner>[\u3400-\u9fff]{1,8}?)的(?P<field>[\u3400-\u9fff]{2,12})$"),
     "lost": re.compile(r"看不[到见]|没有了"),
-    "effect": re.compile(r"收不到|无法|不能|没有响应|报错|出错|异常"),
+    "effect": re.compile(r"收不到|无法|不能|没有响应|报错|出错|异常|(?P<unsuccessful>没(?:有)?成功|未成功)"),
     "blank": re.compile(r"一片白"),
 }
 # Match the specific decoding failure before the generic suffix "失败".
@@ -148,6 +155,15 @@ def _live_mention(text, hit, topic, kind):
         return "导出" not in before or "导出" in topic
     if any(action not in before for action in _TRANSFER.findall(topic)) and _TRANSFER.search(before):
         return False
+    if hit.lastgroup == "field":
+        return hit["owner"] in topic and topic.endswith(hit["field"])
+    if hit.lastgroup == "unsuccessful":
+        # Keep the action adjacent. "同步完校验没成功" describes the check.
+        # Preserve schedule qualifiers rather than matching a shared suffix.
+        if topic.startswith("夜间"):
+            before = re.sub(r"(?:[昨今]晚|夜里|晚上|夜间)的?", "夜间", before)
+        prefix, target, suffix = before.rpartition(topic)
+        return bool(target and _ADVERBS.fullmatch(suffix) and not _INVERSE_ACTION.search(prefix))
     if kind in ("encoding", "timeout"):
         return (has_topic(before, topic) and not inverse_only(before, topic)) or transposed(topic, before)
     # Keep the affected object in the clause reporting the fault. A product
@@ -163,6 +179,23 @@ def transposed(topic, text):
     action, obj = topic[:2], topic[2:]
     return bool(re.fullmatch(r"[\u3400-\u9fff]+", obj)
                 and re.search(re.escape(obj) + r"(?:一|再|的)?" + action, text))
+
+
+def _continues_action(previous, hit, topic, kind):
+    """A comma can omit the subject, but cannot transfer a failure to another step."""
+    if not previous or hit.lastgroup:
+        return False
+    if hit.start() and (kind != "timeout" or not _ADVERBS.fullmatch(hit.string, 0, hit.start())):
+        return False
+    if not has_topic(previous, topic):
+        return False
+    if kind == "timeout":
+        prefix, _, suffix = previous.rpartition(topic)
+        if not _WAIT_SUFFIX.fullmatch(suffix) or _INVERSE_ACTION.search(prefix):
+            return False
+    elif inverse_only(previous, topic):
+        return False
+    return not _HEALTHY.search(previous) and not CLOSED.search(previous)
 
 
 def inactive_fault(body, request, title):
@@ -201,8 +234,7 @@ def inactive_fault(body, request, title):
                 if _live_mention(part, hit, topic, kind):
                     return False
                 # "清算时卡住，等不到回执" supplies no second subject.
-                if (not hit.start() and has_topic(previous, topic)
-                        and not _HEALTHY.search(previous) and not CLOSED.search(previous)):
+                if _continues_action(previous, hit, topic, kind):
                     return False
     return mentioned or not _step_requested(body, title, text)
 
