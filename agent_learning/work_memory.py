@@ -599,10 +599,24 @@ def _same_exposure_task(previous_key, task_state):
 
 def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_summary=False):
     """Keep passive file changes pending for a task that actually uses the source."""
-    from .work_notice_delivery import file_notice
-    if not task_id or row["task_id"] == task_id or row["shown_method"] != "hook":
+    from .work_notice_delivery import file_notice, SOURCE_RISK_KINDS
+    if not task_id or row["task_id"] == task_id:
         return False
-    if not repeated_summary and (item.get("type") != "file_change" or item.get("state") != "unknown"
+    # Leaving a checkout does not establish a file change. A manual expansion
+    # of the warning also cannot turn it into a change in the new checkout.
+    observation = item.get("file_observation") or {}
+    files = item.get("files") or []
+    outside = (item.get("type") == "file_change" and item.get("state") == "unknown"
+        and item.get("validation_level") == "tool_observed" and row["task_id"]
+        and not item.get("source_changed") and item.get("_source_risk_kind") not in SOURCE_RISK_KINDS
+        and not any(item.get(k) for k in ("candidate_reference_risk", "published_knowledge_risk",
+                                          "pending_counterexample_count", "file_state_restored"))
+        and observation.get("reason") == "file_state_unverified"
+        and observation.get("total_count") == observation.get("checked_count") == len(files) > 0
+        and all(f.get("current_version", {}).get("status") == "outside_workspace" for f in files))
+    if not outside and row["shown_method"] != "hook":
+        return False
+    if not outside and not repeated_summary and (item.get("type") != "file_change" or item.get("state") != "unknown"
             or item.get("validation_level") != "tool_observed" or not file_notice(item)
             or not item.get("file_observation", {}).get("complete")
             or set(item["_changed_file_paths"]) != set(item["_metadata_changed_file_paths"])):
@@ -612,7 +626,7 @@ def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_
     except (ValueError, TypeError):
         return False
     prior_id = shown.get("id") if isinstance(shown, dict) else None
-    if not isinstance(prior_id, str) or not prior_id or prior_id == task_id:
+    if not outside and (not isinstance(prior_id, str) or not prior_id or prior_id == task_id):
         return False
     for file in item["files"]:
         name = file["relative_path"].rsplit("/", 1)[-1].casefold()

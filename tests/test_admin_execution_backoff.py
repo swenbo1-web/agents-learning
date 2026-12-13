@@ -31,6 +31,14 @@ class AdminExecutionBackoffTests(unittest.TestCase):
         for index in range(3):
             self.r.feedback(self.p, "chat", f"Independent observation {index}")
 
+    def test_unavailable_model_cools_across_cases_but_not_models(self):
+        plan = dict(self.r.resolve_admin_executor(self.p, "chat"), model="unavailable")
+        with patch("agent_learning.admin_queue.time.time", return_value=1000):
+            for delay in (900, 3600, 21600, 21600):
+                record_executor_failure(self.r, self.p, plan, "model_unavailable")
+                self.assertEqual(executor_backoff(self.r, self.p, plan)["next_try"], 1000 + delay)
+            self.assertIsNone(executor_backoff(self.r, self.p, dict(plan, model="available")))
+
     def process(self, code=7):
         process = Mock(pid=4242, returncode=code, stdin=io.BytesIO(), stdout=io.BytesIO())
         process.poll.return_value = code

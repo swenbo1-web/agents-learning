@@ -567,6 +567,10 @@ def record_executor_failure(runtime, project, plan, reason, details=None):
                             (project, runtime._session_scope(), key)).fetchone()
     failures = min(30, (row[0] if row else 0) + 1)
     delay = 30 if failures == 1 else 120 if failures == 2 else 900
+    # Share the cooldown across cases using this exact executor. A different
+    # model or account can proceed without unlocking the failed call.
+    if reason == "model_unavailable":
+        delay = (900, 3600, 21600)[min(failures, 3) - 1]
     next_try = 0 if reason == "configuration_change_required" else now + delay
     runtime.db.execute("INSERT INTO admin_executor_failures VALUES(?,?,?,?,?,?,?) ON CONFLICT(project,host_scope,signature) "
                        "DO UPDATE SET failures=excluded.failures,next_try=excluded.next_try,reason=excluded.reason,updated=excluded.updated",

@@ -183,6 +183,33 @@ def linked_worktree_identity(workspace: str | Path) -> LinkedWorktree | None:
         return None
 
 
+def codex_hook_checkout(cwd):
+    """Accept only a Codex storage junction above a registered Git checkout."""
+    if os.name != "nt":
+        return None
+    try:
+        path = Path(cwd)
+        root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "worktrees"
+        if not root.is_absolute() or not path.is_absolute() or ".." in path.parts:
+            return None
+        suffix = path.relative_to(root)
+        if not suffix.parts or ".." in root.parts:
+            return None
+        safe_path(root.parent)
+        info = root.lstat()
+        if getattr(info, "st_reparse_tag", None) != stat.IO_REPARSE_TAG_MOUNT_POINT:
+            return None
+        storage = root.resolve(strict=True)
+        physical = safe_path(storage / suffix)
+        identity = linked_worktree_identity(physical)
+        if (not identity or storage not in identity.checkout.parents
+                or not physical.samefile(path) or root.resolve(strict=True) != storage):
+            return None
+        return physical
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return None
+
+
 def registered_worktrees(primary: Path) -> tuple[list[LinkedWorktree], list[str]]:
     """Enumerate only registrations that point back to this exact checkout."""
     primary = safe_path(primary)

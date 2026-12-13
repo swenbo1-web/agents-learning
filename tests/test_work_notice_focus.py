@@ -100,6 +100,36 @@ class WorkNoticeFocusTests(unittest.TestCase):
         self.assertCountEqual([f["path"] for f in first["files"] + second["files"]], self.original)
         self.assertEqual(self.exposure(other)["alpha.py"], before["alpha.py"])
 
+    def test_switching_workspace_keeps_unrelated_history_out_of_continue(self):
+        source = self.observed_write("alpha.py")
+        baseline = self.exposure(source)
+        self.new_task()
+        other = self.workspace.parent / "other-checkout"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            self.assertEqual(self.context(query="继续推进", tool_only=False), [])
+            self.assertEqual(self.context(1, path="other.py"), [])
+        self.assertEqual(self.exposure(source), baseline)
+        self.change("alpha.py", "updated")
+        self.assertTrue(self.context(2, path="alpha.py"))
+
+    def test_foreign_checkout_does_not_make_old_edits_current(self):
+        from agent_learning.work_memory import _unrelated_prior_notice
+        row = {"task_id": "old", "shown_task": '{"id":"current"}', "shown_method": "mcp"}
+        file = {"checkout_key": "other", "relative_path": "docs/report.md",
+                "current_version": {"status": "outside_workspace"}}
+        item = {"type": "file_change", "state": "unknown", "validation_level": "tool_observed",
+                "files": [file], "file_observation": {"reason": "file_state_unverified",
+                "total_count": 1, "checked_count": 1}}
+        def deferred(query="继续推进", **extra):
+            return _unrelated_prior_notice(row, dict(item, **extra), "current", (), query)
+        self.assertTrue(deferred())
+        self.assertFalse(deferred("核对 report.md"))
+        self.assertFalse(deferred(source_changed=True))
+        self.assertFalse(deferred(pending_counterexample_count=1))
+        file["current_version"]["status"] = "unavailable"
+        self.assertFalse(deferred())
+
     def test_unrelated_old_write_stays_pending_for_an_explicit_target(self):
         source = self.observed_write("alpha.py", "beta.py")
         before = self.exposure(source)

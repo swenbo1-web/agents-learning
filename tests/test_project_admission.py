@@ -243,7 +243,7 @@ class ProjectAdmissionTests(unittest.TestCase):
         linked = storage / "linked project"
         git("worktree", "add", "--detach", str(linked))
         if os.name == "nt":
-            alias = self.root / "junction storage"
+            alias = self.root / "worktrees"
             junction = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(storage)],
                                       capture_output=True, timeout=10)
             if junction.returncode == 0:
@@ -326,6 +326,21 @@ class ProjectAdmissionTests(unittest.TestCase):
                 "SELECT w.checkout_key FROM work_event_checkouts w JOIN events e ON e.id=w.event_id "
                 "WHERE e.project=? AND e.conversation=? AND e.type='UserPromptSubmit'", (main, "new-chat")
             ).fetchone(), (checkout_key(linked),))
+        if os.name == "nt" and junction.returncode == 0:
+            for kind in ("PreToolUse", "PostToolUse"):
+                event = dict(hook_event_name=kind, session_id="new-chat", cwd=str(alias / linked.name),
+                             tool_name="Bash", tool_use_id="alias-pair", tool_input={"command": "echo ok"})
+                if kind == "PostToolUse":
+                    event["tool_response"] = {"exit_code": 0}
+                result = subprocess.run([sys.executable, "-B", str(release / "hooks/dispatch.py"),
+                    "--event", kind, "--hook-mode", "observe"], input=json.dumps(event).encode(),
+                    capture_output=True, cwd=linked, env=dict(inherited_env, CODEX_HOME=str(self.root)), timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            with closing(sqlite3.connect((legacy_home / "runtime.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+                pairs = db.execute("SELECT operation,count(distinct type) FROM events WHERE project=? "
+                    "AND conversation=? AND type IN ('PreToolUse','PostToolUse') GROUP BY operation",
+                    (main, "new-chat")).fetchall()
+                self.assertEqual([n for _, n in pairs], [2])
         messages = [
             {"jsonrpc": "2.0", "method": "initialize", "id": 1,
              "params": {"protocolVersion": "2025-11-25", "capabilities": {},

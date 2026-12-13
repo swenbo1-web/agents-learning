@@ -215,8 +215,11 @@ def _diagnose(runtime, project, result):
                 continue
             if item["current_task_relation"] == "unavailable":
                 continue
-            item["reason"] = ("missing_host_stop_after_boundary" if item["current_task_relation"]
-                in {"task_changed", "revision_changed", "delivery_interrupted"} else "awaiting_host_stop")
+            advanced = runtime.host == "codex" and any(
+                e["agent"] is None and e["type"] == "UserPromptSubmit" and e["source_available"]
+                and e["created"] > row["created"] for e in events)
+            interrupted = item["current_task_relation"] in {"task_changed", "revision_changed", "delivery_interrupted"}
+            item["reason"] = "missing_host_stop_after_boundary" if advanced or interrupted else "awaiting_host_stop"
     result.update(sampled=len(result["items"]),
                   counts=dict(Counter(item["reason"] for item in result["items"])),
                   unknown_count=sum(item["reason"] in _UNKNOWN for item in result["items"]))

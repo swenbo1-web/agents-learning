@@ -147,6 +147,11 @@ def main(arguments: list[str] | None = None) -> int:
 
         fixed = ((plugin_root / "release.json").exists()
                  or re.fullmatch(r"\d+\.\d+\.\d+-[0-9a-f]{64}", plugin_root.name))
+        if os.name == "nt":
+            from agent_learning.git_worktrees import codex_hook_checkout
+            physical = codex_hook_checkout(event["cwd"])
+            if physical is not None:
+                event["cwd"] = str(physical)
         binding = require_project_installation(event["cwd"], host="codex",
                                                runtime_directory=plugin_root if fixed else None)
     except Exception as exc:

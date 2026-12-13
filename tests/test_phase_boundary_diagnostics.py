@@ -67,6 +67,13 @@ class PhaseBoundaryDiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(result["items"]), 1)
         return result["items"][0]
 
+    def test_next_prompt_without_stop_closes_wait_even_before_task_changes(self):
+        r, p = self.runtime()
+        c, _ = self.phase(r, p)
+        self.assertEqual(self.only(r, p)["reason"], "awaiting_host_stop")
+        r._event(p, c, "UserPromptSubmit", {"prompt": "new turn"})
+        self.assertEqual(self.only(r, p)["reason"], "missing_host_stop_after_boundary")
+
     def test_empty_status_needs_no_event_or_capture_queries(self):
         r, p = self.runtime()
         statements = []

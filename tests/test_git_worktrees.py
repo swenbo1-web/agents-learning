@@ -103,6 +103,22 @@ class GitWorktreeIdentityTests(unittest.TestCase):
         self.assertIsNone(linked_worktree_identity(self.checkout))
         self.assertEqual(registered_worktrees(self.primary), ([], [self.admin.name]))
 
+    @unittest.skipUnless(os.name == "nt", "Windows storage junction")
+    def test_codex_hook_requires_registered_checkout_under_storage(self):
+        from unittest.mock import patch
+        from agent_learning.git_worktrees import codex_hook_checkout
+        root = self.base / "worktrees"
+        self._make_junction(root, self.checkout.parent)
+        other = self.checkout.parent / "unregistered"
+        other.mkdir()
+        shutil.copyfile(self.checkout / ".git", other / ".git")
+        with patch.dict(os.environ, CODEX_HOME=str(self.base)):
+            self.assertEqual(codex_hook_checkout(root / self.checkout.name), self.checkout)
+            self.assertIsNone(codex_hook_checkout(root / other.name))
+            self.assertIsNone(codex_hook_checkout(root / other.name / ".." / self.checkout.name))
+            self._make_junction(self.checkout.parent / "nested", self.checkout)
+            self.assertIsNone(codex_hook_checkout(root / "nested"))
+
     def _make_junction(self, alias, target):
         command = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(target)],
                                  capture_output=True, timeout=10)

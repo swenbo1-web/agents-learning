@@ -278,6 +278,10 @@ cd agents-learning
 
 ## 在 Codex 中安装（桌面端与 CLI）
 
+Windows 下，Hook 可识别 `CODEX_HOME/worktrees` 目录联接下经 Git 双向登记的工作树。仍须核验项目安装。切换任务后，仅因离开旧工作树而无法核验的普通历史编辑会延后提醒，明确提及相关文件时可再次核对。来源风险与本地文件失效仍单独提示。
+
+若上一阶段未收到 Stop 而下一轮已开始，诊断会标出缺失的交付回执，不借用后续回复。审核模型返回 `model_unavailable` 时，同一项目和宿主下的相同执行配置按失败次数冷却 15 分钟、1 小时、6 小时，之后上限为 6 小时。冷却结束不解锁失败调用。
+
 需要支持 `codex plugin` 的 [Codex CLI](https://learn.chatgpt.com/docs/cli)，使用与桌面端相同的系统用户及 `CODEX_HOME`。
 
 以下使用**默认知识目录**。若已设置 `ALP_HOME` 或 `ALP_CONFIG`，请先完成[自定义目录接线](#codex-自定义知识目录)，仅在安装终端设置变量不足以让 MCP 工具与 Hooks 共库。

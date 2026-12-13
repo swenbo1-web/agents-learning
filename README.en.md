@@ -282,6 +282,10 @@ The [v1.4.40 stable release](https://github.com/swenbo1-web/agents-learning/rele
 
 ## Install in Codex (desktop and CLI)
 
+On Windows, Hooks recognize Git worktrees under a `CODEX_HOME/worktrees` junction after checking both Git links and project installation. When tasks change, ordinary edits that cannot be checked solely because they belong to another checkout can wait until the file is relevant again. Local file availability and source risks remain separate checks.
+
+If the next prompt arrives without the previous delivery's Stop, diagnostics flag the missing receipt without borrowing another reply. A review error of `model_unavailable` pauses the same executor within the project and host for 15 minutes, then 1 hour, then up to 6 hours as failures accumulate. Expiry does not authorize replaying failed calls.
+
 Use a [Codex CLI](https://learn.chatgpt.com/docs/cli) with `codex plugin` commands, under the same operating-system user and `CODEX_HOME` as your desktop app.
 
 These steps use the **default knowledge directory**. If you use `ALP_HOME` or `ALP_CONFIG`, first complete the [custom-directory wiring](#custom-knowledge-directory-in-codex). Setting variables only in the installation terminal does not ensure that Hooks and MCP tools use the same database.
