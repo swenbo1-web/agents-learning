@@ -827,7 +827,7 @@ Default installations can share the same default directory. For a custom directo
 
 Review cases manually through a separate administrator interface, or configure a CLI knowledge reviewer for the corresponding host; DSH supports v1.4.40 or later. An admin skill is guidance; the default native MCP role remains worker. See [administrator setup](#optional-administrator-executor). Automatic review, scheduling, publication and remote services remain disabled by default. Local SQLite sharing is on one device; sharing across devices needs separate synchronization.
 
-Current source v1.4.78 uses schema **27**, internal publication protocol **25**, and formal/work/semantic indexes **7/3/1**. Routine deferral, terminal capture and phase backlogs are checked separately. Manual historical queries, guides, risk notices and strict task handoffs remain available. Partial public responses are not complete phase delivery. Update and reload shared-database hosts together. Installation enables no administrator, history or publication policy. Real-task acceptance is separate.
+Current source v1.4.79 uses schema **27**, internal publication protocol **25**, and formal/work/semantic indexes **7/3/1**. Routine deferral, terminal capture and phase backlogs are checked separately. Manual historical queries, guides, risk notices and strict task handoffs remain available. Partial public responses are not complete phase delivery. Update and reload shared-database hosts together. Installation enables no administrator, history or publication policy. Real-task acceptance is separate.
 
 Upgrade Antigravity or DSH with its matching `--host` and `--upgrade`. Omitted workspace/home bindings are preserved; explicit changes update both MCP and Hooks. Update a custom Codex MCP entry's runtime paths as described below. Old exports and runtime copies are retained, and external knowledge/configuration is untouched. Reload or reinstall host caches and review changed entries. Hosts can share one fixed runtime release but update their own export directories.
 
@@ -1172,7 +1172,7 @@ Immutable sanitized source versions, locations and receipts live in the independ
 
 ## Current version and compatibility
 
-**Current source version 1.4.78 uses schema 27, internal publication protocol 25 and formal/work/optional semantic indexes 7/3/1.** It records protocol completion, business results, capture acknowledgements, task delivery and phase eligibility separately. The upgrade preserves existing call locks, unknown usage, publication policy and completed receipts. Update and reload shared-database hosts together.
+**Current source version 1.4.79 uses schema 27, internal publication protocol 25 and formal/work/optional semantic indexes 7/3/1.** It records protocol completion, business results, capture acknowledgements, task delivery and phase eligibility separately. The upgrade preserves existing call locks, unknown usage, publication policy and completed receipts. Update and reload shared-database hosts together.
 
 The following entries describe changes and release status at the time of each historical version:
 
@@ -1910,7 +1910,11 @@ Live desktop Hook trust, automatic account event wiring, parent/child MCP connec
 ## Release notes
 
 <details>
-<summary>Expand feature changes and compatibility notes for 1.3.0–1.4.78</summary>
+<summary>Expand feature changes and compatibility notes for 1.3.0–1.4.79</summary>
+
+## Knowledge quality checks and tool event reliability (1.4.79)
+
+Inspect quality across projects and distinguish repeated file notices by observed state. Retrieval checks source changes and conflicts. Cross-chat deliveries require matching evidence. Codex tool hooks spend less time holding the SQLite writer and wait briefly for competing writes without replaying tools. Archive compression is optional. Database schema and publication protocol stay unchanged.
 
 ## Review model selection, worktree connections and file notices (1.4.78)
 
