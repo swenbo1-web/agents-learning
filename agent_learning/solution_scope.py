@@ -29,7 +29,7 @@ _NEGATIVE = re.compile(r"并非|不是|不再|排除|已解决|忽略|无需|不
 _DIAGNOSIS = re.compile(r"排查|查错|异常|失效|故障|失败|出错|报错|怎么回事|怎么办|未生效|没(?:生效|反应|有响应)"
                         r"|看不到|还是旧|未更新|不显示|不正确")
 _PRESENTATION = re.compile(r"排版|样式|布局|尺寸|位置|按钮|列宽|字体|字号|图标|配色|颜色|色调|动画|图表|排序"
-                           r"|圆角|圆形|方形|文字(?=放大|缩小)")
+                           r"|圆角|圆形|方形|文字(?=放大|缩小)|页眉|页脚|边距|单位|旁边(?=加|放|增|添)")
 _EDIT = re.compile(r"调整|改|换|移到|移至|移动|挪|添加|增加|新增|加[一个]|排序|放到|变成?(?=圆|方)|设为|放大|缩小")
 _SYMPTOMS = {
     "column_count": re.compile(
@@ -75,10 +75,10 @@ _FAULT_TITLES = {
 }
 _SPOKEN = re.compile(
     r"(?P<order>顺序(?:经常|常常|总是|有时)?(?:不对|错了|是?错的|乱了|乱的))"
-    r"|(?P<stale>(?:还是|仍然?是|仍显示|依然是|又?变回)(?:旧的?|之前的|原来的|上一个))"
-    r"|(?P<lost>不见了|(?:全|都)?没(?:有)?了)"
+    r"|(?P<stale>(?:还是|仍然?是|仍显示|依然是|又?变回)(?:旧的?|之前的|原来的|上一个)|没(?:有)?跟着变)"
+    r"|(?P<lost>不见了|弄丢了|(?:全|都)?没(?:有)?了)"
     r"|(?P<encoding>(?:全是|都是|变成了?)(?:一堆|一串)?方[块框])"
-    r"|(?P<effect>(?:一直)?(?:不生效|[没不]起作用))"
+    r"|(?P<effect>(?:一直|就|完全|根本)?(?:不生效|[没不]起作用))"
     r"|(?P<blank>打出来(?:全是|是)(?:一张)?白纸)"
     r"|(?P<double>(?:变成了?|是之前的)两倍)")
 _DISMISSED = re.compile(r"^\s*(?:请)?(?:忽略|跳过|不必处理|不用再管)\s*([^，,。；;！!？?\n]+)"
@@ -197,8 +197,8 @@ def named_query(text, ignored=()):
     names = sorted(set(_WORD.findall(clean)).difference(ignored))[:32]
     symptoms = _symptoms(clean)
     diagnosis = bool(_DIAGNOSIS.search(clean))
-    presentation = (sorted(set(_PRESENTATION.findall(clean)))
-                    if not symptoms and not diagnosis and _EDIT.search(clean) else [])
+    fields = sorted(set(_PRESENTATION.findall(clean))) if not symptoms else []
+    presentation = fields if fields and not diagnosis and _EDIT.search(clean) else []
     versions = _editions(text)
     actions = _BLOCKED_ACTION.findall(clean[:8000])
     # Negation can be inside a compound sentence. Do not let an exact vN
@@ -214,7 +214,7 @@ def named_query(text, ignored=()):
     return {"names": names, "editions": versions, "edition_veto": veto, "symptoms": symptoms,
             "spoken": _spoken_fault(clean), "ignored_subject": ignored_subject, "quoted": quoted,
             "dismissed": bool(quoted and _EDIT_QUOTE.search(clean) or _fault_closed(clean)),
-            "diagnosis": diagnosis, "presentation": presentation,
+            "diagnosis": diagnosis, "presentation": presentation, "fields": fields,
             "blocked_action": actions[0] if len(actions) == 1 else "",
             "negative": bool(_NEGATIVE.search(clean)), "text": clean[:8000]}
 
@@ -401,6 +401,26 @@ def _other_failed_action(body, request, title):
     return not any(action[i:i + 2] in evidence for i in range(len(action) - 1))
 
 
+def _different_detail(body, request, title):
+    """A feature phrase like 打印入库单 also occurs in unrelated layout requests."""
+    text = request["text"]
+    if title in text:
+        return False
+    if (_FAULT_TITLES["order"].search(title) and not re.search(r"顺序|乱序|次序|先后|颠倒", text)
+            and (request["diagnosis"] or re.search(r"卡住|停住|崩溃|闪退", text))):
+        return True
+    fields = request.get("fields")
+    if not fields or any(field in title for field in fields):
+        return False
+    # A prompt naming the fault or an applicable step still has independent
+    # evidence, even when the feature name is the only long matching phrase.
+    faults = [pattern for pattern in _FAULT_TITLES.values() if pattern.search(title)]
+    if not (faults or _symptoms(title)) or any(pattern.search(text) for pattern in faults):
+        return False
+    content = topic_text((body.get("content") or "")[:8000])
+    return not any(field in content for field in fields)
+
+
 def solution_scope(body, request):
     if body.get("knowledge_kind", "solution") != "solution":
         return None
@@ -440,8 +460,7 @@ def solution_scope(body, request):
                     result = _spoken_scope(body, request, rest)
                     if result:
                         return result
-                elif (request["diagnosis"] and _FAULT_TITLES["order"].search(rest)
-                      and not re.search(r"顺序|乱序|次序|先后", text)):
+                elif _different_detail(body, request, rest):
                     return "subject_mismatch"
             if _area_only(body, request, rest, area):
                 return "subject_mismatch"

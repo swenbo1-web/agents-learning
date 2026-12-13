@@ -267,6 +267,26 @@ class SolutionDeliveryTests(unittest.TestCase):
                 self.solution(f"{name} {title}", f"{name} 服务")
                 self.assertEqual(self.shown(f"{name} {wrong}"), [])
 
+    def test_matching_a_feature_cannot_replace_a_different_reported_problem(self):
+        for name, title, other in (
+                ("swan", "复制合同乱码", "复制合同后字体变小了"),
+                ("birch", "打印对账单只出空白页", "打印对账单的页眉信息太多，删一行"),
+                ("eagle", "上传作品超时", "想在上传作品旁边加一行说明"),
+                ("kite", "批量合并记录后金额翻倍", "合并记录后金额单位显示错了"),
+                ("robin", "应用样式切换失败", "应用切换后窗口的位置不正确"),
+                ("pipit", "批量回放片段乱序", "回放片段的进度条一直停住了")):
+            with self.subTest(title=title):
+                item = self.solution(f"{name} {title}", f"{name} 工作台", content="按当前模块的操作指引复现。")
+                self.assertEqual(self.shown(f"{name} {other}"), [])
+                self.assertIn(item, [s["knowledge_id"] for s in self.r.search(self.p, f"{name} {other}")["items"]])
+                self.assertEqual(self.shown(f"{name} {title}，和字体有关吗？"), [item])
+
+    def test_affected_view_and_positive_solution_steps_still_match(self):
+        item = self.solution("arc 复制报表乱码", "arc 编辑器",
+                             content="依次确认报表来源及字体编码设置。")
+        self.assertEqual(self.shown("arc 复制报表后，怎样核对字体编码设置？"), [item])
+        other = self.solution("tiger 账户徽标切换失败", "tiger 桌面端")
+        self.assertEqual(self.shown("tiger 修改账户后，切换就不生效"), [other])
     def test_same_fault_different_object_never_backfills_at_any_budget(self):
         want = self.solution("kepler 结算表列数异常", "kepler 结算表专用")
         for table in ("活动表", "订单表", "报名表", "学生表"):
