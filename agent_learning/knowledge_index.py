@@ -9,7 +9,7 @@ from .query_language import LANGUAGE_VERSION, canonical_text, recall_terms, matc
 from .automatic_relevance import automatic_action_plan, automatic_state_exclusion, generic_action_overlap
 from .semantic_retrieval import SemanticRetrievalMixin
 from .knowledge_topics import focused_settings, topic_body
-from .solution_scope import (edition_anchor, named_query, reordered_issue,
+from .solution_scope import (active_solution_focus, edition_anchor, named_query, reordered_issue, requested_edition,
                              scope_conflict, scope_only_phrase, solution_scope)
 
 
@@ -43,7 +43,7 @@ _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
 _MATCH_POLICY_VERSION = 21
-_RANK_POLICY_VERSION = 4
+_RANK_POLICY_VERSION = 5
 _RECHECK_LOOKAHEAD = 8
 _RECALL_POLICY_VERSION = 1
 _TOOL_FIELDS = {"exit_code", "return_code", "returncode", "is_error", "tool_response", "tool_name"}
@@ -546,6 +546,14 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
         if not selected or (_automatic and not plan["automatic_safe"]):
             return {"status": "no_match", "items": [], "query_diagnostics": plan["query_diagnostics"]}
 
+        # A separate "exclude v6" clause can leave a unique requested edition.
+        # Keep the original query for broad recall, explanations and eligibility.
+        preference = None
+        if not _automatic and plan["named_query"]["editions"] and not plan["query_diagnostics"]["input_truncated"]:
+            preference = plan["named_query"]
+            if preference["edition_veto"] and len(preference["editions"]) > 1:
+                preference = _named_query(active_solution_focus(query))
+
         # Prepare the one query embedding before acquiring the SQLite snapshot. Index
         # construction remains an explicit operation, never part of a prompt query.
         semantic = self._semantic_prepare(project, query)
@@ -636,7 +644,11 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                 # lookups. Historical references still qualify on their own.
                 historical = (_automatic and len(values) > 4
                               and reference_status(values[4]["body"]) == "historical_scope")
-                return (-int(exact), -values[3][0], historical, -values[1], -values[3][1], -values[0], row["id"])
+                # When coverage ties, prefer the requested edition before
+                # applying the limit. Keep all variants available for inspection.
+                preferred = preference is not None and requested_edition(values[4]["body"], preference)
+                return (-int(exact), -values[3][0], historical, -values[1], -int(preferred),
+                        -values[3][1], -values[0], row["id"])
             if references is None:
                 rows = lexical_rows(self.db, project, recall_plan, filters, diagnostics=page_state)
                 recall["pages"] = 1

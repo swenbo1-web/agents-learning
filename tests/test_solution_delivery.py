@@ -61,6 +61,55 @@ class SolutionDeliveryTests(unittest.TestCase):
         current = self.solution("fern 下载超时", "fern 下载 第二版")
         self.assertEqual(self.shown("frost 第三版 导入列数异常已解决，请查 fern 下载超时"), [current])
 
+    def test_manual_search_prefers_requested_edition_before_limit_and_on_cache_hit(self):
+        title = "lichen 对账单导入列数异常"
+        ids = {word: self.solution(title, f"lichen 对账单 第{number}版",
+                                    content=f"按格式 B{number} 读取并解析对账单。")
+               for word, number in (("二", 2), ("三", 3), ("十二", 12))}
+        for word, expected in ids.items():
+            query = f"lichen 第{word}版 对账单导入列数异常"
+            with self.subTest(edition=word):
+                for limit in (1, 1, 3, 3):
+                    items = self.r.search(self.p, query, limit=limit)["items"]
+                    self.assertEqual(items[0]["knowledge_id"], expected)
+                    self.assertEqual(len(items), limit)
+                    if limit == 3:
+                        self.assertEqual({i["knowledge_id"] for i in items}, set(ids.values()))
+                        self.assertTrue(all(i["match"]["auto_exclusion_reason"] == "edition_mismatch"
+                                            for i in items[1:]))
+                self.assertEqual(self.shown(query), [expected])
+                for other in (f"{title}，只查第{word}版，不使用第六版", f"不使用第六版，{query}"):
+                    selected = self.r.search(self.p, other, limit=3)["items"]
+                    self.assertEqual(selected[0]["knowledge_id"], expected)
+                    self.assertEqual({i["knowledge_id"] for i in selected}, set(ids.values()))
+        self.assertEqual(self.shown(title), [])
+
+    def test_manual_edition_ties_require_positive_unambiguous_product_and_version(self):
+        from agent_learning.solution_scope import named_query, requested_edition
+
+        body = {"title": "lichen 获取回执超时", "applicability": "lichen 回执 第2版"}
+        for query in ("lichen 第二版 获取回执", "lichen v2 回执", "lichen 回执 版本 2"):
+            self.assertTrue(requested_edition(body, named_query(query)))
+        for query in ("lichen 回执", "lichen 第二版与第三版", "lichen 不使用第二版",
+                      "lichen v2 不适用", "lichen v2.1 回执", "lichen12 第二版"):
+            with self.subTest(query=query):
+                self.assertFalse(requested_edition(body, named_query(query)))
+        q = named_query("lichen 第二版 获取回执")
+        for change in ({"title": "lichen 第三版 获取回执超时"}, {"applicability": "lichen 第二版除外"},
+                       {"applicability": "lichen 第二版和第三版"}, {"applicability": "far 第2版"},
+                       {"title": "lichen12 获取回执超时"}, {"knowledge_kind": "fact"}):
+            with self.subTest(change=change):
+                self.assertFalse(requested_edition({**body, **change}, q))
+
+    def test_manual_edition_tie_break_never_displaces_an_exact_error_code(self):
+        self.solution("lichen 获取回执超时", "lichen 回执 第2版")
+        specific = self.solution("lichen 获取回执超时", "lichen 回执 第3版", content="检查 E_RECEIPT_DELAY 的错误记录")
+        query = "lichen 第二版 获取回执超时 E_RECEIPT_DELAY"
+        item = self.r.search(self.p, query, limit=1)["items"][0]
+        self.assertEqual(item["knowledge_id"], specific)
+        self.assertFalse(item["match"]["auto_eligible"])
+        self.assertEqual(self.shown(query), [])
+
     def test_explicitly_rejected_edition_is_not_a_positive_anchor(self):
         title = "willow 任务同步超时"
         current = self.solution(title, "willow 任务同步 第四版")

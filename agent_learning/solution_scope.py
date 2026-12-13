@@ -22,6 +22,7 @@ _DIGITS = str.maketrans("一二三四五六七八九", "123456789")
 _REJECT_PREFIX = (r"(?:并非|非|不是|不(?:再|要)?(?:使用|用|采用|考虑|查|支持|适用)|忽略|跳过|排除|"
                   r"\b(?:ignore|skip|exclude|not(?: using)?|without)\b)")
 _REJECT_SUFFIX = r"(?:不适用|不支持|除外)"
+_EXCLUDED_SCOPE = re.compile(r"不适用|除外|排除|不支持")
 _EXCLUDED_VERSION = re.compile(r"^(?:请|这次|本次|先)?" + _REJECT_PREFIX + "|" + _REJECT_SUFFIX + "$", re.I)
 _REJECT_BEFORE = re.compile(_REJECT_PREFIX + r"\s*$", re.I)
 _REJECT_AFTER = re.compile(r"\s*" + _REJECT_SUFFIX + r"\s*(?:[，,。；;！!]|$)")
@@ -314,7 +315,7 @@ def solution_scope(body, request):
     if request["editions"]:
         editions = _editions(scope)
         if editions and (request.get("edition_veto") or len(editions) != 1 or editions != request["editions"]
-                         or re.search(r"不适用|除外|排除|不支持", scope)):
+                         or _EXCLUDED_SCOPE.search(scope)):
             return "edition_mismatch"
     declared = _declared(title, scope)
     if not declared:
@@ -379,6 +380,22 @@ def solution_scope(body, request):
 
 def scope_conflict(body, request):
     return solution_scope(body, request) in ("subject_mismatch", "edition_mismatch")
+
+
+def requested_edition(body, request):
+    """Break manual search ties only for an explicit product and a single positive edition."""
+    if (len(request["editions"]) != 1 or request.get("edition_veto") or request["negative"]
+            or body.get("knowledge_kind", "solution") != "solution"):
+        return False
+    title, scope = body.get("title") or "", body.get("applicability") or ""
+    declared = _declared(title, scope)
+    if not declared or _EXCLUDED_SCOPE.search(scope) or _editions(scope) != request["editions"]:
+        return False
+    name, rest, _ = declared
+    title_editions = _editions(title)
+    if title_editions and title_editions != request["editions"]:
+        return False
+    return name in request["names"] if name.isascii() else _has_chinese_name(request["text"], name, rest)
 
 
 def edition_anchor(body, anchor, request):
