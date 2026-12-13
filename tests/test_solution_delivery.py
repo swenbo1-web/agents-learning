@@ -1,4 +1,5 @@
 """Automatic delivery respects the requested subject across evidence channels."""
+import json
 import unittest
 from unittest.mock import patch
 
@@ -287,6 +288,108 @@ class SolutionDeliveryTests(unittest.TestCase):
         self.assertEqual(self.shown("arc 复制报表后，怎样核对字体编码设置？"), [item])
         other = self.solution("tiger 账户徽标切换失败", "tiger 桌面端")
         self.assertEqual(self.shown("tiger 修改账户后，切换就不生效"), [other])
+
+    def test_named_fault_cannot_borrow_a_symptom_from_another_field_or_an_old_clause(self):
+        for name, issue, changed in (
+                ("ferry", "切换商户后昵称未刷新", "切换商户后昵称正常，但头像未刷新"),
+                ("garnet", "导出画册后插图丢失", "导出画册后插图还在，封面却丢失了"),
+                ("kelp", "合并记录后数量翻倍", "合并记录后数量没问题，价格翻倍了"),
+                ("tide", "上传合同超时", "上传合同没有超时，是保存表单时超时"),
+                ("birch", "粘贴清单乱码", "粘贴清单没有乱码，导出后才乱码"),
+                ("moss", "打印结算单空白页", "打印结算单金额不对，不是空白页"),
+                ("vivid", "任务消息乱序", "任务消息乱序已经修好，目前处理确认超时")):
+            with self.subTest(issue=issue):
+                title = f"{name} {issue}"
+                item = self.solution(title, f"{name} 业务")
+                q = f"{name} {changed}"
+                self.assertEqual(self.shown(q), [])
+                self.assertIn(item, [s["knowledge_id"] for s in self.r.search(self.p, q)["items"]])
+                self.assertEqual(self.shown(f"{title}，请确认是否已修复"), [item])
+                self.assertEqual(self.shown(f"登录正常，但{title}又出现了"), [item])
+
+    def test_fault_name_in_copy_and_the_feature_alone_are_not_help_requests(self):
+        key = self.solution("elm 上传文档超时", "elm 控制台", content="核对网关等待时长和服务端接收上限。")
+        for q in ("elm 上传文档功能准备增加一个入口", "elm 上传文档最大是多少？",
+                  "elm 上传文档超时的提示文案要改短一点", "把 elm 上传文档超时翻译成英文",
+                  "elm 新建一条名为上传文档超时的演示记录", "elm 上传文档超时只用作测试名称"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        for q in ("elm 上传文档超时，具体怎么修复？", "elm 上传文档提示超时，如何排查？",
+                  "elm 上传文档时如何核对网关等待时长？", "elm 上传文档超时还没解决"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [key])
+
+    def test_reference_and_history_do_not_reintroduce_a_negated_fault(self):
+        title = "manta 发送消息超时"
+        work = self.source(title + "只适用于 manta 应用。检查网络。")["memory"]["memory_id"]
+        pending = self.solution(title, "manta 应用", pending=True)
+        candidate_references.configure(self.r, self.p, True, 0)
+        self.assertIn(pending, self.context(title, compact=True))
+        for q in ("manta 发送消息没有超时，接收文件超时", "manta 发送消息超时的提示文字需要改短"):
+            with self.subTest(q=q):
+                out = self.context(q, compact=True)
+                self.assertNotIn(work, out)
+                self.assertNotIn(pending, out)
+                self.assertIn(work, [s["memory_id"] for s in self.r.work_search(self.p, q)["items"]])
+
+    def test_direction_and_active_object_are_required_even_if_the_verb_moves(self):
+        item = self.solution("wren 上传文件超时", "wren 工单")
+        for q in ("wren 文件上传时超时", "wren 文件一上传就提示超时", "wren 上传文件没有超时吗？"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [item])
+        for q in ("wren 文件下载超时，上传是正常的", "wren 上传正常，文件下载超时",
+                  "wren 文件上传成功，保存超时", "wren 上传图片超时，文件上传正常"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+
+    def test_input_synonyms_remain_distinct_from_output_and_unrelated_fields(self):
+        key = self.solution("tulip 清单读取列数异常", "tulip 结算台")
+        for q in ("tulip 导入清单后字段全堆在第一列", "tulip 清单解析后所有字段挤到了一列",
+                  "tulip 清单导入列数不对"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [key])
+        for q in ("tulip 清单导出列数异常，读取没有问题", "tulip 清单读取列数正确，总行数异常"):
+            self.assertEqual(self.shown(q), [])
+
+    def test_fault_gate_keeps_live_recurrence_separate_from_copy_and_negative_context(self):
+        key = self.solution("clay 发送通知超时", "clay 服务")
+        for q in ("clay 发送通知超时已恢复，但又复现", "昨晚的文案已翻译。clay 发送通知超时，如何处理？",
+                  "clay 发送通知时卡住，等不到回执"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [key])
+        for q in ("clay 发送通知正常。超时发生在保存任务时",
+                  "clay 发送通知超时已处理完，现在处理加载失败",
+                  "clay 发送通知确认没有超时，结算超时", "备注。" * 100 + "clay 发送通知没有超时，付款超时"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+
+    def test_operation_numbers_are_not_prefixes_even_when_only_one_solution_exists(self):
+        item = self.solution("pico 同步通道1超时", "pico 服务")
+        self.assertEqual(self.shown("pico 同步通道1超时，如何排查？"), [item])
+        for query in ("pico 同步通道10超时", "pico 同步通道11超时", "pico 同步通道1正常，但同步通道10超时"):
+            with self.subTest(query=query):
+                self.assertEqual(self.shown(query), [])
+                self.assertIn(item, [s["knowledge_id"] for s in self.r.search(self.p, query)["items"]])
+
+    def test_clause_reuse_is_local_and_keeps_the_serialized_plan_stable(self):
+        from agent_learning import solution_faults
+        from agent_learning.solution_scope import solution_scope
+        body = {"title": "cobalt 结算超时", "applicability": "cobalt 服务",
+                "validation_level": "tool_success", "knowledge_kind": "solution"}
+        query = "cobalt " + "保存成功，等不到回执。" * 80 + "结算卡住，等不到回执。"
+        plan = knowledge_index.normalized_query_plan(query)
+        original = json.dumps(plan, sort_keys=True)
+        plain = json.loads(original)["named_query"]
+        self.assertEqual(solution_scope(body, plain), "named_symptom")
+        with patch.object(solution_faults, "_clauses", wraps=solution_faults._clauses) as split:
+            for _ in range(5):
+                self.assertEqual(solution_scope(body, plan["named_query"]), "named_symptom")
+            self.assertEqual(split.call_count, 1)
+            self.assertEqual(json.dumps(plan, sort_keys=True), original)
+            other = knowledge_index.normalized_query_plan("cobalt 结算正常，保存等不到回执。")
+            self.assertEqual(solution_scope(body, other["named_query"]), "subject_mismatch")
+            self.assertEqual(split.call_count, 2)
+
     def test_same_fault_different_object_never_backfills_at_any_budget(self):
         want = self.solution("kepler 结算表列数异常", "kepler 结算表专用")
         for table in ("活动表", "订单表", "报名表", "学生表"):
