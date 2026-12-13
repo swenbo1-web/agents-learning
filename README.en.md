@@ -73,7 +73,7 @@ Stop stuffing thousands of words of raw logs into every prompt. Retrieval filter
 
 | Injection Guardrail | How It Works | Pain Point Eliminated |
 |---|---|---|
-| **Product and edition matching** | Checks the named product, operation and edition against the title and scope. Specify an edition to resolve conflicting versions, or request the history. | Helps keep a fix for one table out of another table’s import error |
+| **Product and edition matching** | Checks the product, operation and edition. When the title repeats a feature from the scope, it also checks for a matching issue. Specify an edition to resolve conflicting versions, or request the history. | Helps keep missing-barcode fixes out of requests to adjust print margins |
 | **Conclusions Bound to Prerequisites** | Delivers the conclusion *together* with its conditions, limits, and corrections; falls back to a compact read index if budget is tight | Eliminates dangerous half-truths where a fix is shown without its required precondition |
 | **Strict 2,400-Character Budget** | Caps automatic context injection at 2,400 characters by default (configurable), delegating deep reads to on-demand MCP tools | Protects your context window from runaway memory bloat |
 | **Exposure tracking and compaction** | Rechecks revision and source after compaction. Antigravity can resend conditions and evidence for a fresh model input while omitting repeated match terms. | Keeps a dismissed issue from resurfacing on “continue” while allowing an explicit return to it |

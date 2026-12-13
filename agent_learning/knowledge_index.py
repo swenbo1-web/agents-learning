@@ -42,7 +42,7 @@ _MAX_QUERY_CHARS = 65536
 _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
-_MATCH_POLICY_VERSION = 16
+_MATCH_POLICY_VERSION = 17
 _RANK_POLICY_VERSION = 4
 _RECHECK_LOOKAHEAD = 8
 _RECALL_POLICY_VERSION = 1
@@ -163,8 +163,12 @@ def _query_terms(query, anchors=()):
     return [word for word in dict.fromkeys(ordered + list(anchors)) if word in keep], meaningful, len(complete) > _MAX_QUERY_TERMS
 
 
-def _named_query(text):
-    return named_query(text, _EN_REQUEST_WORDS | _GENERIC_TOOL_NAMES)
+def _named_query(text, anchors=None):
+    request = named_query(text, _EN_REQUEST_WORDS | _GENERIC_TOOL_NAMES)
+    if anchors is None:
+        anchors = _exact_anchors(text)[:_MAX_QUERY_TERMS]
+    request["specific"] = [a for a in anchors if _specific_anchor(a)]
+    return request
 
 
 def normalized_query_plan(query):
@@ -186,7 +190,7 @@ def normalized_query_plan(query):
                       and (bool(anchors) or not diagnostics["input_truncated"]))
     diagnostics["automatic_safe"] = automatic_safe
     return {"terms": selected, "meaningful": meaningful,
-            "named_query": _named_query(scanned),
+            "named_query": _named_query(scanned, anchors),
             "focused_settings": focused_settings(query, _GENERIC_TOOL_NAMES),
             "automatic_intent": automatic_action_plan(scanned),
             "recall_terms": recall_terms(selected, terms), "language_version": LANGUAGE_VERSION,

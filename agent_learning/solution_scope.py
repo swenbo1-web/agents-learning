@@ -26,8 +26,9 @@ _INVERSE_ACTION = re.compile(r"(?:取消|解除|撤销|退出)\s*$")
 _NEGATIVE = re.compile(r"并非|不是|不再|排除|已解决|忽略|无需|不使用|无关|不涉及")
 _DIAGNOSIS = re.compile(r"排查|查错|异常|失效|故障|失败|出错|报错|怎么回事|怎么办|未生效|没(?:生效|反应|有响应)"
                         r"|看不到|还是旧|未更新|不显示|不正确")
-_PRESENTATION = re.compile(r"排版|样式|布局|尺寸|位置|按钮|列宽|字体|字号|图标|配色|颜色|色调|动画|图表|排序")
-_EDIT = re.compile(r"调整|改|换|移到|移至|移动|挪|添加|增加|新增|加[一个]|排序|放到")
+_PRESENTATION = re.compile(r"排版|样式|布局|尺寸|位置|按钮|列宽|字体|字号|图标|配色|颜色|色调|动画|图表|排序"
+                           r"|圆角|圆形|方形|文字(?=放大|缩小)")
+_EDIT = re.compile(r"调整|改|换|移到|移至|移动|挪|添加|增加|新增|加[一个]|排序|放到|变成?(?=圆|方)|设为|放大|缩小")
 _SYMPTOMS = {
     "column_count": re.compile(
         r"列数(?:异常|不符|错误|不一致|不匹配)|(?:只剩下?|只有|仅有|识别为|解析成)\s*[一1]\s*列"
@@ -157,7 +158,8 @@ def _declared(title, scope):
     if (not labels and re.match("[a-zA-Z]", rest)
             and not (declared and re.match(r"[\u3400-\u9fff]", scope[declared.end():]))):
         return None
-    return subject[1].lower(), rest
+    area = scope[declared.end():].strip() if declared else ""
+    return subject[1].lower(), rest, area
 
 
 def scope_only_phrase(body, phrase, matches):
@@ -241,6 +243,33 @@ def _different_topic(topic, symptom, text):
             or any(not _GENERIC_OBJECT.fullmatch(m[1]) for m in _READ_PREFIX.finditer(text)))
 
 
+def _area_only(body, request, name, title, area):
+    """A declared feature repeated in the title cannot also identify a fault."""
+    if not area or len(area) > 64:
+        return False
+    area = _EDITION.sub(" ", area).strip(" ，,")
+    if not re.fullmatch(r"[\u3400-\u9fff]{4,24}", area) or not title.startswith(area):
+        return False
+    issue = title[len(area):].strip()
+    text = request["text"]
+    if area not in text and "的" not in area:
+        text = text.replace("的", "")
+    if (area not in text or title in text or not re.fullmatch(r"[\u3400-\u9fff]{2,32}", issue)
+            or re.fullmatch(r"(?:操作|使用)?(?:流程|方法|指南|步骤|说明|教程)", issue)
+            or any(a != name for a in request.get("specific", ()))):
+        return False
+    # Ignore the shared feature before looking for a detail of the issue or
+    # an independently quoted step. Retain normal scoring and evidence gates.
+    remaining = text.replace(area, " ")
+    if any(term in remaining and (len(issue) == 2 or term not in {"缺失", "失败", "异常", "错误"})
+           for term in (issue[i:i + 2] for i in range(len(issue) - 1))):
+        return False
+    content = (body.get("content") or "")[:8000]
+    if len(remaining) > 256:
+        remaining = remaining[:128] + " " + remaining[-128:]
+    return not any(m[1] in content for m in re.finditer(r"(?=([\u3400-\u9fff]{4}))", remaining))
+
+
 def solution_scope(body, request):
     if body.get("knowledge_kind", "solution") != "solution":
         return None
@@ -253,7 +282,7 @@ def solution_scope(body, request):
     declared = _declared(title, scope)
     if not declared:
         return None
-    name, rest = declared
+    name, rest, area = declared
     text = request["text"]
     names = set(request["names"])
     if name.isascii():
@@ -267,10 +296,10 @@ def solution_scope(body, request):
             field in rest or field in (body.get("content") or "") for field in request["presentation"]):
         return "subject_mismatch"
     symptoms = request["symptoms"]
-    if not symptoms:
-        return None
-    kinds = _symptoms(rest)
+    kinds = _symptoms(rest) if symptoms else []
     if not kinds:
+        if present and _area_only(body, request, name, rest, area):
+            return "subject_mismatch"
         return None
     if not set(symptoms).intersection(kinds):
         return "subject_mismatch"
@@ -383,7 +412,7 @@ def ambiguous_solution_ids(items, request):
         declared = _declared(item["title"], scope)
         if not declared:
             continue
-        name, rest = declared
+        name, rest, _ = declared
         editions = _editions(scope)
         if editions and not request["editions"]:
             groups.setdefault(item["title"].casefold(), {}).setdefault(tuple(editions), set()).add(item["knowledge_id"])

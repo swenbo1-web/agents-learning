@@ -122,6 +122,50 @@ class SolutionDeliveryTests(unittest.TestCase):
         ui = self.solution("bay 订单结算按钮布局", "bay 订单结算界面", content="调整按钮位置时确保小窗口仍可见。")
         self.assertEqual(self.shown("bay 订单结算按钮移到右侧"), [ui])
 
+    def test_a_shared_title_and_scope_prefix_is_not_the_reported_problem(self):
+        title = "juniper 打印面单缺失条码"
+        key = self.solution(title, "适用范围：juniper 打印面单",
+                            content="启用条码图层，核对模板编号和预览结果。")
+        for q in ("juniper 打印面单的页边距太窄", "juniper 打印面单为什么出现重影？", "juniper 打印面单缺失日期",
+                  "juniper 打印面单，补个快捷入口", "juniper 打印面单总是报错"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+                self.assertIn(key, [s["knowledge_id"] for s in self.r.search(self.p, q)["items"]])
+        for q in (title, "juniper 打印面单时怎么没条码？", "juniper 打印面单怎样启用条码图层？",
+                  "juniper 打印面单，如何核对模板编号？"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [key])
+
+    def test_compound_area_can_include_a_particle_and_an_edition(self):
+        title = "hazel 首页推荐列表无法滚动"
+        key = self.solution(title, "hazel 首页推荐列表，第二版")
+        for q in ("hazel 第二版首页的推荐列表要显示时间", "hazel 第二版首页推荐列表一直没有内容"):
+            self.assertEqual(self.shown(q), [])
+        self.assertEqual(self.shown("hazel 第二版首页的推荐列表无法滚动"), [key])
+        guide = self.solution("fennel 标签打印操作指南", "fennel 标签打印")
+        self.assertEqual(self.shown("fennel 标签打印应该怎么做"), [guide])
+
+    def test_same_area_keeps_exact_identifiers_and_declared_fault_synonyms(self):
+        identifier = self.solution("river 收款查询金额不符", "river 收款查询",
+                                   content="E_BILL_DIFF 要先核对结算币种。")
+        timeout = self.solution("river 账单查询超时", "river 账单查询")
+        self.assertEqual(self.shown("river 收款查询 E_BILL_DIFF"), [identifier])
+        self.assertEqual(self.shown("river 账单查询一直等不到返回"), [timeout])
+        self.assertEqual(self.shown("river 收款查询 E_NEW_DIFF"), [])
+
+    def test_style_request_and_other_fault_do_not_leak_from_secondary_channels(self):
+        title = "cedar 切换账户徽标未更新"
+        work = self.source(title + "只适用于 cedar 切换账户。先检查账户缓存。")["memory"]["memory_id"]
+        pending = self.solution(title, "cedar 切换账户", pending=True)
+        candidate_references.configure(self.r, self.p, True, 0)
+        for q in ("cedar 切换账户后不能保存", "cedar 切换账户的徽标变圆形", "cedar 切换账户时徽标文字放大"):
+            with self.subTest(q=q):
+                out = self.context(q, compact=True)
+                self.assertNotIn(work, out)
+                self.assertNotIn(pending, out)
+        self.assertIn(work, [s["memory_id"] for s in self.r.work_search(self.p, title)["items"]])
+        self.assertIn(pending, self.context(title, compact=True))
+
     def test_reordered_issue_requires_positive_independent_terms_and_strong_evidence(self):
         from agent_learning.solution_scope import named_query, reordered_issue
         body = {"title": "zephyr 订阅通知单", "applicability": "zephyr 消息服务", "validation_level": "tool_success"}
