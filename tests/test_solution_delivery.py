@@ -229,6 +229,36 @@ class SolutionDeliveryTests(unittest.TestCase):
                 self.assertEqual(self.shown(fmt.format(one)), [item])
                 self.assertEqual(self.shown(fmt.format(two)), [])
 
+    def test_a_chinese_product_is_not_an_ascii_extension_of_its_name(self):
+        key = self.solution("朝露 统计表导出乱码", "朝露 统计表导出")
+        for prefix in ("朝露Pro", "Lite朝露", "朝露2", "朝露-api", "my_朝露"):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.shown(prefix + " 统计表导出乱码"), [])
+        for prefix in ("朝露", "检查朝露", "朝露的", "【朝露】"):
+            self.assertEqual(self.shown(prefix + " 统计表导出乱码"), [key])
+
+    def test_resolved_generic_failure_does_not_displace_the_new_request(self):
+        title = "rill 运行脚本自动更新失败"
+        key = self.solution(title, "rill 开发环境")
+        new = self.solution("dawn 资源传输超时", "dawn 资源传输")
+        for question in (title + "已经解决，只调页脚", title + "，已修复。换个提示音"):
+            with self.subTest(question=question):
+                self.assertEqual(self.shown(question), [])
+        self.assertEqual(self.shown(title + "已修好，请看 dawn 资源传输超时"), [new])
+        for q in (title + "是否已修复？", title + "已解决但又复现", title + "还未解决"):
+            self.assertEqual(self.shown(q), [key])
+
+    def test_another_failed_operation_cannot_match_on_just_the_shared_artifact(self):
+        title = "aspen 报表文件自动归档失败"
+        key = self.solution(title, "aspen 后台任务", content="先检查归档所需空间，E_STORE_1 时清理缓存。")
+        for q in ("aspen 报表文件无法导出", "aspen 报表文件带空格时无法正常导入。",
+                  "aspen 报表文件未能发送", "aspen 报表文件没法预览"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        for q in ("aspen 报表文件无法归档", "aspen 报表文件自动归档之后无法预览",
+                  "aspen 报表文件无法导出 E_STORE_1"):
+            self.assertEqual(self.shown(q), [key])
+
     def test_solution_for_closed_issue_stays_out_of_active_topic(self):
         title = "raven 调拨单导入列数异常"
         item = self.solution(title, "raven 调拨单导入 第三版")

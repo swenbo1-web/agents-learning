@@ -47,6 +47,8 @@ _DISCLAIMER = re.compile(r"^(?:(?:请|这次|本次|先)?(?:忽略|跳过|排除
                          r"|(?:please\s+)?(?:ignore|disregard|skip)\s+)\s*(.+)$", re.I)
 _CLOSED = re.compile(r"(?:(?:已经?|早就)(?:解决|修复|修好|恢复|处理完(?:成)?)|不用再管)了?$"
                      r"|\s(?:is|was|has been) (?:fixed|resolved)\.?$", re.I)
+_FAILURE = re.compile(r"[\u3400-\u9fff]{2}(?:失败|故障|异常|失效|报错|出错)")
+_BLOCKED_ACTION = re.compile(r"(?:无法|没法|未能)(?:正常)?([\u3400-\u9fff]{2,8}?)(?:了)?(?=[，,。；;！!？?\s]|$)")
 _QUALIFIER = re.compile(r"如果|假如|是否|能否|除非|不要忽略|还[没未]|尚未|但|而是|改为|仍需|仍然|不确定|再查|然后|复现")
 _READ_PREFIX = re.compile(r"([\u3400-\u9fff]{2,24})(?:读取|解析|读入|导入)列数")
 _DECLARATION = re.compile(r"(?:只|仅)?适用于|仅限于?")
@@ -73,12 +75,18 @@ def _symptoms(text):
     return [name for name, pattern in _SYMPTOMS.items() if pattern.search(text)]
 
 
+def _fault_clause(text):
+    # A generic failure can be explicitly closed, but it is too weak to
+    # qualify a solution for the positive symptom fallback.
+    return bool(_symptoms(text) or _FAILURE.search(text))
+
+
 def active_solution_focus(query):
     """Remove complete, unqualified disclaimers only in plain fault requests."""
     if (not re.search(r"忽略|跳过|排除|非|不|无需|已|早就|除外"
                       r"|\b(?:ignore|skip|disregard|fixed|resolved)\b", query, re.I)
             or re.search(r"[「」“”‘’\"'<>《》\x60\n\r]", query)
-            or not _symptoms(query)):
+            or not _fault_clause(query)):
         return query
     chunks = re.split(r"([，,。；;！!]|\.(?=\s))", query)
     removed = set()
@@ -98,7 +106,7 @@ def active_solution_focus(query):
         if match:
             old = match[1].strip()
             # “排除故障” asks for help. Only a named exclusion is unambiguous.
-            if "排除" in clause[:match.start(1)] and _symptoms(old):
+            if "排除" in clause[:match.start(1)] and _fault_clause(old):
                 continue
         elif closed:
             old = clause[:closed.start()].strip()
@@ -110,7 +118,7 @@ def active_solution_focus(query):
         if (re.search(r"[^a-zA-Z0-9\u3400-\u9fff \t-]|(?<![a-z0-9])(?:err(?:or)?|e)[0-9]|[0-9]-"
                       r"|\b(?:if|unless|whether|but|verify|check|then)\b", old, re.I)
                 or _QUALIFIER.search(old)
-                or not (_symptoms(old) or _WORD.fullmatch(old) or _EDITION.fullmatch(old))):
+                or not (_fault_clause(old) or _WORD.fullmatch(old) or _EDITION.fullmatch(old))):
             continue
         if _EDITION.fullmatch(old):
             excluded_editions.update(_editions(old))
@@ -120,7 +128,7 @@ def active_solution_focus(query):
     keep = "".join(part for i, part in enumerate(chunks) if i not in removed).strip("，,。；;！! \t")
     # With no positive choice, an excluded edition must not turn into a
     # request for every known edition.
-    if excluded_editions and _symptoms(keep):
+    if excluded_editions and _fault_clause(keep):
         selected = _editions(keep)
         if not selected or excluded_editions.intersection(selected):
             return ""
@@ -135,6 +143,7 @@ def named_query(text, ignored=()):
     presentation = (sorted(set(_PRESENTATION.findall(clean)))
                     if not symptoms and not diagnosis and _EDIT.search(clean) else [])
     versions = _editions(text)
+    actions = _BLOCKED_ACTION.findall(clean[:8000])
     # Negation can be inside a compound sentence. Do not let an exact vN
     # match override it, even if the clause cannot safely be removed.
     veto = bool(versions) and any(
@@ -142,6 +151,7 @@ def named_query(text, ignored=()):
         for m in _EDITION.finditer(text))
     return {"names": names, "editions": versions, "edition_veto": veto, "symptoms": symptoms,
             "diagnosis": diagnosis, "presentation": presentation,
+            "blocked_action": actions[0] if len(actions) == 1 else "",
             "negative": bool(_NEGATIVE.search(clean)), "text": clean[:8000]}
 
 
@@ -208,8 +218,8 @@ def _has_chinese_name(text, name, rest):
     for match in re.finditer(re.escape(name), text):
         before = text[max(0, match.start() - 4):match.start()]
         after = text[match.end():match.end() + 2]
-        left = not before or re.search(r"(?:[^\u3400-\u9fff]|在|用|对|查|看|修复|处理|解决|关注|关于)$", before)
-        right = not after or re.match(r"[^\u3400-\u9fff]|[的里上中]", after) or after == rest[:2]
+        left = not before or re.search(r"(?:[^a-z0-9_\u3400-\u9fff-]|在|用|对|查|看|修复|处理|解决|关注|关于)$", before)
+        right = not after or re.match(r"[^a-z0-9_\u3400-\u9fff-]|[的里上中]", after) or after == rest[:2]
         if left and right:
             return True
     return False
@@ -243,7 +253,7 @@ def _different_topic(topic, symptom, text):
             or any(not _GENERIC_OBJECT.fullmatch(m[1]) for m in _READ_PREFIX.finditer(text)))
 
 
-def _area_only(body, request, name, title, area):
+def _area_only(body, request, title, area):
     """A declared feature repeated in the title cannot also identify a fault."""
     if not area or len(area) > 64:
         return False
@@ -255,8 +265,7 @@ def _area_only(body, request, name, title, area):
     if area not in text and "的" not in area:
         text = text.replace("的", "")
     if (area not in text or title in text or not re.fullmatch(r"[\u3400-\u9fff]{2,32}", issue)
-            or re.fullmatch(r"(?:操作|使用)?(?:流程|方法|指南|步骤|说明|教程)", issue)
-            or any(a != name for a in request.get("specific", ()))):
+            or re.fullmatch(r"(?:操作|使用)?(?:流程|方法|指南|步骤|说明|教程)", issue)):
         return False
     # Ignore the shared feature before looking for a detail of the issue or
     # an independently quoted step. Retain normal scoring and evidence gates.
@@ -268,6 +277,17 @@ def _area_only(body, request, name, title, area):
     if len(remaining) > 256:
         remaining = remaining[:128] + " " + remaining[-128:]
     return not any(m[1] in content for m in re.finditer(r"(?=([\u3400-\u9fff]{4}))", remaining))
+
+
+def _other_failed_action(body, request, title):
+    """A shared artifact can support several unrelated actions."""
+    action = request.get("blocked_action")
+    if not action or action in {"使用", "运行", "工作", "操作", "生效", "恢复"}:
+        return False
+    if not title.endswith(("失败", "失效")) or title[:-2] in request["text"]:
+        return False
+    evidence = title + " " + (body.get("content") or "")[:8000]
+    return not any(action[i:i + 2] in evidence for i in range(len(action) - 1))
 
 
 def solution_scope(body, request):
@@ -298,8 +318,9 @@ def solution_scope(body, request):
     symptoms = request["symptoms"]
     kinds = _symptoms(rest) if symptoms else []
     if not kinds:
-        if present and _area_only(body, request, name, rest, area):
-            return "subject_mismatch"
+        if present and not any(a != name for a in request.get("specific", ())):
+            if _other_failed_action(body, request, rest) or _area_only(body, request, rest, area):
+                return "subject_mismatch"
         return None
     if not set(symptoms).intersection(kinds):
         return "subject_mismatch"
