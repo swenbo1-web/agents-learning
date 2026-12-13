@@ -29,9 +29,9 @@ from .admin_routing import (AdminRoutingMixin, ROUTING_DEFAULTS, install_admin_r
 from .work_memory import (WorkMemoryMixin, WORK_MEMORY_DEFAULTS, install_work_memory,
                           validate_work_memory_config)
 from .work_summaries import WorkSummaryMixin, install_work_summaries
-from .event_capture import (CaseCaptureMixin, prepare_event, tool_outcome, operation_input_conflict,
+from .event_capture import (CaseCaptureMixin, ToolCapture, prepare_event, project_event, tool_outcome, operation_input_conflict,
                             business_evidence_digest, projected_evidence, native_post_result,
-                            legacy_native_post_results)
+                            legacy_native_post_results, visible_tool_result)
 from .review_packet import ReviewPacketMixin
 from .knowledge_releases import KnowledgeReleaseMixin
 from .knowledge_sync import KnowledgeSyncMixin
@@ -869,13 +869,17 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                task_revision=None, agent_id=None, operation_id=None, outcome="unknown",
                task_write_version=None, execution_epoch=None, assignment_id=None, task_status=None, capture_digest=None,
                _capture_original=None, _public_segment_text=None, _native_replay_epoch=None, _feedback_refs=None,
-               _input_source=None):
+               _input_source=None, _tool_capture=None):
         from .tool_event_input import SOURCE_FIELD, compact_payload, logical_payload
 
         if isinstance(payload, dict) and SOURCE_FIELD in payload:
             raise ContractError("reserved tool input source field")
         budget = self.config["event_max_chars"]
-        if _feedback_refs is None:
+        if _tool_capture is not None:
+            visible, business_digest = _tool_capture.finalize(payload)
+            text = project_event(visible, budget, minimum_chars=_tool_capture.visible_chars)
+            payload_digest = _tool_capture.identity
+        elif _feedback_refs is None:
             text, payload_digest = prepare_event(payload, budget,
                 _public_segment_text=_public_segment_text if kind == "PublicMessageSegment" else None)
         else:
@@ -888,9 +892,13 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             # Leave ordinary Stop projections untouched when their exact turn
             # already fits. A clipped Post needs a proof of the whole result.
             if recorded.get("truncated") is True and (kind == "PostToolUse" or recorded.get("turn_id") != body):
-                replay_key = self._native_replay_fingerprint(kind, _native_replay_epoch, body)
+                if _tool_capture is not None and kind == "PostToolUse":
+                    replay_key = self._native_post_proof(_native_replay_epoch, visible.get("tool_response"))
+                else:
+                    replay_key = self._native_replay_fingerprint(kind, _native_replay_epoch, body)
                 reserve = len(encode({"_native": replay_key})) - 1
-                compact = json.loads(prepare_event(payload, budget - reserve)[0])
+                compact = json.loads(project_event(visible, budget - reserve, minimum_chars=_tool_capture.visible_chars)
+                                     if _tool_capture is not None else prepare_event(payload, budget - reserve)[0])
                 # Optional replay proof must not displace the observed result
                 # or the established conflict and tool-identity diagnostics.
                 protected = ("operation_conflict", "legacy_name_conflict", "observed_outcome", "tool_name")
@@ -898,7 +906,8 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                         and tool_outcome(compact.get("tool_response")) == tool_outcome(recorded.get("tool_response"))):
                     text = encode({**compact, "_native": replay_key})
         capture_digest = capture_digest or payload_digest
-        input_digest = digest(clean(payload["tool_input"])) if "tool_input" in payload else None
+        input_digest = (_tool_capture.input_digest if _tool_capture is not None else
+                        digest(clean(payload["tool_input"])) if "tool_input" in payload else None)
         ident = digest([project, event_id]) if event_id else str(uuid.uuid4())
         old = self.db.execute("SELECT * FROM events WHERE id=?", (ident,)).fetchone()
         if old:
@@ -935,11 +944,13 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             text = compact_payload(self.db, text, input_digest, _input_source,
                                    (project, conversation, operation_id, agent_id, task_id, task_revision,
                                     task_write_version, execution_epoch, assignment_id))
+        if _tool_capture is None:
+            business_digest = business_evidence_digest(payload)
         self.db.execute("INSERT INTO events(id,project,conversation,task_id,task_revision,agent,operation,type,outcome,payload,created,"
                         "task_write_version,execution_epoch,assignment_id,task_status,capture_digest,tool_input_digest,business_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (ident, project, conversation, task_id, task_revision, agent_id,
                          operation_id, kind, outcome, text, time.time(), task_write_version, execution_epoch, assignment_id,
-                         task_status, capture_digest, input_digest, business_evidence_digest(payload)))
+                         task_status, capture_digest, input_digest, business_digest))
         # Provenance protects publication even when the optional work-memory
         # projection is disabled or unavailable. Only public records qualify.
         from .candidate_references import PUBLIC_EVENTS, record_possible_influence
@@ -1179,11 +1190,12 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         return names
 
     def _native_replay_fingerprint(self, kind, epoch, body):
-        from .context_handle_redaction import redact_context_handles
-
         if kind == "Stop":
             return digest([kind, epoch, body])[:32]
-        normalized = native_post_result(redact_context_handles(clean(body)), self.host)
+        return self._native_post_proof(epoch, visible_tool_result(body))
+
+    def _native_post_proof(self, epoch, visible_response):
+        normalized = native_post_result(visible_response, self.host)
         # Retain the previous 128-bit proof size with less JSON overhead.
         compact = bytes.fromhex(digest(["post-tool-replay-v2", epoch, normalized])[:32])
         return base64.urlsafe_b64encode(compact).decode("ascii").rstrip("=")
@@ -1289,7 +1301,8 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             if observed_public(kind, payload):
                 outcome = "reported"
         payload["agent_identity_known"] = bool(raw.get("agent_id"))
-        capture_digest = digest(clean(payload))
+        tool_capture = ToolCapture(payload) if kind in {"PreToolUse", "PostToolUse"} else None
+        capture_digest = tool_capture.identity if tool_capture is not None else digest(clean(payload))
         capture_original = dict(payload)
         legacy_event_key = event_key
         if kind == "PostToolUse" and tool_id:
@@ -1453,7 +1466,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                 conflict |= binding["observation"] in terminals and outcome in terminals and binding["observation"] != outcome
                 conflict |= len(known_tool_names) > 1 or bool(
                     tool_name is not None and known_tool_names and tool_name != known_tool_names[0])
-                conflict |= operation_input_conflict(self, project, operation, raw)
+                conflict |= operation_input_conflict(self, project, operation, raw, input_digest=tool_capture.input_digest)
                 if conflict:
                     payload["observed_outcome"] = outcome
                     payload["operation_conflict"] = True
@@ -1471,7 +1484,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                                        task_write_version=task_write_version, execution_epoch=execution_epoch, assignment_id=assignment_id,
                                        capture_digest=capture_digest, _capture_original=capture_original,
                                        _native_replay_epoch=epoch if native_replay else None,
-                                       _input_source=input_source)
+                                       _input_source=input_source, _tool_capture=tool_capture)
             if not fresh and event["outcome"] == "invalidated":
                 return retired_replay()
             if fresh and current_prompt and not agent_id and kind == "UserPromptSubmit":
@@ -1517,11 +1530,11 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                                  decision, observation, int(conflict), fixed_tool_name))
             if fresh and kind == "PostToolUse":
                 self._capture_tool_case(project, conversation, agent_id, event, outcome, raw,
-                                        {"id": task_id, "revision": task_revision}, source, epoch, operation)
+                                        {"id": task_id, "revision": task_revision}, source, epoch, operation, tool_capture)
                 if (self.host == "dsh" and operation and not agent_id and not task and not task_id
                         and outcome == "failed" and tool_name):
                     from .dsh import queue_orphan_fault
-                    queue_orphan_fault(self, project, conversation, epoch, event["id"], raw)
+                    queue_orphan_fault(self, project, conversation, epoch, event["id"], raw, capture=tool_capture)
             if kind == "Interrupt":
                 self.db.execute("UPDATE operations SET state='unknown' WHERE project=? AND conversation=? "
                                 "AND (? IS NULL OR agent=?) AND state IN ('running','started')", (project, conversation, agent_id, agent_id))
@@ -1553,7 +1566,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             elif fresh and root_stop and current_stop:
                 self._capture_delivery(project, conversation, task, event, raw)
             if fresh and current_stop and current_prompt and staged_stop is None:
-                self._work_capture_safely(project, event["id"], raw["cwd"], raw=raw,
+                self._work_capture_safely(project, event["id"], raw["cwd"], raw=raw, _tool_capture=tool_capture,
                                           summarize=kind == "Stop" and not agent_id,
                                           conversation=conversation,
                                           native_context_hint=_adapter_event_key is not None
@@ -1827,7 +1840,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         return seal is not None and seal["event_id"] == event_id
 
     def _work_capture_safely(self, project, event_id, workspace, *, raw=None, summarize=False, conversation=None,
-                              native_context_hint=False, stop_requests_recorded=False):
+                              native_context_hint=False, stop_requests_recorded=False, _tool_capture=None):
         """派生功能故障不回滚已记录的任务、事件或执行决定；可选摘要排队与普通工作记录采集彼此隔离。"""
         if not self.db.in_transaction:
             raise ContractError("work capture requires an existing event transaction")
@@ -1845,6 +1858,10 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             self._metric(project, "work_file_diagnostics_failed")
         finally:
             self.db.execute("RELEASE work_file_diagnostics")
+        # The diagnostic above observes original arguments. Downstream projections
+        # only need cleaned tool fields. Preserve the legacy native toolCall alias.
+        if _tool_capture is not None and "toolCall" not in raw:
+            raw = _tool_capture
         self._work_repair_safely(project, exclude_event=event_id)
         from .work_recovery import register, complete, failed
         self.db.execute("SAVEPOINT work_capture_identity")

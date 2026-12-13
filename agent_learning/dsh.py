@@ -12,7 +12,7 @@ import re
 import time
 import uuid
 
-from .runtime import ContractError, clean, digest, encode
+from .runtime import ContractError, digest, encode
 
 
 EVENTS = {
@@ -113,16 +113,16 @@ def pending_orphan_fault(runtime, project, conversation, epoch, *, signature=Non
     return fault
 
 
-def queue_orphan_fault(runtime, project, conversation, epoch, event_id, raw):
+def queue_orphan_fault(runtime, project, conversation, epoch, event_id, raw, *, capture=None):
     if raw["tool_name"] in RECOVERY_TOOLS:
         return
     generation = runtime.db.execute("SELECT generation FROM dsh_sessions WHERE project=? AND conversation=?",
                                     (project, conversation)).fetchone()
     if generation is None:
         return
-    from .context_handle_redaction import redact_context_handles
+    from .event_capture import visible_tool_result
 
-    response = encode(redact_context_handles(clean(raw["tool_response"])))
+    response = encode(capture.visible["tool_response"] if capture is not None else visible_tool_result(raw["tool_response"]))
     query = raw["tool_name"] + " " + response[:1000]
     signature = digest([epoch, generation[0], query])
     scope = (project, conversation)

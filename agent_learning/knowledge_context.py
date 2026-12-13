@@ -235,12 +235,16 @@ class KnowledgeContextMixin:
                   and isinstance(value, str) and value.strip() and len(value) <= 500}
         return knowledge_filters(values)
 
-    def _queue_fault(self, project, conversation, agent_id, source, epoch, raw, *, source_event_id=None):
-        from .runtime import clean, clip, digest, encode
+    def _queue_fault(self, project, conversation, agent_id, source, epoch, raw, *, source_event_id=None,
+                     _visible_response=None):
+        from .event_capture import visible_tool_result
+        from .runtime import clip, digest, encode
         if not source or not source.get("id") or source.get("revision") is None:
             return
         tool = str(raw.get("tool_name", "unknown"))
-        response = clip(encode(clean(raw.get("tool_response"))), 1000)
+        if _visible_response is None:
+            _visible_response = encode(visible_tool_result(raw.get("tool_response")))
+        response = clip(_visible_response, 1000)
         stable = re.sub(r"\b(?:0x[0-9a-f]+|[0-9a-f]{16,}|\d{4,})\b", "#", response.lower())
         signature = digest([self._task_key(source), epoch, tool, stable])
         key = (project, conversation, agent_id or "")

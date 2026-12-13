@@ -76,7 +76,10 @@ def normalize_business_payload(payload):
     """只去掉顶层传输身份；嵌套的 ID 和时间仍可能是业务条件。"""
     from .runtime import clean
 
-    result = clean(payload)
+    return _business_fields(clean(payload))
+
+
+def _business_fields(result):
     if isinstance(result, dict):
         result = {key: value for key, value in result.items()
                   if key not in BUSINESS_TRANSPORT_FIELDS and key != "agent_identity_known"}
@@ -91,6 +94,43 @@ def business_evidence_digest(payload):
     """在投影前计算全量脱敏业务摘要，不保存或发送原始长日志。"""
     from .runtime import digest
     return digest(normalize_business_payload(payload))
+
+
+class ToolCapture:
+    """One callback's immutable-by-convention views. Never cache them across events.
+
+    Strip credentials before taking the writer. Capture and business identities
+    precede handle masking, while all stored excerpts must use the masked view.
+    The transaction still owns every decision and authoritative binding.
+    """
+
+    def __init__(self, payload):
+        from .context_handle_redaction import redact_context_handles
+        from .runtime import clean, digest, encode
+
+        self.cleaned = clean(payload)
+        original = encode(self.cleaned)
+        self.identity = hashlib.sha256(original.encode("utf-8")).hexdigest()
+        self.input_digest = digest(self.cleaned["tool_input"]) if "tool_input" in self.cleaned else None
+        self.visible = redact_context_handles(self.cleaned)
+        self.visible_chars = len(original if self.visible is self.cleaned else encode(self.visible))
+
+    def finalize(self, payload):
+        """Hook decisions only append fields to the original observation."""
+        from .context_handle_redaction import redact_context_handles
+        from .runtime import clean, digest
+
+        extras = clean({k: v for k, v in payload.items() if k not in self.cleaned})
+        business = digest(_business_fields({**self.cleaned, **extras}))
+        return {**self.visible, **redact_context_handles(extras)}, business
+
+
+def visible_tool_result(response):
+    """Mask before slicing: a clipped tail can separate a handle from its label."""
+    from .context_handle_redaction import redact_context_handles
+    from .runtime import clean
+
+    return redact_context_handles(clean(response))
 
 
 def projected_evidence(payload):
@@ -136,7 +176,7 @@ def _project(value, text_limit):
 def prepare_event(payload, budget, *, _clean=None, _public_segment_text=None):
     """返回有限 JSON 与完整脱敏内容摘要；完整摘要在独立数据库字段保存。"""
     from .context_handle_redaction import redact_context_handles
-    from .runtime import clean, clip, encode
+    from .runtime import clean, encode
 
     sanitized = (_clean or clean)(payload)
     original = encode(sanitized)
@@ -149,8 +189,18 @@ def prepare_event(payload, budget, *, _clean=None, _public_segment_text=None):
         masked = redact_context_handles(projection)
         if masked is not sanitized:
             sanitized, original = masked, encode(masked)
-    if len(original) <= budget:
-        return original, capture_digest
+    return project_event(sanitized, budget, original=original), capture_digest
+
+
+def project_event(sanitized, budget, *, original=None, minimum_chars=0):
+    """Render a masked observation. Avoid serializing known oversized values again."""
+    from .runtime import clip, encode
+
+    if minimum_chars <= budget:
+        if original is None:
+            original = encode(sanitized)
+        if len(original) <= budget:
+            return original
 
     text_limit = max(1, budget // 4)
     while True:
@@ -158,7 +208,7 @@ def prepare_event(payload, budget, *, _clean=None, _public_segment_text=None):
         projected["truncated"] = True
         text = encode(projected)
         if len(text) <= budget:
-            return text, capture_digest
+            return text
         if text_limit == 1:
             break
         text_limit = max(1, text_limit // 2)
@@ -195,7 +245,7 @@ def prepare_event(payload, budget, *, _clean=None, _public_segment_text=None):
         candidate = {**result, key: value}
         if len(encode(candidate)) <= budget:
             result = candidate
-    return encode(result), capture_digest
+    return encode(result)
 
 
 def _payload(value):
@@ -211,25 +261,24 @@ def _payload(value):
     return value
 
 
-def operation_input_conflict(runtime, project, operation, raw):
+def operation_input_conflict(runtime, project, operation, raw, *, input_digest=None):
     """旧截断事件不猜完整输入；新事件优先使用独立输入签名。"""
     from .runtime import clean, digest
 
     if not operation or "tool_input" not in raw:
         return False
     row = runtime.db.execute(
-        "SELECT * FROM events WHERE project=? AND operation=? AND type IN ('PreToolUse','PostToolUse') "
+        "SELECT tool_input_digest,payload FROM events WHERE project=? AND operation=? AND type IN ('PreToolUse','PostToolUse') "
         "AND (tool_input_digest IS NOT NULL OR json_type(payload,'$.tool_input') IS NOT NULL) "
         "ORDER BY created,id LIMIT 1",
         (project, operation)).fetchone()
     if not row:
         return False
-    pre_event = dict(row)
-    payload = _payload(pre_event)
-    signature = pre_event.get("tool_input_digest") if isinstance(pre_event, dict) else None
+    signature = row["tool_input_digest"]
     if signature:
         from .capture_compat import matches_digest
-        return not matches_digest(signature, digest(clean(raw["tool_input"])), raw["tool_input"])
+        return not matches_digest(signature, input_digest or digest(clean(raw["tool_input"])), raw["tool_input"])
+    payload = _payload(row["payload"])
     if payload.get("truncated") or "tool_input" not in payload:
         return False
     from .capture_compat import legacy_digest
@@ -386,16 +435,17 @@ class CaseCaptureMixin:
             args).fetchall()]
 
     def _capture_tool_case(self, project, conversation, agent_id, event, outcome, raw,
-                           task_binding, source, epoch, operation):
-        from .runtime import clean, clip, encode
+                           task_binding, source, epoch, operation, capture):
+        from .runtime import clip, encode
 
         if str(raw.get("tool_name", "")).startswith("mcp__agent_learning__"):
             return
         attempts = self._operation_attempts(project, operation)
         if outcome in {"failed", "conflict"}:
-            self._queue_fault(project, conversation, agent_id, source, epoch, raw, source_event_id=event["id"])
-            summary = f"{raw.get('tool_name', 'unknown tool')} {outcome}: " + clip(
-                encode(clean(raw.get("tool_response"))), 300)
+            response = encode(capture.visible.get("tool_response"))
+            self._queue_fault(project, conversation, agent_id, source, epoch, raw, source_event_id=event["id"],
+                              _visible_response=response)
+            summary = f"{raw.get('tool_name', 'unknown tool')} {outcome}: " + clip(response, 300)
             refs = [item["id"] for item in attempts] + [event["id"]]
             roles = {item["id"]: "attempt" for item in attempts}
             roles[event["id"]] = "conflict" if outcome == "conflict" else "failure"

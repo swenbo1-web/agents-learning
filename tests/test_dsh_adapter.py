@@ -464,6 +464,14 @@ class DshAdapterAndV1FeaturesTests(unittest.TestCase):
             (self.p, self.r.host_conversation(session)),
         ).fetchone()[0]
 
+    def test_orphan_fault_and_case_mask_handle_before_clipping(self):
+        handle = "42" * 16
+        self._orphan_fault_post("taskless", "step-1", "build failed context_handle=" + handle + " " + "log " * 300)
+        query = self.r.db.execute("SELECT query FROM dsh_faults").fetchone()[0]
+        self.assertIn("build failed", query)
+        self.assertNotIn(handle, query)
+        self.assertNotIn(handle, str([row[0] for row in self.r.db.execute("SELECT summary FROM problems")]))
+
     def test_orphan_fault_requires_a_live_exact_source_and_keeps_independent_failures(self):
         summary, knowledge = self._orphan_fault_fixture()
         for label in ("invalidated", "independent", "only-legacy", "next-valid"):

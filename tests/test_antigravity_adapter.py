@@ -655,6 +655,17 @@ class NativeFaultRetryTests(unittest.TestCase):
     def fault_states(self):
         return [row[0] for row in self.r.db.execute("SELECT state FROM antigravity_faults ORDER BY created")]
 
+    def test_orphan_faults_mask_handles_before_query_and_case_clipping(self):
+        for index, table in enumerate(("antigravity_faults", "context_faults")):
+            if index:
+                self.r.task_update(self.p, self.c, "inspect a build error")
+            handle = ("a" if not index else "b") * 32
+            self.fault(index, "build failed context_handle=" + handle + " " + "tail " * 500)
+            query = self.r.db.execute(f"SELECT query FROM {table}").fetchone()[0]
+            self.assertIn("build failed", query)
+            self.assertNotIn(handle, query)
+            self.assertNotIn(handle, str([row[0] for row in self.r.db.execute("SELECT summary FROM problems")]))
+
     def test_retryable_taskless_fault_retains_priority_and_cooling(self):
         self.fault(0, "fault-A")
         self.fault(1, "fault-B")

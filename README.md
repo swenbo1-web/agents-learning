@@ -1351,6 +1351,8 @@ python -B scripts/learning.py --workspace "D:\Projects\your-project" quality-rep
 
 **Codex 工具 Hook 报数据库繁忙时**，先区分报错阶段。`runtime_unavailable` 搭配 `handle_hook/database_busy` 表示插件无法确认事件保存和策略检查结果。请先核对宿主工具回执，避免重复执行有副作用的操作。`event_recorded` 搭配 `PreToolUse/context/database_busy` 表示事件已保存，本次上下文组装遇锁，执行保护开启时仍拦截。PreToolUse 和 PostToolUse 的主事件事务各自使用 3.5 秒的 SQLite 等待设置。插件不会重放工具或回调。
 
+三端共用的工具事件入口在申请 SQLite 写锁前先对输入与结果做脱敏。同一次回调中的事件、工作历史和故障摘要复用这份结果，故障摘要先遮蔽标注的会话句柄再截短。会话归属、执行决定、操作冲突和证据写入仍在同一个事务内核对。其他进程长期占用写锁时，仍可能收到数据库繁忙提示。
+
 **历史阶段恢复**。用 `python -B scripts/learning.py --workspace "D:\Projects\your-project" phase-recovery-plan` 只读预览当前周期最近 32 个待封存阶段。可加 `--conversation 原生对话ID` 或 `--phase-id 阶段ID`。仅当 `eligible=true` 且决定恢复这一个阶段时，在同一工作区使用 `phase-recovery-apply --phase-id 阶段ID --plan-id 预览编号 --confirm`。命令重新核验、补齐原 Stop 的任务归属并封存，保留原文和时间。后续自动调度可能按现有设置消耗模型额度。
 
 查看已登记项目的存储报告和清理预览时，传入工作区绝对路径。自定义知识目录沿用安装时的 `--home` 或 `ALP_HOME`。

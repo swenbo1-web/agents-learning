@@ -363,7 +363,8 @@ class AntigravityAdapter:
             r._queue_fault(project, conversation, None, current, epoch, normalized)
             return
         # 没有任务时也能补查真实错误；独立队列没有伪造任务身份。
-        response = encode(clean(normalized["tool_response"]))
+        from .event_capture import visible_tool_result
+        response = encode(visible_tool_result(normalized["tool_response"]))
         query = normalized["tool_name"] + " " + response[:1000]
         signature = digest([epoch, query])
         count = r.db.execute("SELECT COUNT(*) FROM antigravity_faults WHERE project=? AND conversation=? AND host_epoch=? AND state='pending'",

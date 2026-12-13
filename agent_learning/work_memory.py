@@ -290,6 +290,15 @@ def _write_snapshot(runtime):
             yield
 
 
+def _work_payload(raw, stored):
+    from .event_capture import ToolCapture
+    from .runtime import clean
+
+    if isinstance(raw, ToolCapture):
+        return raw.cleaned
+    return clean(raw) if isinstance(raw, dict) else stored
+
+
 def _tool(payload):
     native = payload.get("toolCall")
     native = native if isinstance(native, dict) else {}
@@ -669,11 +678,11 @@ class WorkMemoryMixin:
 
     def _work_file_projection(self, project, event, workspace, *, raw=None, observe_version=True):
         """Bounded file observations made once at the original callback boundary."""
-        from .runtime import clean, ContractError
+        from .runtime import ContractError
         from .tool_event_input import logical_payload
 
         payload = json.loads(logical_payload(self.db, project, event["id"], event["payload"]))
-        raw = clean(raw) if isinstance(raw, dict) else payload
+        raw = _work_payload(raw, payload)
         name, args = _tool(raw)
         stored_name, _ = _tool(payload)
         if _learning_tool(name or stored_name):
@@ -730,7 +739,7 @@ class WorkMemoryMixin:
         from .tool_event_input import logical_payload
 
         payload = json.loads(logical_payload(self.db, project, event_id, event["payload"]))
-        raw = clean(raw) if isinstance(raw, dict) else payload
+        raw = _work_payload(raw, payload)
         name, args = _tool(raw)
         stored_name, stored_args = _tool(payload)
         if _learning_tool(name or stored_name):
