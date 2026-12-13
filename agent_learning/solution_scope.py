@@ -5,6 +5,8 @@ out a different product, or support a verified solution to a reworded fault.
 """
 import re
 
+from .knowledge_topics import topic_text
+
 
 _NAME = r"[a-z][a-z0-9_-]{1,63}"
 _WORD = re.compile(r"(?<![a-z0-9_./-])" + _NAME + r"(?![a-z0-9_./-])", re.I | re.ASCII)
@@ -59,6 +61,61 @@ _HISTORY = re.compile(r"历史(?:资料|记录|版本|数据|工作|原话)|工�
                       r"(?:之前|以前|上次|过去).{0,48}(?:记录|要求|资料)|\b(?:history|prior records?)\b", re.I)
 _SKIP_HISTORY = re.compile(r"(?:不用|不要|无需|不必|别|跳过|忽略|不查).{0,10}(?:历史|之前|工作记录|原话)"
                            r"|\b(?:ignore|without|skip|disregard)\s+(?:the\s+)?history\b", re.I)
+
+# A spoken fault is a relation, not an extra search term. Keep the thing
+# described by the user attached to the symptom ("插图" vs "插图的边框").
+_FAULT_TITLES = {
+    "order": re.compile(r"乱序|顺序(?:错误|错乱|异常)"),
+    "stale": re.compile(r"(?:未|不)(?:刷新|更新)|仍显示(?:原|旧)"),
+    "lost": re.compile(r"丢失|缺失|遗失"),
+    "encoding": re.compile(r"乱码|编码(?:异常|错误)"),
+    "effect": re.compile(r"失效|失败"),
+    "blank": re.compile(r"(?:只?(?:出|印出|输出))?(?:空白页|白纸)"),
+    "double": re.compile(r"翻倍"),
+}
+_SPOKEN = re.compile(
+    r"(?P<order>顺序(?:经常|常常|总是|有时)?(?:不对|错了|是?错的|乱了|乱的))"
+    r"|(?P<stale>(?:还是|仍然?是|仍显示|依然是|又?变回)(?:旧的?|之前的|原来的|上一个))"
+    r"|(?P<lost>不见了|(?:全|都)?没(?:有)?了)"
+    r"|(?P<encoding>(?:全是|都是|变成了?)(?:一堆|一串)?方[块框])"
+    r"|(?P<effect>(?:一直)?(?:不生效|[没不]起作用))"
+    r"|(?P<blank>打出来(?:全是|是)(?:一张)?白纸)"
+    r"|(?P<double>(?:变成了?|是之前的)两倍)")
+_DISMISSED = re.compile(r"^\s*(?:请)?(?:忽略|跳过|不必处理|不用再管)\s*([^，,。；;！!？?\n]+)"
+                        r"|(?:^|[，,。；;])([^，,。；;！!？?\n]+?)(?:问题|故障)(?:并非|不是)")
+_EDIT_QUOTE = re.compile(r"润色|改写|翻译|校对|修改文案|改成|改为|错别字")
+_TRANSFER = re.compile(r"下载|上传|导入|导出|删除|写入|读取|复制|剪切|粘贴")
+_ORDINAL = re.compile(r"第[一二三四五六七八九十百0-9]{1,6}[\u3400-\u9fff]$")
+
+
+def _spoken_fault(text):
+    if len(text) > 256:
+        return None
+    match = _SPOKEN.search(text)
+    if not match or _SPOKEN.search(text, match.end()):
+        return None
+    # Do not borrow a second term from another sentence, or from a later
+    # discussion of a different topic.
+    prefix = re.split(r"[。！？!?；;\r\n]", text[:match.start()])[-1].rstrip("，, \t")
+    prefix = re.sub(r"(?:怎么|为什么|怎么会|为什么会)$", "", prefix)
+    if match.lastgroup == "order":
+        prefix = re.sub(r"[，,]\s*条目$", "", prefix).rstrip("，, ").removesuffix("时")
+    elif match.lastgroup == "encoding":
+        prefix = prefix.removesuffix("里")
+    return [match.lastgroup, prefix]
+
+
+def _fault_closed(text):
+    def closed(clause):
+        return bool(_CLOSED.search(clause.strip()) and not _QUALIFIER.search(clause))
+
+    if closed(text.rstrip("。 ！!")):
+        return True
+    # A reported fault can be closed in the next clause. A closure *before*
+    # the active fault does not apply to a subsequent request.
+    marker = _SPOKEN.search(text) if len(text) <= 256 else None
+    return bool(marker and any(closed(part) for part in
+                               re.split(r"[，,。；;！!]", text[marker.end():], maxsplit=2)[:2]))
 
 
 def _editions(text):
@@ -149,7 +206,14 @@ def named_query(text, ignored=()):
     veto = bool(versions) and any(
         _REJECT_BEFORE.search(text[max(0, m.start() - 32):m.start()]) or _REJECT_AFTER.match(text, m.end())
         for m in _EDITION.finditer(text))
+    quoted = bool(re.search(r"[「」“”‘’\"'《》\x60]", clean))
+    dismissed = _DISMISSED.search(clean[:256])
+    # Dismissing an old edition or an unrelated subject is not a request to
+    # suppress the active issue after the comma.
+    ignored_subject = (dismissed[1] or dismissed[2]) if dismissed else ""
     return {"names": names, "editions": versions, "edition_veto": veto, "symptoms": symptoms,
+            "spoken": _spoken_fault(clean), "ignored_subject": ignored_subject, "quoted": quoted,
+            "dismissed": bool(quoted and _EDIT_QUOTE.search(clean) or _fault_closed(clean)),
             "diagnosis": diagnosis, "presentation": presentation,
             "blocked_action": actions[0] if len(actions) == 1 else "",
             "negative": bool(_NEGATIVE.search(clean)), "text": clean[:8000]}
@@ -191,6 +255,51 @@ def _inverse_only(text, topic):
                for m in re.finditer(re.escape(topic), text))
 
 
+def _spoken_scope(body, request, title):
+    """A distinct subject and two independent literal cues, including the affected object."""
+    kind, text = request["spoken"]
+    target = text[-2:]
+    marker = _FAULT_TITLES[kind].search(title)
+    if not marker:
+        if any(pattern.search(title) for pattern in _FAULT_TITLES.values()):
+            return "subject_mismatch"
+        return None
+    if any(value.strip() not in topic_text(value) for value in (title, body["applicability"])):
+        return "subject_mismatch"
+    topic = title[:marker.start()]
+    if not re.fullmatch(r"[\u3400-\u9fff]{2}", target) or _inverse_only(text, target):
+        return "subject_mismatch"
+    ordinal = _ORDINAL.search(text)
+    if ordinal and not topic.endswith(ordinal[0]):
+        return "subject_mismatch"
+    if kind in ("order", "encoding") and any(op not in topic for op in _TRANSFER.findall(text)):
+        return "subject_mismatch"
+    if target in topic:
+        # The affected control must not be a parent of the title's target.
+        # For reordered operations ("下载账单" / "账单下载") check both terms below.
+        if (kind not in ("order", "encoding") and not topic.endswith(target)
+                and not (kind == "stale" and topic.endswith(target + "详情"))):
+            return "subject_mismatch"
+    else:
+        # A more precise name (详情视图) must actually qualify the title's
+        # object (视图) in a positive passage. A restriction is not evidence.
+        phrase = target + topic[-2:]
+        content = (body.get("content") or "")[:8000]
+        if len(phrase) != 4 or phrase not in content or phrase not in topic_text(content):
+            return "subject_mismatch"
+    if (body.get("validation_level") != "tool_success" or request["negative"] or request["quoted"]
+            or request["edition_veto"] or request["symptoms"]):
+        return None
+    # For a blank printed page, 打出来 explicitly supplies the print action.
+    other = text.replace(target, " ")
+    if kind == "blank":
+        return "named_symptom" if "打印" in topic else None
+    for token in re.finditer(r"(?=([\u3400-\u9fff]{2}))", topic.replace(target, " ")):
+        if token[1] in other and not _inverse_only(text, token[1]):
+            return "named_symptom"
+    return None
+
+
 def reordered_issue(body, request, matches):
     """Weak fallback for a diagnosed problem, never a mere subject mention."""
     if (not request.get("diagnosis") or request["negative"] or request["symptoms"] or request.get("edition_veto")
@@ -202,6 +311,8 @@ def reordered_issue(body, request, matches):
     # Require independent literal pairs in both places. Overlapping substrings
     # of a single three-character label do not count as two pieces of evidence.
     title, text = declared[1], request["text"]
+    if request.get("spoken"):
+        return False
     common = {s for s in matches if re.fullmatch(r"[\u3400-\u9fff]{2}", s) and s in title and s in text
               and not _inverse_only(text, s)}
     for part in common:
@@ -311,6 +422,9 @@ def solution_scope(body, request):
         present = _has_chinese_name(text, name, rest)
     if not present and (names or not name.isascii() or _EDITION.search(scope) or _symptoms(rest)):
         return "subject_mismatch"
+    ignored = request.get("ignored_subject", "")
+    if present and (request.get("dismissed") or name in (_WORD.findall(ignored) if name.isascii() else ignored)):
+        return "subject_mismatch"
     # Changing a save button is not a request for the save procedure.
     if present and request.get("presentation") and not any(
             field in rest or field in (body.get("content") or "") for field in request["presentation"]):
@@ -319,7 +433,17 @@ def solution_scope(body, request):
     kinds = _symptoms(rest) if symptoms else []
     if not kinds:
         if present and not any(a != name for a in request.get("specific", ())):
-            if _other_failed_action(body, request, rest) or _area_only(body, request, rest, area):
+            if _other_failed_action(body, request, rest):
+                return "subject_mismatch"
+            if not names.difference({name}):
+                if request.get("spoken"):
+                    result = _spoken_scope(body, request, rest)
+                    if result:
+                        return result
+                elif (request["diagnosis"] and _FAULT_TITLES["order"].search(rest)
+                      and not re.search(r"顺序|乱序|次序|先后", text)):
+                    return "subject_mismatch"
+            if _area_only(body, request, rest, area):
                 return "subject_mismatch"
         return None
     if not set(symptoms).intersection(kinds):

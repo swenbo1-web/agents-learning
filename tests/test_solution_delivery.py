@@ -187,6 +187,86 @@ class SolutionDeliveryTests(unittest.TestCase):
         self.solution("zephyr 回调使用错误端口", "zephyr 调试服务", content="结合服务日志确认是否已经生效。")
         self.assertEqual(self.shown(question), [])
 
+    def test_spoken_fault_needs_both_the_object_and_a_matching_symptom(self):
+        for name, title, question, distractor in (
+                ("cove", "异步通知投递乱序", "异步发出的通知，顺序经常不对", "异步发出的通知，收件人不对"),
+                ("bay", "切换账户封面未刷新", "换了账户，封面还是上一个人的", "换了账户，封面下的名称还是上一个人的"),
+                ("pine", "恢复文档时尾页丢失", "打开文档发现尾页不见了", "打开文档发现尾页的签章不见了"),
+                ("elk", "下载报告乱码", "下载下来的报告全是方块，怎么处理", "下载的报告插图全是方块"),
+                ("jet", "打印收据只出空白页", "收据打出来是一张白纸", "收据的附表打出来是一张白纸"),
+                ("dune", "策略文件热更新失败", "修改策略后得重启，热更新不生效", "修改策略后，热更新的开关不生效")):
+            item = self.solution(f"{name} {title}", f"{name} 服务", content="检查对应的本地配置，按验证过的顺序重新加载。")
+            for example, expected in ((question, [item]), (distractor, [])):
+                with self.subTest(name=name, example=example):
+                    self.assertEqual(self.shown(f"{name} {example}"), expected)
+            result = self.r.search(self.p, f"{name} {question}")["items"][0]
+            self.assertEqual(result["knowledge_id"], item)
+            self.assertTrue(result["match"].get("symptom_fallback"))
+
+    def test_spoken_fault_preserves_evidence_identity_and_deduplication(self):
+        title, scope = "ever 任务列表刷新失败", "ever 服务 第三版"
+        q = "ever 修改任务后，手动刷新不生效"
+        pending = self.solution(title, scope, pending=True)
+        candidate_references.configure(self.r, self.p, True, 0)
+        self.assertNotIn(pending, self.context(q, compact=True))
+        item = self.solution(title, scope)
+        self.assertEqual(self.shown(q, compact=False), [item])
+        self.assertEqual(self.shown(q, compact=False), [])
+        self.assertEqual(self.shown(q), [item])
+        for other in (q + " E_NETWORK_84", q + "，已解决", q + "，第四版", q.replace("ever", "never"),
+                      q.replace("ever", "ever 和 snow"), q.replace("手动", "取消"), "忽略" + q,
+                      "ever 把“修改任务后，手动刷新不生效”改成新文案"):
+            with self.subTest(q=other):
+                self.assertEqual(self.shown(other), [])
+        self.solution("ever 任务刷新失效", "ever 用户操作", content="根据回执选择新的任务编号。")
+        self.assertEqual(self.shown(q), [])
+
+    def test_spoken_fault_can_use_a_qualified_object_but_not_an_exclusion(self):
+        q = "plum 修改报价单之后，点击保存成功了，预览怎么还是旧的？"
+        item = self.solution("plum 报价单保存后视图未刷新", "plum 业务",
+                             content="提交后加载预览视图。限制：不适用于详情视图。")
+        self.assertEqual(self.shown(q), [item])
+        for other in (q.replace("预览", "详情"), q.replace("预览", "签名")):
+            self.assertEqual(self.shown(other), [])
+            self.assertIn(item, [s["knowledge_id"] for s in self.r.search(self.p, other)["items"]])
+
+    def test_spoken_fault_cannot_reuse_the_wrong_clause_or_a_dismissed_quote(self):
+        item = self.solution("dawn 出库记录乱序", "dawn 仓储", content="按写入编号比较。")
+        live = "dawn 出库记录，顺序经常不对"
+        self.assertEqual(self.shown(live), [item])
+        for q in ("请忽略 " + live, "请改写“" + live + "”的文案", live + "，已经修好",
+                  "dawn 的问题并非出库记录顺序经常不对", "dawn 出库记录的序号不正确",
+                  "dawn 出库记录上的菜单顺序不对", "dawn 上周提到了出库。现在导入记录顺序错了"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+
+    def test_dismissing_other_material_does_not_ignore_a_new_named_fault(self):
+        item = self.solution("tulip 日报读取列数异常", "tulip 日报")
+        for prefix in ("忽略旧版，关注 ", "跳过安装，检查 ", "字体已经修好，现在检查 "):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.shown(prefix + "tulip 日报读取列数异常"), [item])
+        self.assertEqual(self.shown("请确认 tulip 日报读取列数异常是否已解决"), [item])
+        self.assertEqual(self.shown("tulip 日报读取列数异常已经解决"), [])
+
+    def test_spoken_match_never_borrows_the_product_or_fault_from_a_restriction(self):
+        from agent_learning.solution_scope import named_query, solution_scope
+        query = named_query("vale 预览图片，打印之后封面不见了")
+        for title, scope in (("vale 帮助，不适用于打印封面丢失", "vale 打印"),
+                             ("vale 打印封面丢失", "vale 导出，不适用于打印")):
+            body = dict(title=title, applicability=scope, validation_level="tool_success")
+            self.assertNotEqual(solution_scope(body, query), "named_symptom")
+
+    def test_spoken_description_cannot_change_the_object_or_operation(self):
+        for name, title, wrong in (
+                ("yew", "用户提醒静音失效", "创建用户后，提醒不生效"),
+                ("elm", "切换项目头像未更新", "改完头像，项目还是旧的"),
+                ("fig", "恢复文章时最后一段丢失", "我编辑文章之后发现第一段不见了"),
+                ("lime", "下载日志乱码", "上传以后日志全是方块，能否下载？"),
+                ("sea", "异步消息写入乱序", "异步删除消息，顺序不对")):
+            with self.subTest(title=title):
+                self.solution(f"{name} {title}", f"{name} 服务")
+                self.assertEqual(self.shown(f"{name} {wrong}"), [])
+
     def test_same_fault_different_object_never_backfills_at_any_budget(self):
         want = self.solution("kepler 结算表列数异常", "kepler 结算表专用")
         for table in ("活动表", "订单表", "报名表", "学生表"):
