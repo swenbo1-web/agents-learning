@@ -40,7 +40,7 @@ _MAX_QUERY_CHARS = 65536
 _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
-_MATCH_POLICY_VERSION = 14
+_MATCH_POLICY_VERSION = 15
 _RANK_POLICY_VERSION = 4
 _RECHECK_LOOKAHEAD = 8
 _RECALL_POLICY_VERSION = 1
@@ -161,6 +161,68 @@ def _query_terms(query, anchors=()):
     return [word for word in dict.fromkeys(ordered + list(anchors)) if word in keep], meaningful, len(complete) > _MAX_QUERY_TERMS
 
 
+_SUBJECT = re.compile(r"^\s*([a-zA-Z][a-zA-Z0-9_-]{2,63})\s+(?=[\u3400-\u9fff])")
+_EDITION = re.compile(r"第\s*([0-9]{1,6}|[一二三四五六七八九十]{1,4})\s*版")
+_DIGITS = str.maketrans("一二三四五六七八九", "123456789")
+
+
+def _editions(text):
+    def normalize(value):
+        value = value.translate(_DIGITS)
+        if value.count("十") == 1:
+            tens, units = value.split("十")
+            return (tens or "1") + (units or "0")
+        return value
+    return sorted({normalize(value) for value in _EDITION.findall(text)})
+
+
+_SYMPTOMS = {
+    "column_count": re.compile(
+        r"列数(?:异常|不符|错误|不一致|不匹配)|(?:只剩下?|只有|仅有|识别为|解析成)\s*[一1]\s*列"
+        r"|(?:字段|数据|列).{0,8}(?:合并|挤|变|堆积|集中)(?:到|成|在|为)?(?:同一|第一|一|1)列"),
+    "encoding": re.compile(r"乱码|编码(?:异常|错误|不匹配)|解码失败"),
+    "timeout": re.compile(r"超时|超过等待时间|等待时间过长"),
+}
+
+
+def _symptoms(text):
+    return [name for name, pattern in _SYMPTOMS.items() if pattern.search(text)]
+
+
+def _named_query(text):
+    names = re.findall(r"(?<![a-z0-9_./-])[a-z][a-z0-9_-]{2,63}(?![a-z0-9_./-])", text.lower())
+    return {"names": sorted(set(names) - _EN_REQUEST_WORDS - _GENERIC_TOOL_NAMES)[:32],
+            "editions": _editions(text),
+            "symptoms": [] if re.search(r"并非|不是|不再|排除|已解决|忽略|无需", text) else _symptoms(text)}
+
+
+def solution_scope(body, request):
+    """Return a hard conflict or a corroborated symptom for formal solutions."""
+    if body.get("knowledge_kind", "solution") != "solution":
+        return None
+    title, scope = body.get("title") or "", body.get("applicability") or ""
+    if request["editions"]:
+        editions = _editions(scope)
+        if editions and (len(editions) != 1 or editions != request["editions"]
+                         or re.search(r"不适用|除外|排除|不支持", scope)):
+            return "edition_mismatch"
+    # A name in prose alone is not a declaration of applicability.
+    subject, declared = _SUBJECT.match(title), _SUBJECT.match(scope)
+    if not subject or not declared or subject[1].lower() != declared[1].lower():
+        return None
+    name = subject[1].lower()
+    if name not in request["names"] and (request["names"] or _EDITION.search(scope)):
+        return "subject_mismatch"
+    names = set(request["names"])
+    if request["symptoms"] == ["column_count"]:
+        # A format label is not a second dataset. File paths remain exact anchors.
+        names -= {"csv", "tsv"} - {name}
+    if (names == {name} and body.get("validation_level") == "tool_success"
+            and len(request["symptoms"]) == 1 and request["symptoms"] == _symptoms(title)):
+        return "named_symptom"
+    return None
+
+
 def normalized_query_plan(query):
     """缓存和检索共享同一有效输入；短语顺序也参与自动匹配判断。"""
     # Scoring is bounded, but a forgotten error/path must never become permission
@@ -180,6 +242,7 @@ def normalized_query_plan(query):
                       and (bool(anchors) or not diagnostics["input_truncated"]))
     diagnostics["automatic_safe"] = automatic_safe
     return {"terms": selected, "meaningful": meaningful,
+            "named_query": _named_query(scanned),
             "focused_settings": focused_settings(query, _GENERIC_TOOL_NAMES),
             "automatic_intent": automatic_action_plan(scanned),
             "recall_terms": recall_terms(selected, terms), "language_version": LANGUAGE_VERSION,
@@ -272,7 +335,8 @@ def _positive_anchors_allowed(body_json, anchors):
     return all(anchor in positive for anchor in anchors)
 
 
-def _match_info(body_json, query_weights, denominator, query, *, _values=None, _anchors=None, _intent=None, _focus=None):
+def _match_info(body_json, query_weights, denominator, query, *, _values=None, _anchors=None, _intent=None,
+                _focus=None, _named=None):
     # 独立于 _rank，缓存命中仍生成可解释字段，但不重排已经固定的修订引用。
     values = (_match_values(body_json, query_weights, denominator, _ranking=True)
               if _values is None or len(_values) < 5 else _values)
@@ -301,6 +365,18 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
     focused_title = bool(focus) and set(focus) <= set(match_terms(positive_body.get("title", "")))
     if exact and focused_title and technical <= positive and scope_matched:
         eligible = True
+    scope_result = solution_scope(body, _named) if _named else None
+    symptom_fallback = False
+    if not eligible and scope_result == "named_symptom" and exact and not anchors and not focus:
+        # Require an independent action. A single UI column is not evidence
+        # of a failed import, and an export timeout is not a login timeout.
+        symptom = _named["symptoms"][0]
+        prefix = _SYMPTOMS[symptom].split(body["title"], 1)[0]
+        actions = re.findall(r"[\u3400-\u9fff]{2,}", prefix)
+        tabular_read = (symptom == "column_count" and re.search(r"读取|读入|导入|解析|分隔符|字段", query)
+                        and re.search(r"读取|读入|导入|解析", body.get("content", "")))
+        symptom_fallback = bool(tabular_read) or any(action in query for action in actions)
+        eligible = symptom_fallback
     action_overlap = False
     if not eligible and strong:
         # 长中文请求会降低全句覆盖；连续四字的问题短语仍可作为明确命中依据。
@@ -363,6 +439,10 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
         exclusion = automatic_state_exclusion(body, _intent, action_overlap=action_overlap)
         if exclusion:
             result.update(auto_eligible=False, auto_exclusion_reason=exclusion)
+    if scope_result in ("subject_mismatch", "edition_mismatch"):
+        result.update(auto_eligible=False, auto_exclusion_reason=scope_result)
+    if symptom_fallback and result["auto_eligible"]:
+        result["symptom_fallback"] = True
     if len(values) > 3:
         result["topic_coverage"] = round(values[3][0], 6)
     return result
@@ -618,7 +698,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                 identity = (row["id"], row["revision"])
                 explanation = (_match_info(row["body"], weights, denominator, meaningful, _values=values,
                                            _anchors=plan["exact_anchors"], _intent=plan["automatic_intent"],
-                                           _focus=plan["focused_settings"])
+                                           _focus=plan["focused_settings"], _named=plan["named_query"])
                                if identity not in unreadable else
                                {"score": 0, "coverage": 0, "matched_terms": [], "auto_eligible": False})
                 # 分词已统一；仍过滤派生投影异常或缓存中没有任何有效词重合的引用。

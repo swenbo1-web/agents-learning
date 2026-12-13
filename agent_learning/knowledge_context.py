@@ -263,7 +263,7 @@ class KnowledgeContextMixin:
             raise ContractError("context query availability must be boolean")
         if _outcome is not None and not isinstance(_outcome, dict):
             raise ContractError("context outcome must be a dictionary")
-        from .knowledge_index import normalized_query_plan, _MAX_QUERY_CHARS
+        from .knowledge_index import normalized_query_plan, solution_scope, _MAX_QUERY_CHARS
         from .automatic_relevance import automatic_query_focus
         from .knowledge_output import _summary, _shrink_summary, automatic_source_usable, reference_status
         from .work_memory import _prompt_text
@@ -550,6 +550,12 @@ class KnowledgeContextMixin:
                     item = latest
                 if not automatic_source_usable(item):
                     continue
+                if item["match"].get("symptom_fallback") and not item.get("current_tool_success"):
+                    continue
+                # Cached fault matches describe the failed tool, not necessarily
+                # the subject or edition specified by the current user.
+                if solution_scope(item, effective_plan["named_query"]) in ("subject_mismatch", "edition_mismatch"):
+                    continue
                 if any(not automatic_version_usable(automatic_applicability(item, environment, query=value))
                        for value in dict.fromkeys((effective, retrieval))):
                     continue
@@ -583,6 +589,10 @@ class KnowledgeContextMixin:
             # search index. Revalidate cached results and rank once before fitting
             # cards and recording any display or fault receipts.
             prepared.sort(key=lambda entry: entry[3] is not None)
+            # Resolve weak matches before exposure dedup. A repeat must not
+            # silently pick another table just because the best card was seen.
+            if len(prepared) > 1:
+                prepared = [entry for entry in prepared if not entry[0]["match"].get("symptom_fallback")]
             items = [entry[0] for entry in prepared]
             for item, observation, file_state, recheck in prepared:
                 identity = f"{item['knowledge_id']}@{item['revision']}"
