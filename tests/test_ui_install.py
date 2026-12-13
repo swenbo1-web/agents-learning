@@ -3,6 +3,7 @@ from contextlib import redirect_stdout, redirect_stderr
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -229,6 +230,104 @@ class UiInstallTests(unittest.TestCase):
         self.assertFalse(list(self.target.parent.glob(".alp-backup-ui-*")))
         transactions = self.target.parent.parent / "agent-learning-ui-installations"
         self.assertEqual(list(transactions.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows file sharing")
+    def test_locked_registration_and_manifest_can_be_retried_without_repair(self):
+        self.core_install()
+        install_ui(self.target, [self.core])
+        (self.target / "extra.txt").write_bytes(b"private")
+        transactions = self.target.parent.parent / "agent-learning-ui-installations"
+        for locked in (REGISTRY, MANIFEST):
+            with self.subTest(locked=locked):
+                before = snapshot(self.target)
+                old_backups = set(transactions.iterdir())
+                with (self.target / locked).open("rb"), self.assertRaises(PermissionError):
+                    install_ui(self.target, [self.core], upgrade=True, remove=True)
+                self.assertEqual(snapshot(self.target), before)
+                self.assertEqual(set(transactions.iterdir()), old_backups)
+                self.assertEqual(install_ui(self.target, [self.core], upgrade=True, remove=True)["registered_projects"], 0)
+                self.assertEqual(install_ui(self.target, [self.core], upgrade=True)["registered_projects"], 1)
+                self.assertEqual((self.target / "extra.txt").read_bytes(), b"private")
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory sharing")
+    def test_directory_lock_replaces_only_changes_and_switches_manifest_last(self):
+        self.core_install()
+        install_ui(self.target, [self.core])
+        before = snapshot(self.target)
+        original = os.replace
+        changed = []
+
+        def record(src, dst):
+            if Path(dst).is_relative_to(self.target):
+                changed.append(Path(dst).name)
+            return original(src, dst)
+
+        with patch.object(Path, "rename", side_effect=PermissionError()), patch.object(os, "replace", record):
+            result = install_ui(self.target, [self.core], upgrade=True, remove=True)
+        self.assertEqual(changed, [REGISTRY, MANIFEST])
+        self.assertEqual(result["registered_projects"], 0)
+        self.assertEqual(snapshot(result["backup"])["files"], before["files"])
+        self.assertEqual(read_json(self.target / REGISTRY)["projects"], [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory sharing")
+    def test_directory_lock_checks_fallback_copy_and_preserves_concurrent_changes(self):
+        self.core_install()
+        install_ui(self.target, [self.core])
+        original = shutil.copytree
+        data = self.target / "note.txt"
+        data.write_bytes(b"original")
+        baseline = snapshot(self.target)
+
+        def concurrent(src, dst, *args, **kwargs):
+            result = original(src, dst, *args, **kwargs)
+            if Path(src) == self.target:
+                data.write_bytes(b"external")
+            return result
+
+        with patch.object(Path, "rename", side_effect=PermissionError()), \
+                patch.object(shutil, "copytree", concurrent), self.assertRaises(ContractError):
+            install_ui(self.target, [self.core], upgrade=True, remove=True)
+        self.assertEqual(data.read_bytes(), b"external")
+        self.assertEqual(snapshot(self.target)["files"][REGISTRY], baseline["files"][REGISTRY])
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory sharing")
+    def test_rollback_reports_the_original_if_a_second_lock_or_edit_intervenes(self):
+        self.core_install()
+        original = os.replace
+        for edited in (False, True):
+            target = self.target.parent / ("edited" if edited else "locked")
+            install_ui(target, [self.core])
+            before = snapshot(target)
+            switched = False
+
+            def collide(src, dst):
+                nonlocal switched
+                if Path(dst) == target / MANIFEST:
+                    if edited:
+                        (target / REGISTRY).write_bytes(b"external edit")
+                    raise PermissionError("manifest is now locked")
+                if Path(dst) == target / REGISTRY:
+                    if switched and not edited:
+                        raise PermissionError("registry is now locked too")
+                    switched = True
+                return original(src, dst)
+
+            with patch.object(Path, "rename", side_effect=PermissionError()), \
+                    patch.object(os, "replace", collide), self.assertRaisesRegex(ContractError, "rollback incomplete") as err:
+                install_ui(target, [self.core], upgrade=True, remove=True)
+            backup = Path(str(err.exception).split("original backup: ")[-1])
+            self.assertEqual(snapshot(backup)["files"], before["files"])
+            self.assertFalse(backup.is_relative_to(target.parent))
+            if edited:
+                self.assertEqual((target / REGISTRY).read_bytes(), b"external edit")
+
+    def test_unrelated_rename_errors_do_not_trigger_file_replacement(self):
+        self.core_install()
+        install_ui(self.target, [self.core])
+        before = snapshot(self.target)
+        with patch.object(Path, "rename", side_effect=OSError("I/O error")), self.assertRaises(OSError):
+            install_ui(self.target, [self.core], upgrade=True, remove=True)
+        self.assertEqual(snapshot(self.target), before)
 
     def test_requires_explicit_upgrade_and_existing_update_target(self):
         self.core_install()

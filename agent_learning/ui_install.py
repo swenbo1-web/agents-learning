@@ -102,8 +102,67 @@ def _prior(target):
     return observed, manifest, registry["projects"]
 
 
+def _update_locked_directory(target, staging, backup, before):
+    """Windows may hold the directory even when its managed files are replaceable."""
+    staged = snapshot(staging)
+    changes = [name for name in (*sorted(MANAGED_FILES), MANIFEST)
+               if before["files"][name] != staged["files"][name]]
+    if not changes:
+        if snapshot(target) != before:
+            raise ContractError("UI destination changed; it was preserved")
+        return None
+
+    # Never put temporary files or a second plugin in the discovery tree.
+    # The backup stays intact even if a second lock prevents rollback.
+    if snapshot(target) != before:
+        raise ContractError("UI destination changed; it was preserved")
+    shutil.copytree(target, backup, symlinks=True)
+    copied = snapshot(backup)
+    if any(copied[key] != before[key] for key in ("directories", "files")) or snapshot(target) != before:
+        raise ContractError("UI destination changed while preparing its backup")
+    expected = dict(before, files=before["files"].copy())
+    switched = []
+    try:
+        for name in changes:
+            if snapshot(target) != expected:
+                raise ContractError("UI destination changed while switching")
+            os.replace(staging / name, target / name)
+            switched.append(name)
+            expected["files"][name] = staged["files"][name]
+        if snapshot(target) != expected:
+            raise ContractError("UI destination changed while switching")
+    except BaseException:
+        failed = []
+        for name in reversed(switched):
+            try:
+                state = snapshot(target)
+                if (state["root_identity"] != before["root_identity"]
+                        or state["files"].get(name) != staged["files"][name]):
+                    failed.append(name)  # Preserve a subsequent edit.
+                    continue
+                shutil.copy2(safe_path(backup / name), staging / name)
+                if hashlib.sha256((staging / name).read_bytes()).hexdigest() != before["files"][name]:
+                    failed.append(name)
+                    continue
+                os.replace(staging / name, target / name)
+            except (OSError, ContractError):
+                failed.append(name)
+        if failed:
+            raise ContractError(f"UI rollback incomplete ({', '.join(failed)}); original backup: {backup}")
+        # Discard only this attempt's unchanged rollback copy, never an older
+        # backup. An unexpected file, directory replacement or lock keeps it.
+        try:
+            if (backup.parent == staging.parent and backup.name.startswith(".alp-backup-ui-")
+                    and snapshot(target) == before and snapshot(backup) == copied):
+                shutil.rmtree(backup)
+        except (OSError, ContractError):
+            pass  # Preserve the original failure when cleanup isn't available.
+        raise
+    return backup
+
+
 def install_ui(destination, installations, *, upgrade=False, remove=False):
-    """Register only explicit verified installations, atomically preserving extras."""
+    """Register explicit verified installations while preserving unmanaged files."""
     if not installations or not isinstance(installations, (list, tuple)) or len(installations) > MAX_PROJECTS:
         raise ContractError("select 1..128 explicit Antigravity installations")
     if type(upgrade) is not bool or type(remove) is not bool:
@@ -150,6 +209,7 @@ def install_ui(destination, installations, *, upgrade=False, remove=False):
         staging = Path(tempfile.mkdtemp(prefix=".alp-staging-", dir=transactions))
         staging_identity = (staging.stat().st_dev, staging.stat().st_ino)
         backup = None
+        moved = in_place = False
         try:
             if previous:
                 for relative in previous[0]["directories"]:
@@ -180,15 +240,24 @@ def install_ui(destination, installations, *, upgrade=False, remove=False):
                 if snapshot(target) != previous[0]:
                     raise ContractError("UI destination changed; it was preserved")
                 backup = transactions / (".alp-backup-ui-" + uuid.uuid4().hex)
-                target.rename(backup)
-                if snapshot(backup) != previous[0]:
-                    raise ContractError("UI destination changed while switching")
-            safe_path(target)
-            if target.exists():
-                raise ContractError("UI destination appeared while preparing")
-            staging.rename(target)
+                try:
+                    target.rename(backup)
+                except PermissionError:
+                    if os.name != "nt" or backup.exists():
+                        raise
+                    in_place = True
+                    backup = _update_locked_directory(target, staging, backup, previous[0])
+                else:
+                    moved = True
+                    if snapshot(backup) != previous[0]:
+                        raise ContractError("UI destination changed while switching")
+            if not in_place:
+                safe_path(target)
+                if target.exists():
+                    raise ContractError("UI destination appeared while preparing")
+                staging.rename(target)
         except BaseException:
-            if backup and backup.exists() and not target.exists():
+            if moved and backup.exists() and not target.exists():
                 backup.rename(target)
             raise
         finally:
