@@ -274,6 +274,67 @@ def visible_exposures(items):
     return result
 
 
+def recheck_identity(item, card):
+    """Only combine fully identified file observations in the current output.
+
+    This is not a cooldown. Every source still has to qualify and its ID must
+    fit. Compare even the hidden paths so that the next warning is independent
+    of the order in which the first two paths were rendered.
+    """
+    if (not item.get("file_state_unverified") or item.get("type") != "file_change"
+            or item.get("state") not in {"unknown", "succeeded", "call_completed"}
+            or item.get("validation_level") != "tool_observed" or item.get("completion") != "complete"
+            or not item.get("source_version") or item.get("_same_exposed_source") is not True
+            or item.get("source_changed") or item.get("_source_risk_kind") or item.get("_pending_source_risk")
+            or item.get("candidate_reference_risk") or item.get("published_knowledge_risk")
+            or item.get("pending_counterexample_count") or item.get("file_projection_incomplete")
+            or item.get("_unseen_file_paths") or item.get("file_state_restored")
+            or card.get("reference_role") != "source_update" or not card.get("source_files_unverified")
+            or not card.get("read_required") or card.get("related_memories") or card.get("summary")):
+        return None
+    coverage, observation = item.get("coverage"), item.get("file_observation")
+    states, files = item.get("file_state"), item.get("files")
+    changed = item.get("_changed_file_paths")
+    unverified = item.get("_unverified_file_paths") or []
+    modified = item.get("_metadata_changed_file_paths") or []
+    visible = visible_file_keys(card)
+    if (not all(isinstance(v, dict) for v in (coverage, observation, states))
+            or not isinstance(files, list) or not isinstance(changed, list)
+            or coverage.get("truncated") or coverage.get("full_original_available") is not True
+            or observation.get("reason") != "file_state_unverified"
+            or not (len(states) == len(files) == observation.get("checked_count") == observation.get("total_count"))
+            or not all(isinstance(file, dict) and file.get("checkout_key") for file in files)
+            or not visible or len(visible) != len(card["files"]) or not visible.issubset(changed)
+            or not unverified or set(changed) != set(unverified).union(modified)):
+        return None
+    if {file_state_key(file, states) for file in files} != states.keys():
+        return None
+    return ({k: v for k, v in card.items() if k not in {"memory_id", "revision"}}, states, files,
+            changed, unverified, modified)
+
+
+def join_recheck(identity, item, card, delivered, lines, available):
+    """Preview extending an already rendered warning. Commit only after all gates pass."""
+    if identity is None:
+        return None
+    from .runtime import encode
+    for offset, previous in enumerate(reversed(delivered), 1):
+        if previous.get("_recheck_identity") != identity:
+            continue
+        members = previous.get("_notice_members", [previous])
+        if len(members) >= 4 or any(m["memory_id"] == item["memory_id"] for m in members):
+            continue
+        combined = dict(card, memory_id=previous["memory_id"], revision=previous["revision"],
+                        related_memories=[{"memory_id": m["memory_id"], "revision": m["revision"]}
+                                          for m in [*members[1:], item]])
+        note = "[工作历史] " + encode(combined)
+        # The contiguous work lines correspond one-to-one with delivered.
+        extra = len(note) - len(lines[-offset])
+        if 0 < extra <= available:
+            return -offset, note, extra, [*members, item]
+    return None
+
+
 class FileNoticeGate:
     def __init__(self, runtime, project, conversation, agent, scope, delivery, *, workspace=None):
         from .work_files import checkout_key

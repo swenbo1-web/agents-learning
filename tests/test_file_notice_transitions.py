@@ -1,4 +1,5 @@
 """A compact file warning covers only the transition actually shown."""
+import json
 import unittest
 
 from agent_learning.runtime import encode
@@ -15,6 +16,85 @@ class FileNoticeTransitionTests(unittest.TestCase):
     old_summary = fixtures.WorkNoticeFocusTests.old_summary
     exposure = fixtures.WorkNoticeFocusTests.exposure
     context = fixtures.WorkNoticeFocusTests.context
+
+    def test_same_unavailable_snapshot_keeps_all_ids_and_only_visible_paths(self):
+        self.r.config["work_memory"]["max_items"] = 4
+        sources = [self.observed_write(*self.original) for _ in range(4)]
+        previous = [self.exposure(source) for source in sources]
+        for path in self.original:
+            (self.workspace / path).unlink()
+        first, = self.context()
+        self.assertTrue(first["read_required"])
+        self.assertTrue(first["source_files_unverified"])
+        self.assertNotIn("summary", first)
+        observed, = json.loads(self.r.db.execute("SELECT cards FROM context_output_observations "
+            "WHERE project=? AND conversation=? ORDER BY rowid DESC LIMIT 1", (self.p, self.conversation)).fetchone()[0])
+        self.assertEqual((observed["kind"], observed["member_count"]), ("file_update", 4))
+        self.assertNotIn("file_state_digest", observed)
+        self.assertEqual({first["memory_id"], *(m["memory_id"] for m in first["related_memories"])},
+                         {s["memory_id"] for s in sources})
+        shown = {item["path"] for item in first["files"]}
+        self.assertEqual(len(shown), 2)
+        for source, baseline in zip(sources, previous):
+            current = self.exposure(source)
+            self.assertEqual({key for key in baseline if baseline[key] != current[key]}, shown)
+        second, = self.context(1)
+        self.assertEqual({s["path"] for s in second["files"]}, self.original.keys() - shown)
+        self.assertEqual(len(second["related_memories"]), 3)
+        self.assertEqual(self.context(2), [])
+        self.restore("alpha.py")
+        restored = self.context(3)
+        self.assertTrue(restored)
+        self.assertTrue(all(c["title"] == "关联文件观察状态变化" for c in restored))
+
+    def test_unavailable_updates_never_hide_a_different_tail_or_more_than_four_ids(self):
+        self.r.config["work_memory"]["max_items"] = 7
+        self.r.config["work_memory"]["max_context_chars"] = 2400
+        self.change("delta.py", "fourth file")
+        previous = self.observed_write("alpha.py", "beta.py", "delta.py")
+        shared = [self.observed_write(*self.original) for _ in range(5)]
+        for path in (*self.original, "delta.py"):
+            (self.workspace / path).unlink()
+        cards = self.context()
+        groups = [{card["memory_id"], *(m["memory_id"] for m in card.get("related_memories", []))}
+                  for card in cards]
+        self.assertIn({previous["memory_id"]}, groups)
+        self.assertEqual(sorted(map(len, groups)), [1, 1, 4])
+        self.assertEqual(set.union(*groups), {s["memory_id"] for s in [*shared, previous]})
+
+    def test_coalescing_must_not_confirm_an_id_that_did_not_fit(self):
+        sources = [self.observed_write("beta.py") for _ in range(4)]
+        previous = {s["memory_id"]: self.exposure(s) for s in sources}
+        (self.workspace / "beta.py").unlink()
+        self.r.config["work_memory"]["max_context_chars"] = 550
+        card, = self.context()
+        self.assertTrue(card.get("files"))
+        shown = {card["memory_id"], *(m["memory_id"] for m in card.get("related_memories", []))}
+        self.assertGreater(len(shown), 1)
+        self.assertLess(len(shown), len(sources))
+        for s in sources:
+            self.assertEqual(self.exposure(s) != previous[s["memory_id"]], s["memory_id"] in shown)
+        self.r.config["work_memory"]["max_context_chars"] = 1800
+        follow, = self.context(1)
+        self.assertEqual({follow["memory_id"], *(m["memory_id"] for m in follow.get("related_memories", []))},
+                         previous.keys() - shown)
+        self.assertEqual(self.context(2), [])
+
+    def test_mixed_unavailable_updates_keep_other_source_risks_separate(self):
+        a, b, risk = [self.observed_write("alpha.py", "gamma.py") for _ in range(3)]
+        self.r.db.execute("UPDATE events SET payload=? WHERE id=?",
+            (encode({"tool_response": "different source"}), risk["event"]["id"]))
+        (self.workspace / "gamma.py").unlink()
+        self.change("alpha.py", "current revision")
+        result = self.context()
+        self.assertEqual(len(result), 2)
+        changed, = [c for c in result if c.get("source_changed")]
+        self.assertEqual(changed["memory_id"], risk["memory_id"])
+        self.assertNotIn("related_memories", changed)
+        shared, = [c for c in result if not c.get("source_changed")]
+        self.assertTrue(shared["source_files_unverified"] and shared["file_version_changed"])
+        self.assertEqual({shared["memory_id"], shared["related_memories"][0]["memory_id"]},
+                         {a["memory_id"], b["memory_id"]})
 
     def test_old_failure_does_not_replay_a_pathless_verified_change(self):
         source = self.old_summary(failed_step=True)

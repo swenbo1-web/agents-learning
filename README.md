@@ -1348,6 +1348,7 @@ python -B scripts/learning.py --workspace "D:\Projects\your-project" quality-rep
 - 每项目按 ID 检查前 512 条现行正式知识和 256 条工作历史，核对所有待审候选的来源版本及最近 512 条的引用证据。加 `--deep-work` 可将工作历史上限提高到每项目 2 万条，保留查询时限。先看 `truncated` 和实际检查数量。工作历史查询超时会保留已查完的结果。按 ID 核对原始依据和适用范围，同正文异标题仅供人工比对。
 - 用 `page_summary.context.repeats_by_kind` 区分文件提醒、工作历史与正式知识的重复次数。`repeat_chars_by_kind` 按字符统计。再查各项目的 `context.repeat_examples`。最近 30 天每项目最多抽取 512 次仍保留的输出，统计同一持久上下文内相同条目、版本与卡片文字的重复。压缩后恢复、跨任务与临时上下文分别处理。相同文字可能对应不同文件状态。仅来源陈述、仅适用于历史阶段和未报告采用，都不能单独作为删除理由。
 - 看 `context.file_update_repeats_by_state` 区分同文文件提醒。可见文件的检出、路径、大小和修改时间一致记为 `same`，变化记为 `changed`，旧记录或任一侧无法核实记为 `unknown`。对应字符数见 `file_update_repeat_chars_by_state`。观测只增加指纹，不记录路径或正文，也不推断文件内容相同。提醒被裁剪时，仅登记实际展示的路径。相同的无路径提醒可以去重，后续真实变化、恢复和新来源风险仍需提示。
+- 多条文件操作记录遇到相同的文件不可用状态时，只在本次输出内合并提醒。检出位置、全部路径、状态和证据须一致，每张卡最多列出四个来源。只给实际展示的来源和路径登记回执，后续恢复与独立来源风险仍会提示。
 - `awaiting_stop` 单列当前和历史周期。Codex 跨对话派发可能缺少用户提示事件。只有能核对主代理同轮、同一次任务交付操作的前后回执、任务版本变化和完整 Stop 时，才会补充交付关联。复用旧子代理不会变更原派发归属，`session_context` 在父任务已变更时提示重新派发。
 
 **Codex 工具 Hook 报数据库繁忙时**，先区分报错阶段。`runtime_unavailable` 搭配 `handle_hook/database_busy` 表示插件无法确认事件保存和策略检查结果。请先核对宿主工具回执，避免重复执行有副作用的操作。`event_recorded` 搭配 `PreToolUse/context/database_busy` 表示事件已保存，本次上下文组装遇锁，执行保护开启时仍拦截。PreToolUse 和 PostToolUse 的主事件事务各自使用 3.5 秒的 SQLite 等待设置。插件不会重放工具或回调。

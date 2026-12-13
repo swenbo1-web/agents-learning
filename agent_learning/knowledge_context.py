@@ -812,7 +812,7 @@ class KnowledgeContextMixin:
                     conclusion_used = False
                     from .antigravity_work_context import observed_tool_failure
                     from .work_memory import _work_file_risk
-                    from .work_notice_delivery import (file_notice,
+                    from .work_notice_delivery import (file_notice, join_recheck, recheck_identity,
                                                        protocol_only_file_summary, visible_exposures,
                                                        file_state_key, visible_file_keys)
                     for work_item in notices.pending_groups(validated):
@@ -945,6 +945,10 @@ class KnowledgeContextMixin:
                         note = "[工作历史] " + encode(card)
                         prefix_cost = len(work_header) + 1 if not work_delivered else 0
                         cost = len(note) + 1 + prefix_cost
+                        recheck_key = recheck_identity(work_item, card)
+                        join = join_recheck(recheck_key, work_item, card, work_delivered, lines, work_budget - work_used)
+                        if join:
+                            position, note, cost, members = join
                         if cost > work_budget - work_used and "source_coverage" in card and not preserve_coverage:
                             # This optional label cannot displace a previously
                             # fitting file path, source warning or read contract.
@@ -1017,11 +1021,16 @@ class KnowledgeContextMixin:
                             continue
                         if not work_delivered:
                             lines.append(work_header)
-                        lines.append(note)
-                        work_used += cost
                         # Preserve pending observations for paths omitted by
                         # the shared budget, including secondary merged IDs.
-                        work_delivered.append(dict(work_item, _visible_file_paths=visible_paths))
+                        if join:
+                            lines[position] = note
+                            work_delivered[position] = dict(work_delivered[position], _notice_members=members)
+                        else:
+                            lines.append(note)
+                            work_delivered.append(dict(work_item, _visible_file_paths=visible_paths,
+                                                       _recheck_identity=recheck_key if visible_paths else None))
+                        work_used += cost
                         notices.record(work_item, card)
                         notices.record_index(work_item, card)
                         notices.record_update(update_receipt)
