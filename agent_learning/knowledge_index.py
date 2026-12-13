@@ -9,6 +9,8 @@ from .query_language import LANGUAGE_VERSION, canonical_text, recall_terms, matc
 from .automatic_relevance import automatic_action_plan, automatic_state_exclusion, generic_action_overlap
 from .semantic_retrieval import SemanticRetrievalMixin
 from .knowledge_topics import focused_settings, topic_body
+from .solution_scope import (edition_anchor, named_query, reordered_issue,
+                             scope_conflict, scope_only_phrase, solution_scope)
 
 
 INDEX_VERSION = 7
@@ -40,7 +42,7 @@ _MAX_QUERY_CHARS = 65536
 _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
-_MATCH_POLICY_VERSION = 15
+_MATCH_POLICY_VERSION = 16
 _RANK_POLICY_VERSION = 4
 _RECHECK_LOOKAHEAD = 8
 _RECALL_POLICY_VERSION = 1
@@ -161,66 +163,8 @@ def _query_terms(query, anchors=()):
     return [word for word in dict.fromkeys(ordered + list(anchors)) if word in keep], meaningful, len(complete) > _MAX_QUERY_TERMS
 
 
-_SUBJECT = re.compile(r"^\s*([a-zA-Z][a-zA-Z0-9_-]{2,63})\s+(?=[\u3400-\u9fff])")
-_EDITION = re.compile(r"第\s*([0-9]{1,6}|[一二三四五六七八九十]{1,4})\s*版")
-_DIGITS = str.maketrans("一二三四五六七八九", "123456789")
-
-
-def _editions(text):
-    def normalize(value):
-        value = value.translate(_DIGITS)
-        if value.count("十") == 1:
-            tens, units = value.split("十")
-            return (tens or "1") + (units or "0")
-        return value
-    return sorted({normalize(value) for value in _EDITION.findall(text)})
-
-
-_SYMPTOMS = {
-    "column_count": re.compile(
-        r"列数(?:异常|不符|错误|不一致|不匹配)|(?:只剩下?|只有|仅有|识别为|解析成)\s*[一1]\s*列"
-        r"|(?:字段|数据|列).{0,8}(?:合并|挤|变|堆积|集中)(?:到|成|在|为)?(?:同一|第一|一|1)列"),
-    "encoding": re.compile(r"乱码|编码(?:异常|错误|不匹配)|解码失败"),
-    "timeout": re.compile(r"超时|超过等待时间|等待时间过长"),
-}
-
-
-def _symptoms(text):
-    return [name for name, pattern in _SYMPTOMS.items() if pattern.search(text)]
-
-
 def _named_query(text):
-    names = re.findall(r"(?<![a-z0-9_./-])[a-z][a-z0-9_-]{2,63}(?![a-z0-9_./-])", text.lower())
-    return {"names": sorted(set(names) - _EN_REQUEST_WORDS - _GENERIC_TOOL_NAMES)[:32],
-            "editions": _editions(text),
-            "symptoms": [] if re.search(r"并非|不是|不再|排除|已解决|忽略|无需", text) else _symptoms(text)}
-
-
-def solution_scope(body, request):
-    """Return a hard conflict or a corroborated symptom for formal solutions."""
-    if body.get("knowledge_kind", "solution") != "solution":
-        return None
-    title, scope = body.get("title") or "", body.get("applicability") or ""
-    if request["editions"]:
-        editions = _editions(scope)
-        if editions and (len(editions) != 1 or editions != request["editions"]
-                         or re.search(r"不适用|除外|排除|不支持", scope)):
-            return "edition_mismatch"
-    # A name in prose alone is not a declaration of applicability.
-    subject, declared = _SUBJECT.match(title), _SUBJECT.match(scope)
-    if not subject or not declared or subject[1].lower() != declared[1].lower():
-        return None
-    name = subject[1].lower()
-    if name not in request["names"] and (request["names"] or _EDITION.search(scope)):
-        return "subject_mismatch"
-    names = set(request["names"])
-    if request["symptoms"] == ["column_count"]:
-        # A format label is not a second dataset. File paths remain exact anchors.
-        names -= {"csv", "tsv"} - {name}
-    if (names == {name} and body.get("validation_level") == "tool_success"
-            and len(request["symptoms"]) == 1 and request["symptoms"] == _symptoms(title)):
-        return "named_symptom"
-    return None
+    return named_query(text, _EN_REQUEST_WORDS | _GENERIC_TOOL_NAMES)
 
 
 def normalized_query_plan(query):
@@ -269,7 +213,7 @@ def _index_text(body):
 
 def _match_values(body_json, query_weights, denominator, *, _ranking=False):
     """查询覆盖优先；每个词只取最高字段权重，重复字段不能累加刷高分。"""
-    body = json.loads(body_json)
+    body = body_json if isinstance(body_json, dict) else json.loads(body_json)
     topic = topic_body(body) if _ranking else None
     matches, topical, topic_matches, topic_positive = {}, set(), {}, set()
     positive_terms = set()
@@ -326,13 +270,14 @@ def _positive_match_terms(body):
     return set(match_terms(" ".join(value for value in fields if isinstance(value, str))))
 
 
-def _positive_anchors_allowed(body_json, anchors):
+def _positive_anchors_allowed(body_json, anchors, request=None):
     if not anchors:
         return True
-    positive = _positive_match_terms(json.loads(body_json))
+    body = body_json if isinstance(body_json, dict) else json.loads(body_json)
+    positive = _positive_match_terms(body)
     # A restriction saying "not applicable to E_IMPORT" is not a positive
     # identity match and must not grant the sparse-query or semantic shortcut.
-    return all(anchor in positive for anchor in anchors)
+    return all(anchor in positive or edition_anchor(body, anchor, request) for anchor in anchors)
 
 
 def _match_info(body_json, query_weights, denominator, query, *, _values=None, _anchors=None, _intent=None,
@@ -348,7 +293,7 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
     strong = [token for token in positive_matches if len(token) > 1]
     anchors = ([word for word in _exact_anchors(query) if word in query_weights]
                if _anchors is None else _anchors)
-    exact = all(anchor in positive for anchor in anchors)
+    exact = all(anchor in positive or edition_anchor(body, anchor, _named) for anchor in anchors)
     eligible = exact and bool(strong) and (positive_coverage >= 0.65 or any(
         _specific_anchor(anchor) for anchor in anchors))
     focus = focused_settings(query, _GENERIC_TOOL_NAMES) if _focus is None else _focus
@@ -367,17 +312,12 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
         eligible = True
     scope_result = solution_scope(body, _named) if _named else None
     symptom_fallback = False
-    if not eligible and scope_result == "named_symptom" and exact and not anchors and not focus:
-        # Require an independent action. A single UI column is not evidence
-        # of a failed import, and an export timeout is not a login timeout.
-        symptom = _named["symptoms"][0]
-        prefix = _SYMPTOMS[symptom].split(body["title"], 1)[0]
-        actions = re.findall(r"[\u3400-\u9fff]{2,}", prefix)
-        tabular_read = (symptom == "column_count" and re.search(r"读取|读入|导入|解析|分隔符|字段", query)
-                        and re.search(r"读取|读入|导入|解析", body.get("content", "")))
-        symptom_fallback = bool(tabular_read) or any(action in query for action in actions)
-        eligible = symptom_fallback
+    if (not eligible and scope_result == "named_symptom" and exact and not focus
+            and all(anchor in _named["names"] and re.fullmatch(r"[a-z]+[0-9]+", anchor)
+                    or edition_anchor(body, anchor, _named) for anchor in anchors)):
+        eligible = symptom_fallback = True
     action_overlap = False
+    environment_only = False
     if not eligible and strong:
         # 长中文请求会降低全句覆盖；连续四字的问题短语仍可作为明确命中依据。
         positive_text = " ".join(positive_body.get(key, "") for key in ("title", "content", "applicability")
@@ -385,12 +325,19 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
         for segment in re.findall(r"[\u3400-\u9fff]+", _ZH_CONTEXT.sub(" ", query)):
             for index in range(len(segment) - 3):
                 if exact and segment[index:index + 4] in positive_text:
+                    if _intent and not anchors and scope_only_phrase(positive_body, segment[index:index + 4], strong):
+                        environment_only = True
+                        continue
                     eligible = True
                     if _intent and not _intent.get("action_only") and not anchors:
                         action_overlap = generic_action_overlap(query, segment[index:index + 4], strong)
                     break
             if eligible:
                 break
+    if (not eligible and not environment_only and not anchors and not focus and _named
+            and scope_result is None and reordered_issue(positive_body, _named, strong)):
+        # Use the same current-evidence and ambiguity checks as other weak hits.
+        eligible = symptom_fallback = True
     focus_scope_mismatch = (focused_title and not scope_matched
                             and not any(_specific_anchor(anchor) for anchor in anchors))
     if focus_scope_mismatch:
@@ -405,6 +352,8 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
         result["auto_exclusion_reason"] = "topic_only_in_restrictions"
     if focus_scope_mismatch:
         result["auto_exclusion_reason"] = "setting_business_scope_mismatch"
+    if environment_only and not eligible:
+        result["auto_exclusion_reason"] = "topic_only_in_applicability"
     tool_names = _GENERIC_TOOL_NAMES.intersection(query_weights)
     if tool_names:
         # A split tool name can account for most of a short query's coverage.
@@ -577,10 +526,18 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
 
         if not isinstance(query, str):
             raise ContractError("query must be a string")
+        if _automatic:
+            from .automatic_relevance import automatic_query_focus
+            query = automatic_query_focus(query)
         limit = max(1, min(int(limit), 10))
         filters = knowledge_filters(filters)
         plan = normalized_query_plan(query)
-        recall_plan = dict(plan, required_anchor_recall=bool(_automatic and plan["exact_anchors"]))
+        # An edition alias may be written as 第N版 in a declared scope. Keep
+        # broad lexical recall for this case and validate the exact edition below.
+        anchors = plan["exact_anchors"]
+        if _automatic and plan["named_query"]["symptoms"] and plan["named_query"]["names"]:
+            anchors = [a for a in anchors if not re.fullmatch(r"v[0-9]{1,6}", a)]
+        recall_plan = dict(plan, exact_anchors=anchors, required_anchor_recall=bool(_automatic and anchors))
         selected, meaningful = plan["terms"], plan["meaningful"]
         if not selected or (_automatic and not plan["automatic_safe"]):
             return {"status": "no_match", "items": [], "query_diagnostics": plan["query_diagnostics"]}
@@ -632,11 +589,19 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
             # 只在本次快照中复用分析结果；缓存校验、解释和语义门槛共用同一修订的词元。
             analyses = {}
             unreadable = set()
+            rejected = set()
             def analyze(row):
                 identity = (row["id"], row["revision"])
                 if identity not in analyses:
                     try:
-                        analyses[identity] = _match_values(row["body"], weights, denominator, _ranking=True)
+                        body = json.loads(row["body"])
+                        if _automatic and not hybrid and scope_conflict(body, plan["named_query"]):
+                            # Keep the row in the page and seen count. Do not tokenize
+                            # the full body, consume a result slot or shorten lookahead.
+                            rejected.add(identity)
+                            analyses[identity] = (0, 0, {}, (0, 0))
+                        else:
+                            analyses[identity] = _match_values(body, weights, denominator, _ranking=True)
                     except json.JSONDecodeError:
                         if not _automatic:
                             raise
@@ -699,7 +664,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                 explanation = (_match_info(row["body"], weights, denominator, meaningful, _values=values,
                                            _anchors=plan["exact_anchors"], _intent=plan["automatic_intent"],
                                            _focus=plan["focused_settings"], _named=plan["named_query"])
-                               if identity not in unreadable else
+                               if identity not in unreadable and identity not in rejected else
                                {"score": 0, "coverage": 0, "matched_terms": [], "auto_eligible": False})
                 # 分词已统一；仍过滤派生投影异常或缓存中没有任何有效词重合的引用。
                 semantic_match = semantic_matches.get(row["id"])
@@ -719,7 +684,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                 # use the same complete identifier gate. Public matched_terms is
                 # bounded for display and must never decide this check.
                 if (identity not in unreadable and explanation["auto_eligible"]
-                        and not _positive_anchors_allowed(row["body"], plan["exact_anchors"])):
+                        and not _positive_anchors_allowed(row["body"], plan["exact_anchors"], plan["named_query"])):
                     explanation["auto_eligible"] = False
                 if not plan["automatic_safe"] or identity in unreadable:
                     explanation["auto_eligible"] = False

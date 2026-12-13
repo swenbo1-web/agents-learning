@@ -98,6 +98,21 @@ class AntigravityAdapterTests(unittest.TestCase):
         self.assertEqual(self.metric("knowledge_injected"), injected)
         self.assertLessEqual(len(second["injectSteps"][0]["ephemeralMessage"]), self.r.config["injection_max_chars"])
 
+    def test_ephemeral_repeat_keeps_evidence_and_constraints_without_match_labels(self):
+        item = self.publish()
+
+        def shown(i):
+            result = self.invocation(i, i * 2, lastUserInput="compiler error")
+            text = result["injectSteps"][0]["ephemeralMessage"]
+            return next(json.loads(line) for line in text.splitlines()
+                        if line.startswith('{"') and item["knowledge_id"] in line)
+
+        first, repeat = shown(0), shown(1)
+        self.assertTrue(first.pop("matched_terms"))
+        self.assertEqual(first, repeat)
+        self.assertEqual(repeat["limitations"], "Reported only")
+        self.assertEqual(repeat["validation_level"], "reported")
+
     def test_same_invocation_replay_is_durable_and_does_not_repeat_retrieval(self):
         first = self.invocation()
         searches = self.metric("search_queries")

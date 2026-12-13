@@ -94,6 +94,26 @@ class ContextQueryAvailabilityTests(unittest.TestCase):
         self.assertEqual(search.call_args.args[1], "orbitguard constraints")
         self.assertIn("task=", text)
 
+    def test_missing_input_cannot_displace_newer_topic_with_old_active_goal(self):
+        r, p, c, handle = self.runtime()
+        r.task_update(p, c, "legacy build settings")
+        self.context(r, p, c, handle, "orbitguard constraints")
+        with patch.object(r, "search", side_effect=AssertionError("unexpected fallback")):
+            missing = self.context(r, p, c, handle, _query_available=False)
+            self.assertIn("task=", missing)
+        self.assertEqual(r.db.execute("SELECT last_query FROM contexts WHERE project=? AND conversation=?",
+                                     (p, c)).fetchone()[0], "orbitguard constraints")
+        with patch.object(r, "search", wraps=r.search) as search:
+            self.context(r, p, c, handle, "继续", compact=True)
+            self.assertEqual(search.call_args.args[1], "orbitguard constraints")
+        # A new contract clears the saved focus, so its explicit goal is usable.
+        task = r.task(p, c)
+        r.task_update(p, c, "next release", new_task=True, expected_task_id=task["id"],
+                      expected_write_version=task["write_version"])
+        with patch.object(r, "search", wraps=r.search) as search:
+            self.context(r, p, c, handle, _query_available=False)
+            self.assertEqual(search.call_args.args[1], "next release")
+
     def test_missing_query_preserves_task_and_execution_notices_without_topic(self):
         r, p, c, handle = self.runtime()
         r.config["enforce_task_policy"] = True

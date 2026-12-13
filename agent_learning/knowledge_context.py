@@ -10,6 +10,12 @@ import time
 
 from .continuation import is_continuation_query as _continuation_query
 
+
+# A cleared topic differs from a fresh task with no prompt. This sentinel
+# shares the lifetime and optimistic checks of the existing retrieval cache.
+_DISMISSED = "dismissed"
+
+
 class KnowledgeContextMixin:
     def _context_state(self, project, conversation, agent_id=None):
         if agent_id:
@@ -263,7 +269,9 @@ class KnowledgeContextMixin:
             raise ContractError("context query availability must be boolean")
         if _outcome is not None and not isinstance(_outcome, dict):
             raise ContractError("context outcome must be a dictionary")
-        from .knowledge_index import normalized_query_plan, solution_scope, _MAX_QUERY_CHARS
+        from .knowledge_index import normalized_query_plan, _MAX_QUERY_CHARS
+        from .solution_scope import (ambiguous_solution_ids, conflicting_recipe,
+                                     optional_edition_conflicts, scope_conflict)
         from .automatic_relevance import automatic_query_focus
         from .knowledge_output import _summary, _shrink_summary, automatic_source_usable, reference_status
         from .work_memory import _prompt_text
@@ -308,13 +316,16 @@ class KnowledgeContextMixin:
                 from .dsh import pending_orphan_fault
                 orphan_fault = pending_orphan_fault(self, project, conversation, epoch)
         original_query = clean(query).strip()
-        query = automatic_query_focus(_prompt_text(original_query)).strip()
+        prompt = _prompt_text(original_query)
+        query = automatic_query_focus(prompt).strip()
         wrapper_only = bool(original_query and not query)
         if not _query_available and original_query:
             raise ContractError("unavailable context query must be empty")
         # Missing or partial native input cannot assert that the user meant
         # "continue". Keep real faults, task boundaries and notices independent.
         continuation = _query_available and not wrapper_only and _continuation_query(query)
+        dismissed = bool(prompt.strip() and not query) or (
+            initial["retrieval_signature"] == _DISMISSED and (not query or continuation))
         if _query_available and not (tool_only or continuation or compact or fault_since is not None):
             # 新主题优先。宿主验证仍是同一个用户步骤时，可优先补查该步骤内的故障。
             fault = None
@@ -326,18 +337,28 @@ class KnowledgeContextMixin:
             # 恢复当前讨论焦点；旧故障继续排队到工具前置，不能抢占当前
             # 查询后再通过历史展示 ID 补回一批未经相关度核对的旧卡。
             fault = None
-        if (not wrapper_only and not effective and task and not _continuation_query(task["goal"])
-                and (_query_available or task.get("status") == "active")):
-            effective = automatic_query_focus(task["goal"])
+        if not (wrapper_only or dismissed or effective) and task and not _continuation_query(task["goal"]):
+            goal = automatic_query_focus(task["goal"]).strip()
+            # A missing native step is not a topic switch. A new contract clears
+            # last_query, but an older active goal must not displace a newer prompt.
+            if _query_available or (task.get("status") == "active"
+                    and (_continuation_query(last_query) or goal == last_query)):
+                effective = goal
         # An explicit action without a business focus cannot select unrelated
         # recent history through the blank-query fallback. Empty startup events
         # retain their existing recovery path; source/file notices stay separate.
-        focus_missing = wrapper_only or (bool(query) and continuation and not effective)
+        focus_missing = wrapper_only or dismissed or (bool(query) and continuation and not effective)
         # 续聊、恢复或工具前置承接报错；父任务执行轮次变化不丢同合同的经验。
         queued_fault = fault or orphan_fault
         retrieval = queued_fault["query"] if queued_fault else effective
         effective_plan = normalized_query_plan(effective)
         retrieval_plan = effective_plan if retrieval == effective else normalized_query_plan(retrieval)
+        active_scope = effective_plan["named_query"]
+        if (queued_fault and not dismissed and not effective_plan["exact_anchors"]
+                and not any(active_scope[k] for k in ("names", "editions", "symptoms"))):
+            # A generic task goal supplies no competing identity. Keep the
+            # explicit failure's subject, still checking all user constraints.
+            active_scope = retrieval_plan["named_query"]
         filters = self._retrieval_filters(task)
         from .knowledge_applicability import project_environment, automatic_applicability, automatic_version_usable
         environment = project_environment(workspace)
@@ -554,7 +575,7 @@ class KnowledgeContextMixin:
                     continue
                 # Cached fault matches describe the failed tool, not necessarily
                 # the subject or edition specified by the current user.
-                if solution_scope(item, effective_plan["named_query"]) in ("subject_mismatch", "edition_mismatch"):
+                if scope_conflict(item, active_scope):
                     continue
                 if any(not automatic_version_usable(automatic_applicability(item, environment, query=value))
                        for value in dict.fromkeys((effective, retrieval))):
@@ -589,10 +610,17 @@ class KnowledgeContextMixin:
             # search index. Revalidate cached results and rank once before fitting
             # cards and recording any display or fault receipts.
             prepared.sort(key=lambda entry: entry[3] is not None)
+            # Retain the competing revisions for the next relevance check.
+            # Only the filtered subset below is eligible for delivery receipts.
+            recalled = [entry[0] for entry in prepared]
+            current_solutions = [item for item, _, _, recheck in prepared if not recheck]
             # Resolve weak matches before exposure dedup. A repeat must not
             # silently pick another table just because the best card was seen.
             if len(prepared) > 1:
-                prepared = [entry for entry in prepared if not entry[0]["match"].get("symptom_fallback")]
+                ambiguous = ambiguous_solution_ids(recalled, active_scope)
+                prepared = [entry for entry in prepared if entry[0]["knowledge_id"] not in ambiguous]
+                if len(prepared) > 1:
+                    prepared = [entry for entry in prepared if not entry[0]["match"].get("symptom_fallback")]
             items = [entry[0] for entry in prepared]
             for item, observation, file_state, recheck in prepared:
                 identity = f"{item['knowledge_id']}@{item['revision']}"
@@ -615,7 +643,11 @@ class KnowledgeContextMixin:
                 if item.get("metadata"):
                     card["metadata"] = {k: clip(v, 60) for k, v in item["metadata"].items()}
                 if item.get("match"):
-                    card["matched_terms"] = item["match"]["matched_terms"][:6]
+                    # Ephemeral context must stand alone. Only omit the search
+                    # explanation on a verified repeat, never the actual limits.
+                    if not (delivery == "ephemeral" and not should_search and not queued_fault
+                            and signature == previous_signature and identity in prior and not recheck):
+                        card["matched_terms"] = item["match"]["matched_terms"][:6]
                     if item["match"].get("method") in {"semantic", "hybrid"}:
                         card["retrieval_method"] = item["match"]["method"]
                         card["semantic_score"] = item["match"].get("semantic_score")
@@ -687,6 +719,7 @@ class KnowledgeContextMixin:
             optional_budget = min(max(0, remaining()), work_settings.get("max_context_chars", 600))
             from .work_notice_delivery import pending_source_risk
             validated, notices = [], None
+            withheld = set()
             if work_items:
                 self.db.execute("SAVEPOINT optional_work_validation")
                 try:
@@ -698,6 +731,7 @@ class KnowledgeContextMixin:
                     validated = self.work_validate_items(project, work_items, workspace=workspace,
                         conclusion_max_chars=240, applicability_query=effective, _notice_gate=notices)
                     validated.sort(key=lambda item: not pending_source_risk(item))
+                    withheld = optional_edition_conflicts(current_solutions, validated, effective)
                 except ContractError:
                     self.db.execute("ROLLBACK TO optional_work_validation")
                     self.db.execute("RELEASE optional_work_validation")
@@ -725,6 +759,10 @@ class KnowledgeContextMixin:
                                           workspace=workspace, query=effective)
                         if not item:
                             continue
+                        if validated:
+                            withheld = optional_edition_conflicts(current_solutions, validated, effective, item)
+                            if ("candidate", item["candidate_id"]) in withheld:
+                                continue
                         note = card(item, max_chars=min(400, optional_budget, max(0, remaining())))
                         if note is None:
                             continue
@@ -782,6 +820,10 @@ class KnowledgeContextMixin:
                             continue
                         handoff = work_item.get("reference_role") == "task_handoff"
                         file_recheck = _work_file_risk(work_item)
+                        if (not (source_risk or changed_work or file_recheck or handoff)
+                                and (("work", work_item["memory_id"]) in withheld or current_solutions
+                                     and conflicting_recipe(work_item, current_solutions, effective))):
+                            continue
                         card = {"memory_id": work_item["memory_id"], "revision": work_item["revision"],
                                 "title": clip(work_item.get("title", ""), 50),
                                 "summary": clip(work_item.get("summary", ""), 160 if handoff else 80),
@@ -1014,8 +1056,12 @@ class KnowledgeContextMixin:
                 self._metric(project, "knowledge_injected", len(new_delivered))
             if delivered and delivery == "ephemeral":
                 self._metric(project, "ephemeral_cards_delivered", len(delivered))
-            if should_search and (not tool_only or fault):
-                refs = [{"knowledge_id": i["knowledge_id"], "revision": i["revision"], "match": i.get("match", {})} for i in items[:10]]
+            if dismissed:
+                if not tool_only and initial["retrieval_signature"] != _DISMISSED:
+                    self.db.execute(f"UPDATE {table} SET retrieval_signature=?,retrieval_refs='[]' WHERE {where}",
+                                    (_DISMISSED, *key))
+            elif should_search and (not tool_only or fault):
+                refs = [{"knowledge_id": i["knowledge_id"], "revision": i["revision"], "match": i.get("match", {})} for i in recalled[:10]]
                 saved_signature = signature
                 if retryable:
                     # 最短五秒、最长一分钟；提醒链在冷却期间仍独立运行。

@@ -1,0 +1,345 @@
+"""Automatic delivery respects the requested subject across evidence channels."""
+import unittest
+from unittest.mock import patch
+
+from agent_learning import candidate_references, knowledge_index
+from tests import test_context_dedup as fixtures
+
+
+class SolutionDeliveryTests(unittest.TestCase):
+    setUp = fixtures.ContextDedupTests.setUp
+    source = fixtures.ContextDedupTests.source
+    context = fixtures.ContextDedupTests.context
+    CONTENT = "offline evidence"
+
+    def solution(self, title, scope, *, pending=False, content=None):
+        content = content or f"{title}，请在{scope}中按格式 K9 解析并读取数据。"
+        src = self.source(content, capture=False, observed=not pending)
+        refs = [src["event"]["id"]]
+        problem = self.r.feedback(self.p, src["conversation"], title, category="operation", event_refs=refs)
+        candidate = self.r.submit_candidate(self.p, problem_id=problem["id"], problem_revision=problem["revision"],
+            title=title, content=content, applicability=scope, limitations="仅限指定业务和版次。",
+            category="operation", knowledge_kind="solution", validation_level="reported" if pending else "tool_success",
+            evidence_refs=refs)
+        if pending:
+            return candidate["candidate_id"]
+        return self.r.publish(self.p, candidate["candidate_id"])["knowledge_id"]
+
+    def shown(self, query, *, compact=True):
+        return [c["knowledge_id"] for c in fixtures.ContextDedupTests.formal_cards(self.context(query, compact=compact))]
+
+    def test_only_selected_product_including_negative_numeric_identifier(self):
+        want = self.solution("maple 日报读取列数异常", "maple 日报 第二版")
+        self.solution("shore7 日报读取列数异常", "shore7 日报 第二版")
+        for q in ("排除 shore7，只查 maple 日报读取列数异常", "不是 shore7，排查 maple 日报读取列数异常",
+                  "修复 maple 日报读取列数异常，排除 shore7"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [want])
+        for q in ("maple 日报读取列数异常已解决。仅更新菜单", "忽略 maple 日报读取列数异常，修复页脚",
+                  "不用检查 maple 日报读取列数异常，改界面颜色", "不是 maple 日报读取列数异常，而是接口权限"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        self.assertTrue(self.r.search(self.p, "shore7 日报读取列数异常")["items"])
+
+    def test_requested_edition_excludes_disclaimed_one_and_ambiguous_conflicts(self):
+        first = self.solution("larch 日报读取列数异常", "larch 日报 第二版")
+        self.solution("larch 日报读取列数异常", "larch 日报 第十二版")
+        for q in ("larch 日报读取列数异常，只查第二版，不使用第十二版", "larch 日报读取列数异常 版本 2",
+                  "larch v2 日报读取列数异常", "larch 日报读取列数异常，不使用第十二版，只看第2版"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [first])
+        for q in ("larch 日报读取列数异常", "larch 日报读取列数异常 版本 6", "larch v7 日报读取列数异常",
+                  "larch 第2版与第12版日报读取列数异常", "larch v2.1 日报读取列数异常",
+                  "larch 日报读取列数异常，只查第二版，不使用第2版"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        self.assertEqual(len(self.r.search(self.p, "larch 日报读取列数异常")["items"]), 2)
+
+    def test_edition_in_an_unrelated_closed_problem_does_not_erase_active_topic(self):
+        self.solution("frost 导入列数异常", "frost 导入 第三版")
+        current = self.solution("fern 下载超时", "fern 下载 第二版")
+        self.assertEqual(self.shown("frost 第三版 导入列数异常已解决，请查 fern 下载超时"), [current])
+
+    def test_explicitly_rejected_edition_is_not_a_positive_anchor(self):
+        title = "willow 任务同步超时"
+        current = self.solution(title, "willow 任务同步 第四版")
+        for clause in ("非第四版", "不查第4版", "不要用 v4", "v4 不适用", "不用第四版", "不考虑版本：4"):
+            with self.subTest(clause=clause):
+                self.assertEqual(self.shown(title + "，" + clause), [])
+                self.assertEqual(self.shown(title + "，" + clause + "，只看第四版"), [])
+        for clause in ("第5版不适用，只查第四版", "不是第五版，v4", "第四版是否适用？"):
+            with self.subTest(clause=clause):
+                self.assertEqual(self.shown(title + "，" + clause), [current])
+
+    def test_negation_bound_to_a_version_does_not_depend_on_a_clause_split(self):
+        title = "meadow19 调拨申请超时"
+        item = self.solution(title, "适用范围：meadow19 调拨申请，第四版")
+        for suffix in ("，但不使用第4版", " 不采用 v4 的配置", " 不要用版本 4 的参数",
+                       " 目前排除第四版", " 当前版本 4 不适用。", "，此次不用第4版"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.shown(title + suffix), [])
+        for q in ("meadow19 第4版的调拨申请请求一直卡着不返回，怎么查？",
+                  "meadow19 第4版调拨申请超时，不要用管理员账户", title + "，第四版不支持导出怎么办？"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [item])
+        self.assertIn(item, [row["knowledge_id"] for row in self.r.search(self.p, title + "，但不使用第4版")["items"]])
+
+    def test_inverse_action_cannot_use_the_only_indexed_forward_solution(self):
+        for action, inverse in (("订阅", "取消订阅"), ("绑定", "解除绑定"), ("登录", "退出登录")):
+            item = self.solution(f"pearl {action}超时", f"pearl {action}流程")
+            for symptom in ("超时", "一直转圈"):
+                with self.subTest(inverse=inverse, symptom=symptom):
+                    self.assertEqual(self.shown(f"pearl {inverse}{symptom}"), [])
+                    self.assertEqual(self.shown(f"pearl {action}{symptom}"), [item])
+        self.assertEqual(self.shown("pearl 退出登录后，重新登录超时"), [item])
+
+    def test_english_action_boundary_and_manual_lookup(self):
+        item = self.solution("clover install timeout", "only for clover install")
+        self.assertEqual(self.shown("clover install timeout"), [item])
+        for q in ("clover uninstall timeout", "clover startup timeout", "ignore clover install timeout"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        self.assertTrue(self.r.search(self.p, "clover install timeout")["items"])
+
+    def test_mixed_language_titles_cannot_substitute_a_different_product(self):
+        title = "spruce Webhook 重复处理订单"
+        item = self.solution(title, "spruce 支付系统回调", content="按事件编号确认回执，不重复处理。")
+        self.assertEqual(self.shown(title), [item])
+        self.assertEqual(self.shown("其他项目 willow Webhook 重复处理订单"), [])
+        self.assertTrue(self.r.search(self.p, "其他项目 willow Webhook 重复处理订单")["items"])
+
+    def test_shared_environment_is_not_an_independent_problem_phrase(self):
+        item = self.solution("luna 本地端口同步", "luna 桌面测试服务", content="测试时使用启动回执刷新端口。")
+        self.assertEqual(self.shown("luna 测试服务如何更换字体？"), [])
+        self.assertEqual(self.shown("luna 测试服务如何通过启动回执刷新端口？"), [item])
+        self.assertEqual(self.shown("luna 测试服务的端口是哪次启动决定的？"), [item])
+
+    def test_explicit_presentation_changes_do_not_retrieve_the_business_procedure(self):
+        self.solution("bay 订单结算延迟", "bay 订单结算服务", content="按订单编号核对提交时刻和入账时间。")
+        for q in ("bay 订单结算按钮移到右侧", "bay 订单结算调整配色", "bay 如何按订单编号排序"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        ui = self.solution("bay 订单结算按钮布局", "bay 订单结算界面", content="调整按钮位置时确保小窗口仍可见。")
+        self.assertEqual(self.shown("bay 订单结算按钮移到右侧"), [ui])
+
+    def test_reordered_issue_requires_positive_independent_terms_and_strong_evidence(self):
+        from agent_learning.solution_scope import named_query, reordered_issue
+        body = {"title": "zephyr 订阅通知单", "applicability": "zephyr 消息服务", "validation_level": "tool_success"}
+        q = named_query("zephyr 通知单的订阅失效，如何排查？")
+        self.assertTrue(reordered_issue(body, q, ["通知", "订阅"]))
+        self.assertFalse(reordered_issue(body, q, ["通知", "知单"]))
+        self.assertFalse(reordered_issue(dict(body, validation_level="reported"), q, ["通知", "订阅"]))
+        self.assertFalse(reordered_issue(body, named_query("zephyr 通知单取消订阅失败"), ["通知", "订阅"]))
+
+    def test_reordered_issue_must_have_a_unique_verified_solution(self):
+        title = "zephyr 服务端口与回调绑定"
+        item = self.solution(title, "zephyr 调试服务", content="启动时用当前监听地址生成目标链接。")
+        question = "zephyr 重启后回调还走旧的端口，应该怎么办？"
+        self.assertEqual(self.shown(question), [item])
+        for q in ("zephyr 回调和端口两个标签调换位置", "zephyr 为什么要显示端口和回调？",
+                  "zephyr 端口的显示位置失效了怎么办", question + " E_NEW_PATH"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        self.solution("zephyr 回调使用错误端口", "zephyr 调试服务", content="结合服务日志确认是否已经生效。")
+        self.assertEqual(self.shown(question), [])
+
+    def test_same_fault_different_object_never_backfills_at_any_budget(self):
+        want = self.solution("kepler 结算表列数异常", "kepler 结算表专用")
+        for table in ("活动表", "订单表", "报名表", "学生表"):
+            self.solution("kepler " + table + "列数异常", f"kepler {table}专用")
+        for size in (800, 2400):
+            self.r.config["injection_max_chars"] = size
+            q = "kepler 结算表列数异常"
+            self.assertEqual(self.shown(q), [want])
+            self.assertEqual(self.shown(q, compact=False), [])
+            self.assertEqual(self.shown("继续", compact=False), [])
+            self.assertEqual(self.shown("kepler 导入结算表后只有一列"), [want])
+        for q in ("kepler 奖金表列数异常", "kepler 表列数异常", "kepler 导入时只有一列", "kepler 客户表导入后只有一列"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+
+    def test_symptoms_require_matching_action_and_no_other_declared_domain(self):
+        table = self.solution("mint 日报读取列数异常", "mint 日报 第二版")
+        playback = self.solution("mint 播放编码异常", "mint 播放专用")
+        self.solution("mint 同步解码失败", "mint 同步专用")
+        self.solution("mint 刷新超时", "mint 刷新专用")
+        for q in ("mint 导入客户通讯录时只有一列，和日报无关", "mint 解析考勤清单后只剩一列",
+                  "mint 下载时解码失败", "mint 注册超时", "mint 上传后一直转圈"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        self.assertEqual(self.shown("mint 读取 CSV 之后只有一列"), [table])
+        self.assertEqual(self.shown("mint 播放的时候解码失败"), [playback])
+        self.assertEqual(self.shown("mint 播放时汉字变成一串问号"), [playback])
+
+    def test_distinctive_scope_formatting_and_chinese_names(self):
+        for one, two, fmt, scope in (("am", "bm", "{} 报表导出超时", "{} 报表导出"),
+                ("灰鹭", "新灰鹭", "{} 报表导出超时", "{} 报表导出"),
+                ("白杨", "白杨升级", "{} 报表导出超时", "适用范围：{} 报表导出"),
+                ("sun", "sky", "[{}] 报表导出超时", "适用范围：{} 报表导出"),
+                ("plain", "extra", "【{}】报表导出超时", "环境 {} 报表导出"),
+                ("aqua", "stone", "{}：报表导出超时", "仅适用于{}：报表导出"),
+                ("南港", "北港", "{}报表导出超时", "仅用于{}报表导出"),
+                ("blue", "green", "{} report export timeout", "only for {} report exports")):
+            with self.subTest(one=one):
+                item = self.solution(fmt.format(one), scope.format(one))
+                self.assertEqual(self.shown(fmt.format(one)), [item])
+                self.assertEqual(self.shown(fmt.format(two)), [])
+
+    def test_solution_for_closed_issue_stays_out_of_active_topic(self):
+        title = "raven 调拨单导入列数异常"
+        item = self.solution(title, "raven 调拨单导入 第三版")
+        for q in (title + "已修复，只改样式", title + "，已经解决了。处理用户权限",
+                  title + "已恢复。只调整按钮", title + "已经解决了！核对文案", "不再处理 " + title,
+                  "这次不用处理 " + title + "，调字体", "请跳过 " + title):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        for q in (title + "还没解决", title + "是否已解决？", "不要忽略 " + title, title + "已解决但又复现",
+                  "请排除 " + title + "的故障"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [item])
+
+    def test_dismissal_beats_old_task_goal_until_explicit_reopen(self):
+        title = "robin 调拨单导入列数异常"
+        item = self.solution(title, "robin 调拨单导入 第三版")
+        for delivery in ("ephemeral", "persistent"):
+            for dismissed in ("忽略 " + title, title + " 已解决。", title + "，不使用第三版"):
+                with self.subTest(delivery=delivery, dismissed=dismissed):
+                    self.r.task_update(self.p, self.conversation, title, new_task=True)
+                    self.assertNotIn(item, self.context(dismissed, delivery=delivery))
+                    self.assertNotIn(item, self.context("", _query_available=False, delivery=delivery))
+                    self.assertNotIn(item, self.context("继续", delivery=delivery))
+                    self.assertNotIn(item, self.context("继续", compact=True, delivery=delivery))
+                    self.assertIn(item, self.context(title, delivery=delivery))
+
+    def test_exclusion_never_removes_a_technical_gate_or_activates_disclaimed_object(self):
+        item = self.solution("plum 人员表列数异常", "plum 人员表专用")
+        for q in ("plum 人员表列数异常，排除 E715", "plum 人员表列数异常，忽略 lib/other.json",
+                  "plum 人员表列数异常，忽略 E_OTHER", "plum 考勤表列数异常，人员表无关",
+                  "plum 导入薪资表后只有一列，跟人员表没有关系"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        self.assertEqual(self.shown("plum 人员表列数异常，和考勤表无关"), [item])
+
+    def test_named_entities_can_share_a_suffix_without_sharing_a_recipe(self):
+        self.solution("orchid 员工表列数异常", "orchid 员工表专用")
+        want = self.solution("orchid 在职员工表列数异常", "orchid 在职员工表专用")
+        self.assertEqual(self.shown("orchid 在职员工表列数异常"), [want])
+        self.assertEqual(self.shown("orchid 导入在职员工表后只有一列"), [want])
+        self.solution("orchid 订阅超时", "orchid 订阅专用")
+        other = self.solution("orchid 取消订阅超时", "orchid 取消订阅专用")
+        self.assertEqual(self.shown("orchid 取消订阅等待时间过长"), [other])
+
+    def test_explicit_object_before_import_and_numeric_subject_version(self):
+        good = self.solution("hazel8 凭证导入列数异常", "hazel8 凭证导入 第四版")
+        for q in ("hazel8 凭证导入列数异常 V4", "hazel8 第四版的凭证读入之后全挤到一列了"):
+            self.assertEqual(self.shown(q), [good])
+        for q in ("hazel8 人事资料导入列数异常", "hazel8 导入费用清册后只有一列",
+                  "hazel8 V4 凭证导入列数异常 E_EVENT_71", "hazel8 V5 凭证导入列数异常"):
+            self.assertEqual(self.shown(q), [])
+
+    def test_pending_and_work_clues_never_bypass_subject_or_edition(self):
+        title = "oak 日报读取列数异常"
+        candidate = self.solution(title, "oak 日报 第二版", pending=True)
+        candidate_references.configure(self.r, self.p, True, 0)
+        self.assertTrue(candidate_references.assess(self.r, self.p, candidate)["eligible"])
+        memory = self.source(title + "只适用于 oak 第二版。请按格式 K7 读取数据。")["memory"]["memory_id"]
+        for query in ("fir 日报读取列数异常", "oak 日报读取列数异常 第五版", "oak 日报读取列数异常已解决。检查配色"):
+            with self.subTest(query=query):
+                text = self.context(query, compact=True)
+                self.assertNotIn(candidate, text)
+                self.assertNotIn(memory, text)
+                self.assertNotIn("K7", text)
+        self.assertIn(candidate, self.context("oak 第二版 日报读取列数异常", compact=True))
+        self.assertIn(memory, [v["memory_id"] for v in self.r.work_search(self.p, title)["items"]])
+
+    def test_fresh_verified_solution_does_not_pick_up_a_conflicting_history_value(self):
+        title = "atlas 日报读取列数异常"
+        self.source(title + "只适用于 atlas 第二版。先按格式 K7 解析。")
+        self.solution(title, "atlas 日报 第五版")
+        output = self.context("atlas 第五版 日报读取列数异常")
+        self.assertIn("K9", output)
+        self.assertNotIn("K7", output)
+        self.assertIn("K7", self.context("查询之前 atlas 第二版 日报读取列数异常的工作记录", compact=True))
+
+    def test_conflicting_same_scope_recipe_is_not_a_followup_hint(self):
+        title = "plain 日报读取列数异常"
+        history = self.source(title + "只适用于 plain 第二版。按格式 K7 解析结果。")["memory"]["memory_id"]
+        self.solution(title, "plain 日报 第二版")
+        q = "plain 第二版 日报读取列数异常"
+        for question, restore in ((q, False), (q, False), ("继续", False), (q, True)):
+            output = self.context(question, compact=restore)
+            self.assertNotIn("K7", output)
+            self.assertNotIn(history, output)
+            if restore:
+                self.assertIn("K9", output)
+        self.assertIn("K7", self.context("查询之前 " + q + " 的工作记录", compact=True))
+        self.assertNotIn("K7", self.context("不要查历史记录，只处理 " + q, compact=True))
+
+    def test_same_scope_additional_information_is_not_a_parameter_conflict(self):
+        title = "plain 日报读取列数异常"
+        self.source(title + "只适用于 plain 第二版。按格式 K9 解析，并核对流水 G5。")
+        self.solution(title, "plain 日报 第二版")
+        self.assertIn("G5", self.context("plain 第二版 日报读取列数异常", compact=True))
+
+    def test_ambiguous_formal_editions_do_not_refill_from_work_after_repeat(self):
+        title = "tundra 日报读取列数异常"
+        second = self.solution(title, "tundra 日报 第二版")
+        third = self.solution(title, "tundra 日报 第三版")
+        history = self.source(title + "只适用于 tundra 第四版。使用格式 K4 复核。")["memory"]["memory_id"]
+        for q, restore in ((title, False), ("继续", False), (title, True)):
+            text = self.context(q, compact=restore)
+            self.assertFalse(any(key in text for key in (second, third, history)))
+        self.assertEqual(self.shown(title + " 第二版"), [second])
+        self.assertIn(history, self.context(title + " 第四版", compact=True))
+        self.assertIn(history, self.context("请查过去的工作记录 " + title, compact=True))
+
+    def test_disagreeing_work_and_pending_editions_require_selection(self):
+        title = "aspen 调拨单读取列数异常"
+        candidate = self.solution(title, "aspen 调拨单 第二版", pending=True)
+        candidate_references.configure(self.r, self.p, True, 0)
+        three = self.source(title + "只适用于 aspen 第三版。使用格式 C3。")["memory"]["memory_id"]
+        for q in (title, "继续", title):
+            text = self.context(q)
+            self.assertNotIn(candidate, text)
+            self.assertNotIn(three, text)
+        self.assertIn(candidate, self.context(title + " 第2版", compact=True))
+        self.assertIn(three, self.context(title + " 第三版", compact=True))
+
+    def test_disagreeing_work_only_editions_are_still_searchable(self):
+        title = "mist 调拨单读取列数异常"
+        records = [self.source(title + f"只适用于 mist 第{i}版。按格式 Q{i} 处理。")["memory"]["memory_id"]
+                   for i in (3, 4)]
+        text = self.context(title)
+        self.assertFalse(any(key in text for key in records))
+        self.assertEqual({v["memory_id"] for v in self.r.work_search(self.p, title)["items"]}, set(records))
+        self.assertIn(records[0], self.context(title + " 版本 3", compact=True))
+
+    def test_scope_rejection_avoids_scoring_but_keeps_pagination_and_manual_recall(self):
+        target = self.solution("zebra 日报读取列数异常", "zebra 日报 第二版")
+        other = self.solution("orca 日报读取列数异常", "orca 日报 第二版")
+        records = {x["id"]:x for x in self.r.db.execute("SELECT * FROM knowledge")}
+        def pages(db, project, plan, filters=None, *, page=0, diagnostics=None):
+            diagnostics["page_may_have_more"] = page != 2
+            return [records[target if page == 2 else other]]
+        q = "zebra 日报读取列数异常"
+        with patch.object(knowledge_index, "lexical_rows", side_effect=pages) as calls, \
+             patch.object(knowledge_index, "_match_values", wraps=knowledge_index._match_values) as scoring:
+            reply = self.r.search(self.p, q, _automatic=True)
+            self.assertEqual(calls.call_count, 3)
+            self.assertEqual(scoring.call_count, 1)
+        self.assertEqual(reply["recall_diagnostics"]["examined"], 2)
+        self.assertEqual([x["knowledge_id"] for x in reply["items"]], [target])
+        self.assertIn(other, [x["knowledge_id"] for x in self.r.search(self.p, q)["items"]])
+
+    def test_concrete_queued_failure_keeps_its_subject_under_a_generic_goal(self):
+        title = "copper 流水读取列数异常"
+        key = self.solution(title, "copper 流水 第二版")
+        for goal, expected in (("排查导入故障", True), ("继续", True), (title, True),
+                               ("raven 流水读取列数异常", False), ("copper 第三版 流水读取列数异常", False),
+                               ("copper 上传超时", False)):
+            with self.subTest(goal=goal):
+                task = self.r.task_update(self.p, self.conversation, goal, new_task=True)
+                with self.r.transaction():
+                    self.r._queue_fault(self.p, self.conversation, None, task, self.r.session_epoch(),
+                                        {"tool_name": "bash", "tool_response": title})
+                self.assertEqual(key in self.context("", _query_available=False), expected)

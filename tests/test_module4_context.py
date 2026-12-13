@@ -241,14 +241,24 @@ class Module4ContextTests(unittest.TestCase):
         self.assertNotIn("content_summary", card)
         self.assertLessEqual(len(text), self.r.config["injection_max_chars"])
 
-    def test_automatic_retrieval_refills_after_five_conflicted_matches(self):
-        for index in range(5):
+    def conflicted_then_valid(self, count):
+        for index in range(count):
             title = f"compiler recovery bad{index}"
-            # Match the useful record's topic density; strong title matches
-            # deliberately fill the manual page before source-health refill.
             self.publish(title, content="compiler recovery", success=True)
             self.hook("PostToolUse", tool_use_id=title, tool_name="Bash", tool_response={"exit_code": 1})
-        valid = self.publish("diagnosis", content="compiler recovery")
+        return self.publish("diagnosis", content="compiler recovery")
+
+    def test_manual_retrieval_promotes_healthy_match_within_recheck_lookahead(self):
+        valid = self.conflicted_then_valid(5)
+        page = self.r.search(self.p, "compiler recovery")["items"]
+        self.assertEqual(page[0]["knowledge_id"], valid["knowledge_id"])
+        self.assertEqual([x["source_health"] for x in page], ["valid"] + ["conflicted"] * 4)
+
+    def test_automatic_retrieval_refills_after_five_conflicted_matches(self):
+        from agent_learning.knowledge_index import _RECHECK_LOOKAHEAD
+        # The manual page can look past five recheck-only results. Place the
+        # healthy record just beyond that bound to exercise automatic refill.
+        valid = self.conflicted_then_valid(5 + _RECHECK_LOOKAHEAD)
         default = self.r.search(self.p, "compiler recovery")["items"]
         self.assertEqual(len(default), 5)
         self.assertTrue(all(item["source_health"] == "conflicted" for item in default))

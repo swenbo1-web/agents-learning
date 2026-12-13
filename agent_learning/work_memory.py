@@ -511,10 +511,16 @@ def _request_has_context(text):
     return False
 
 
-def _work_version_applicable(body, query, workspace):
+def _work_version_applicable(body, query, workspace, *, handoff=False):
     """Version conditions use complete original summaries, never short previews."""
     if not query:
         return True
+    if not handoff:
+        from .knowledge_index import _named_query
+        from .solution_scope import scope_conflict, work_declaration
+        declared = work_declaration(body)
+        if declared and scope_conflict(declared, _named_query(query)):
+            return False
     from .knowledge_applicability import automatic_applicability, automatic_version_usable, project_environment
     coverage = body.get("coverage", {})
     comparison = {"title": body.get("title", ""), "content": body.get("summary", ""), "category": "project",
@@ -1213,6 +1219,7 @@ class WorkMemoryMixin:
             clauses.append("m.event_id IS NOT ? AND COALESCE(json_extract(m.body,'$.public_message_id'),'')!=?")
             params.extend((exclude_event_id, exclude_event_id))
         joins = ""
+        plan = normalized_query_plan(query)
         if file_path is not None:
             if workspace is None:
                 raise ContractError("file search requires a workspace")
@@ -1223,7 +1230,7 @@ class WorkMemoryMixin:
             clauses.append("EXISTS(SELECT 1 FROM work_memory_sources s JOIN work_file_links l ON l.project=s.project AND l.event_id=s.event_id WHERE s.project=m.project AND s.memory_id=m.id AND l.checkout_key=? AND l.path_key=?)")
             params.extend((target["checkout_key"], target["path_key"]))
         elif query.strip():
-            selected = normalized_query_plan(query)["recall_terms"]
+            selected = plan["recall_terms"]
             if not selected:
                 return []
             joins = " JOIN work_memory_fts f ON f.project=m.project AND f.id=m.id "
@@ -1242,7 +1249,6 @@ class WorkMemoryMixin:
         select = "SELECT m.* FROM work_memories m" + joins + " WHERE " + " AND ".join(clauses)
         pool_limit = min(100 if automatic else 200, limit * 10)
         rows = self.db.execute(select + ordering + " LIMIT ?", (*params, pool_limit)).fetchall()
-        plan = normalized_query_plan(query)
         history_topic = _request_history_topic(query) if automatic and not handoff else None
         if history_topic is not None:
             topic_plan = normalized_query_plan(history_topic)
@@ -1286,6 +1292,7 @@ class WorkMemoryMixin:
         request_anchors = set(plan["exact_anchors"]) if query_gate and history_topic is None else set()
         if query_gate:
             from .knowledge_index import _match_info
+            from .solution_scope import scope_conflict, work_declaration
             if not plan["automatic_safe"]:
                 return []
             weights = {word: 2 if re.fullmatch(r"[\u3400-\u9fff]+", word) and len(word) > 1 else 1
@@ -1301,6 +1308,9 @@ class WorkMemoryMixin:
                     and not _request_has_context(body.get("summary", ""))):
                 continue
             if query_gate:
+                declared = None if handoff else work_declaration(body)
+                if declared and scope_conflict(declared, plan["named_query"]):
+                    continue  # An inapplicable summary must not take the last recall slot.
                 if (request_anchors and body.get("type") == "user_request"
                         and _request_excludes_anchor(body.get("summary", ""), request_anchors)):
                     continue
@@ -1864,7 +1874,8 @@ class WorkMemoryMixin:
                     continue
                 handoff_scope = handoff_scopes.get(row["id"])
                 preview_query = None if handoff_scope else query
-                if not _work_version_applicable(body, applicability_query or preview_query, workspace):
+                if not _work_version_applicable(body, applicability_query or preview_query, workspace,
+                                                handoff=bool(handoff_scope)):
                     continue
                 item = prepared.get(row["id"])
                 if item is None:
@@ -2229,7 +2240,8 @@ class WorkMemoryMixin:
                 if _work_source_recheck(current) and not pending_source_risk(current):
                     continue
                 if (not current.get("source_changed") and not current.get("file_state_changed")
-                        and not _work_version_applicable(body, applicability_query or item.get("_preview_query"), workspace)):
+                        and not _work_version_applicable(body, applicability_query or item.get("_preview_query"),
+                                                         workspace, handoff=current.get("reference_role") == "task_handoff")):
                     continue
                 if _work_conclusion_upgrade_eligible(current, item.get("_preview_query"), conclusion_max_chars):
                     expanded = _work_conclusion_preview(body.get("summary", ""), item["_preview_query"],

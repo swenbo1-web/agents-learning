@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 
+from .solution_scope import active_solution_focus
+
 
 _EXCLUSION_SCAN_LIMIT = 65_536
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)")
@@ -59,7 +61,7 @@ def automatic_query_focus(query: str) -> str:
         return query
     query = _active_issue_focus(query)
     if not any(token in query for token in ("```", "~~~", ">")):
-        return query
+        return active_solution_focus(query)
     lines = query.splitlines(keepends=True)
     output = []
     pending = None

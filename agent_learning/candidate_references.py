@@ -548,9 +548,13 @@ def search(runtime, project, query, limit=1, context_handle=None, *, delivery=No
     filters = knowledge_filters(filters)
     if not policy(runtime, project)["enabled"] or not query.strip():
         return []
+    if delivery is not None:
+        from .automatic_relevance import automatic_query_focus
+        query = automatic_query_focus(query)
     if context_handle is not None:
         access = _access(runtime, project, context_handle)[0]
     from .knowledge_index import normalized_query_plan, _match_info, _positive_anchors_allowed, _RECHECK_LOOKAHEAD
+    from .solution_scope import scope_conflict
     plan = normalized_query_plan(query)
     selected = plan["terms"]
     if not selected or not plan["automatic_safe"]:
@@ -567,9 +571,12 @@ def search(runtime, project, query, limit=1, context_handle=None, *, delivery=No
         if any((body.get(key, "solution" if key == "knowledge_kind" else "") if key in {"category", "knowledge_kind"}
                 else body.get("metadata", {}).get(key)) != value for key, value in filters.items()):
             continue
-        info = _match_info(candidate[0], weights, denominator, plan["meaningful"], _anchors=plan["exact_anchors"],
+        if delivery is not None and scope_conflict(body, plan["named_query"]):
+            continue
+        # A matching symptom never promotes a pending proposal to a solution.
+        info = _match_info(body, weights, denominator, plan["meaningful"], _anchors=plan["exact_anchors"],
                            _intent=plan["automatic_intent"], _focus=plan["focused_settings"])
-        if not info["auto_eligible"] or not _positive_anchors_allowed(candidate[0], plan["exact_anchors"]):
+        if not info["auto_eligible"] or not _positive_anchors_allowed(body, plan["exact_anchors"]):
             continue
         ranked.append((row["candidate_id"], info))
     ranked.sort(key=lambda match: (-match[1]["score"], match[0]))
@@ -584,7 +591,8 @@ def search(runtime, project, query, limit=1, context_handle=None, *, delivery=No
         if evaluation.exhausted:
             break
         if item["eligible"]:
-            item = _environment_check(runtime, project, item, workspace, query=query, automatic=delivery is not None)
+            item = _environment_check(runtime, project, item, workspace, query=query, automatic=delivery is not None,
+                                      request=plan["named_query"])
             if not item:
                 continue
             origin = runtime.db.execute("SELECT conversation FROM problems WHERE project=? AND id=?", (project, item["problem_id"])).fetchone()
@@ -645,7 +653,7 @@ def _environment_blocked(state):
             for comparison in [compare_file_versions(item["recorded"], item["current"])])))
 
 
-def _environment_check(runtime, project, item, workspace, *, query="", automatic=False):
+def _environment_check(runtime, project, item, workspace, *, query="", automatic=False, request=None):
     from .knowledge_applicability import (project_environment, automatic_applicability, automatic_version_usable,
                                           _manifest_applicability)
     from .work_files import knowledge_file_observation, file_observation_state
@@ -658,6 +666,11 @@ def _environment_check(runtime, project, item, workspace, *, query="", automatic
         if row is None:
             return None
         comparison = json.loads(row["body"])
+        if automatic:
+            from .knowledge_index import _named_query
+            from .solution_scope import scope_conflict
+            if scope_conflict(comparison, request or _named_query(query)):
+                return None
         from .knowledge_output import reference_status
         if reference_status(comparison) == "historical_scope":
             item["reference_status"] = "historical_scope"

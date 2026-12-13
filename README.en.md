@@ -73,10 +73,10 @@ Stop stuffing thousands of words of raw logs into every prompt. Retrieval filter
 
 | Injection Guardrail | How It Works | Pain Point Eliminated |
 |---|---|---|
-| **Business-First Relevance** | Matches the actual engineering problem—never triggers just because two tasks called the same generic CLI tool; checks explicit version/environment rules | Stops polluting your prompt with unrelated bugs that happened to use `pytest` or `git` |
+| **Product and edition matching** | Checks the named product, operation and edition against the title and scope. Specify an edition to resolve conflicting versions, or request the history. | Helps keep a fix for one table out of another table’s import error |
 | **Conclusions Bound to Prerequisites** | Delivers the conclusion *together* with its conditions, limits, and corrections; falls back to a compact read index if budget is tight | Eliminates dangerous half-truths where a fix is shown without its required precondition |
 | **Strict 2,400-Character Budget** | Caps automatic context injection at 2,400 characters by default (configurable), delegating deep reads to on-demand MCP tools | Protects your context window from runaway memory bloat |
-| **Exposure Tracking & Compaction Recheck** | Deduplicates already-shown cards in persistent sessions; re-evaluates when revisions, sources, tasks, or compaction states change | Ends repetitive card spam while guaranteeing critical updates break through |
+| **Exposure tracking and compaction** | Rechecks revision and source after compaction. Antigravity can resend conditions and evidence for a fresh model input while omitting repeated match terms. | Keeps a dismissed issue from resurfacing on “continue” while allowing an explicit return to it |
 | **Evidence-Graded Risk Circuit Breakers** | Immediately halts automatic excerpts for disputed or invalidated entries; downgrades risky sources to labeled read indexes | Prevents obsolete or broken advice from being injected as marching orders |
 
 > 💡 **Zero Extra LLM Tax**: Every relevance filter, full-text query, budget trim, and deduplication check runs **locally in the runtime, with SQLite retrieval**—without another generative-model call for these default operations.
@@ -372,6 +372,8 @@ The host must be able to run `node` and mount its `sidecar_sdk` for the Sidecar.
 The UI bridge starts no model, scans no projects and opens no knowledge database on startup. It connects to a fixed project runtime only when the current workspace exactly matches a registered installation. Workspace, project identity and access checks enforce isolation; the installation directory alone does not. **Check connection** inspects installation, directories, versions and administrator budgets. A working UI pipe does not verify the current conversation's Hook/MCP connections; use `learning-debug` for those checks.
 
 For an existing bridge, use `install-ui "$learningUI" --installation "$learningPlugin" --upgrade` to add a project or refresh its fingerprint after a core update; multiple `--installation` arguments are supported. Add `--remove` to unregister without uninstalling the project core or deleting knowledge. Staging and old backups stay outside plugin discovery, under `config/agent-learning-ui-installations/`, avoiding duplicate loading. Unsupported IDE/CLI surfaces use the browser skills.
+
+If Windows locks the UI directory, the installer verifies a backup, replaces changed files and updates the manifest last. If a file is also locked, close the sidecar before retrying. If you see `UI rollback incomplete`, keep both the backup at the reported path and the current directory until you have compared them.
 
 <details>
 <summary>Using Antigravity CLI instead?</summary>
