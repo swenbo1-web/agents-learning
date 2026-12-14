@@ -1352,7 +1352,9 @@ python -B scripts/learning.py --workspace "D:\Projects\your-project" quality-rep
 - 多条文件操作记录遇到相同的文件不可用状态时，只在本次输出内合并提醒。检出位置、全部路径、状态和证据须一致，每张卡最多列出四个来源。只给实际展示的来源和路径登记回执，后续恢复与独立来源风险仍会提示。
 - `awaiting_stop` 单列当前和历史周期。Codex 跨对话派发可能缺少用户提示事件。只有能核对主代理同轮、同一次任务交付操作的前后回执、任务版本变化和完整 Stop 时，才会补充交付关联。复用旧子代理不会变更原派发归属，`session_context` 在父任务已变更时提示重新派发。
 
-**Codex 工具 Hook 报数据库繁忙时**，先区分报错阶段。`runtime_unavailable` 搭配 `handle_hook/database_busy` 表示插件无法确认事件保存和策略检查结果。请先核对宿主工具回执，避免重复执行有副作用的操作。`event_recorded` 搭配 `PreToolUse/context/database_busy` 表示事件已保存，本次上下文组装遇锁，执行保护开启时仍拦截。PreToolUse 和 PostToolUse 的主事件事务各自使用 3.5 秒的 SQLite 等待设置。插件不会重放工具或回调。
+**Codex Hook 报数据库繁忙时**，先看报错阶段。`runtime_unavailable` 搭配 `handle_hook/database_busy` 表示插件无法确认事件保存和策略检查结果。请先核对宿主工具回执，避免重复执行有副作用的操作。`event_recorded` 搭配 `SessionStart`、`UserPromptSubmit` 或 `PreToolUse` 的 `context/database_busy` 表示事件已保存，本次没有返回未核验的上下文。执行保护开启时，工具前置检查仍拦截。
+
+三端的常规实时 Hook 在同一次回调内共用约 4.5 秒的 SQLite 写锁等待窗口，事件登记和回执只使用剩余时间。无竞争时不会主动等待。中断回调不延长等待，DSH 补交采集回执的窗口为 0.7 秒。等待超限不会自动重跑工具。
 
 三端共用的工具事件入口在申请 SQLite 写锁前先对输入与结果做脱敏。同一次回调中的事件、工作历史和故障摘要复用这份结果，故障摘要先遮蔽标注的会话句柄再截短。会话归属、执行决定、操作冲突和证据写入仍在同一个事务内核对。其他进程长期占用写锁时，仍可能收到数据库繁忙提示。
 

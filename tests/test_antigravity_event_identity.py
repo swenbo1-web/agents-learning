@@ -348,8 +348,8 @@ class AntigravityEventIdentityTests(unittest.TestCase):
                 state["ready"] = True
             return result
         @contextmanager
-        def transaction():
-            with original_transaction():
+        def transaction(**kwargs):
+            with original_transaction(**kwargs):
                 yield
             if state["ready"] and not state["interleaved"]:
                 state["interleaved"] = True

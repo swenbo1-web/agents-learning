@@ -13,6 +13,7 @@ import time
 import uuid
 
 from .runtime import ContractError, digest, encode
+from .sqlite_policy import hook_writes
 
 
 EVENTS = {
@@ -562,6 +563,12 @@ class DshAdapter:
             or not isinstance(raw.get("dsh_bridge_instance"), str)
         ):
             raise ContractError("dsh_invalid_handshake_request")
+        # The bridge bounds terminal capture replay to 1.5 s, including
+        # Python startup. Never inherit a fresh live-event wait inside it.
+        with hook_writes(self.runtime, event, replay=raw.get("dsh_capture_replay") is True):
+            return self._handle(event, raw, handshake_only)
+
+    def _handle(self, event, raw, handshake_only):
         workspace = self._resolve_workspace(raw, event)
         if workspace is None:
             # 尚未绑定目录的空白会话不猜项目，安全返回空对象
@@ -573,7 +580,7 @@ class DshAdapter:
         r = self.runtime
         project = r.project(workspace)
         conversation = r.host_conversation(native_session)
-        with r.transaction():
+        with r.transaction(event_write=True):
             epoch = self._epoch()
             session_state = self._session_state(project, conversation)
             generation = session_state["generation"]
@@ -709,7 +716,7 @@ class DshAdapter:
                     "decision": "allow",
                     **result,
                 }
-        with r.transaction():
+        with r.transaction(event_write=True):
             self._assert_phase(project, conversation, epoch, generation)
             if trajectory is not None or capture_key is not None:
                 result = dict(result, **self._capture_observation(project, conversation, agent_id, epoch, generation))

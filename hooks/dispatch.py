@@ -171,6 +171,7 @@ def main(arguments: list[str] | None = None) -> int:
     stage = "open_runtime"
     try:
         from agent_learning.runtime import Runtime
+        from agent_learning.sqlite_policy import hook_writes
 
         # 持久目录由 Runtime 的 ALP_HOME/平台默认值统一决定。
         # PLUGIN_DATA 不参与选择，避免不同安装副本分裂记录。
@@ -182,19 +183,20 @@ def main(arguments: list[str] | None = None) -> int:
             os.environ.update(ALP_HOME=str(home), ALP_CONFIG=str(config))
         runtime = Runtime()
         try:
-            stage = "bind_project"
-            if "checkout" not in binding:
-                # 已验证的非 Git 子目录沿用安装根，但保留显式路径别名。
-                runtime.project(binding["workspace"])
-            # 固定入口／环境模式同时决定故障处理和正常守卫，避免两套策略互相矛盾。
-            trusted_mode = explicit_mode or environment_mode
-            mode = trusted_mode or ("enforce" if runtime.config["enforce_task_policy"] else "observe")
-            runtime.config["enforce_task_policy"] = mode == "enforce"
-            stage = "handle_hook"
-            if "checkout" in binding:
-                output = runtime.handle_hook(event, _project_binding=binding)
-            else:
-                output = runtime.handle_hook(event)
+            with hook_writes(runtime, kind):
+                stage = "bind_project"
+                if "checkout" not in binding:
+                    # 已验证的非 Git 子目录沿用安装根，但保留显式路径别名。
+                    runtime.project(binding["workspace"])
+                # 固定入口／环境模式同时决定故障处理和正常守卫，避免两套策略互相矛盾。
+                trusted_mode = explicit_mode or environment_mode
+                mode = trusted_mode or ("enforce" if runtime.config["enforce_task_policy"] else "observe")
+                runtime.config["enforce_task_policy"] = mode == "enforce"
+                stage = "handle_hook"
+                if "checkout" in binding:
+                    output = runtime.handle_hook(event, _project_binding=binding)
+                else:
+                    output = runtime.handle_hook(event)
             stage = "close_runtime"
         finally:
             runtime.close()

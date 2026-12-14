@@ -42,6 +42,7 @@ from .semantic_retrieval import SEMANTIC_DEFAULTS, validate_semantic_config
 from .software_updates import DEFAULTS as SOFTWARE_UPDATE_DEFAULTS, validate_config as validate_update_config
 from .redaction import clean_text
 from .runtime_storage import STORAGE_SCHEMA
+from .sqlite_policy import hook_writes, transaction_wait
 
 
 INVALIDATABLE_EVENT_TYPES = frozenset({
@@ -563,14 +564,16 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         self.db.close()
 
     @contextlib.contextmanager
-    def transaction(self):
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-            self.db.execute("COMMIT")
-        except BaseException:
-            self.db.execute("ROLLBACK")
-            raise
+    def transaction(self, *, event_write=False):
+        with transaction_wait(self, event_write=event_write):
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self.db.execute("COMMIT")
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
+                raise
 
     def invalidate_event(self, project, event_id, reason, *, expected_capture_digest=None):
         """Audit an operator-confirmed recording error and retire its evidence atomically."""
@@ -666,8 +669,11 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         existing = self.db.execute("SELECT 1 FROM project_paths p JOIN projects q ON q.id=p.project "
                                    "WHERE p.path=? AND q.id=?", (registration_path, project)).fetchone()
         if existing is None:
-            self.db.execute("INSERT OR IGNORE INTO projects(id) VALUES(?)", (project,))
-            self.db.execute("INSERT OR IGNORE INTO project_paths VALUES(?,?)", (registration_path, project))
+            # Register a new path and its project in one admission, even if
+            # the first event arrives while another host is writing.
+            with contextlib.nullcontext() if self.db.in_transaction else self.transaction(event_write=True):
+                self.db.execute("INSERT OR IGNORE INTO projects(id) VALUES(?)", (project,))
+                self.db.execute("INSERT OR IGNORE INTO project_paths VALUES(?,?)", (registration_path, project))
         from .knowledge_health import maybe_advance
         maybe_advance(self, project)
         return project
@@ -754,9 +760,12 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             raise ContractError("conversation_id is required")
         if not self.owns_conversation(conversation_id):
             raise ContractError("context_mismatch: conversation belongs to another host")
-        self.db.execute("INSERT OR IGNORE INTO session_projects VALUES(?,?)", (conversation_id, project))
-        row = self.db.execute("SELECT project FROM session_projects WHERE conversation=?", (conversation_id,)).fetchone()
-        if row[0] != project:
+        lookup = "SELECT project FROM session_projects WHERE conversation=?"
+        row = self.db.execute(lookup, (conversation_id,)).fetchone()
+        if row is None:
+            self.db.execute("INSERT OR IGNORE INTO session_projects VALUES(?,?)", (conversation_id, project))
+            row = self.db.execute(lookup, (conversation_id,)).fetchone()
+        if row is None or row[0] != project:
             raise ContractError("conversation is already bound to a different workspace")
         return project
 
@@ -1261,6 +1270,14 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
     def handle_hook(self, raw, *, context_delivery=True, expected_epoch=None, _phase_guard=None,
                     _adapter_event_key=None, _adapter_conflict=False, _context_outcome=None,
                     _project_binding=None):
+        with hook_writes(self, raw.get("hook_event_name")):
+            return self._handle_hook(raw, context_delivery=context_delivery, expected_epoch=expected_epoch,
+                                     _phase_guard=_phase_guard, _adapter_event_key=_adapter_event_key,
+                                     _adapter_conflict=_adapter_conflict, _context_outcome=_context_outcome,
+                                     _project_binding=_project_binding)
+
+    def _handle_hook(self, raw, *, context_delivery, expected_epoch, _phase_guard,
+                     _adapter_event_key, _adapter_conflict, _context_outcome, _project_binding):
         def retired_replay():
             if _context_outcome is not None:
                 _context_outcome["event_invalidated"] = True
@@ -1316,15 +1333,11 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         prompt_origin = None
         staged_stop = None
         staged_seal = False
-        # Keep a transient competing writer from splitting a tool pair or losing
-        # a turn boundary. Wait only on the authoritative transaction, never
-        # replay the event or multiply this allowance across context writes.
         from .sqlite_policy import busy_timeout
         native_boundary = self.host == "codex" and not agent_id and kind in {"SessionStart", "UserPromptSubmit"}
         native_tool = self.host == "codex" and kind in {"PreToolUse", "PostToolUse"}
         native_start = native_boundary and kind == "SessionStart"
-        initial_wait = busy_timeout(self.db, 3500) if native_boundary or native_tool else contextlib.nullcontext()
-        with initial_wait, self.transaction():
+        with self.transaction(event_write=True):
             epoch = self.assert_session_epoch(expected_epoch)
             startup_epoch = self.host_epoch() if native_start else None
             if _phase_guard:
@@ -1680,11 +1693,13 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                                      _source_event_id=source_event)
             except sqlite3.OperationalError as exc:
                 from .sqlite_policy import is_busy_error
-                if not native_start or not is_busy_error(exc):
+                if not native_boundary or not is_busy_error(exc):
                     raise
                 # The event transaction committed above. Never replay it or
                 # return an unchecked context from an incomplete assembly.
-                warning = "Agent Learning [event_recorded] (SessionStart/context/database_busy) 启动事件已保存，数据库繁忙，本次未返回知识上下文。"
+                label = "启动" if native_start else "提问"
+                warning = (f"Agent Learning [event_recorded] ({kind}/context/database_busy) "
+                           f"{label}事件已保存，数据库繁忙，本次未返回知识上下文。")
                 return {"systemMessage": "\n".join(filter(None, (schedule_warning, warning)))}
             if dispatch_wake and native_start:
                 # Finish the checked context before a finite runner can acquire

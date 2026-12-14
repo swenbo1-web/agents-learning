@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_learning.runtime import Runtime
-from agent_learning.sqlite_policy import busy_timeout, is_busy_error
+from agent_learning.sqlite_policy import busy_timeout, hook_writes, is_busy_error
 
 
 class ToolHookContentionTests(unittest.TestCase):
@@ -72,6 +72,120 @@ class ToolHookContentionTests(unittest.TestCase):
                 self.assertFalse(self.r.db.in_transaction)
                 self.assertEqual(self.r.db.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
             self.assertEqual(wait.call_count, 2)
+
+    def test_busy_after_prompt_commit_keeps_one_event_and_no_unchecked_output(self):
+        data = {"hook_event_name": "UserPromptSubmit", "session_id": "thread", "cwd": str(self.workspace),
+                "turn_id": "prompt", "prompt": "Inspect the receipt"}
+        with patch.object(self.r, "_context", side_effect=sqlite3.OperationalError(
+                "database is locked: private")) as context:
+            answer = self.r.handle_hook(data)
+        context.assert_called_once()
+        self.assertEqual(self.count("UserPromptSubmit"), 1)
+        self.assertIn("[event_recorded] (UserPromptSubmit/context/database_busy)", answer["systemMessage"])
+        self.assertNotIn("private", str(answer))
+        self.assertNotIn("additionalContext", str(answer))
+        self.assertNotIn("context_handle", str(answer))
+        data["turn_id"] = "another"
+        with patch.object(self.r, "_context", side_effect=sqlite3.OperationalError("no such table")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
+                self.r.handle_hook(data)
+
+    def test_phase_deadline_does_not_restart_for_core_or_native_receipt(self):
+        def wait_ms():
+            return self.r.db.execute("PRAGMA busy_timeout").fetchone()[0]
+
+        with patch("agent_learning.sqlite_policy.monotonic", return_value=10.0) as clock:
+            with hook_writes(self.r, "PostToolUse"):
+                with self.r.transaction(event_write=True):
+                    self.assertEqual(wait_ms(), 4500)
+                with self.r.transaction():
+                    self.assertEqual(wait_ms(), 1500)
+                clock.return_value = 14.0
+                with hook_writes(self.r, "PostToolUse"):
+                    with self.r.transaction(event_write=True):
+                        self.assertEqual(wait_ms(), 500)
+                    with busy_timeout(self.r.db, 0), self.r.transaction():
+                        self.assertEqual(wait_ms(), 0)
+                with self.r.transaction():
+                    self.assertEqual(wait_ms(), 500)
+                clock.return_value = 15.0
+                # An expired budget still permits an uncontended commit.
+                with self.r.transaction(event_write=True):
+                    self.assertEqual(wait_ms(), 0)
+                with self.writer(), self.assertRaises(sqlite3.OperationalError) as exc:
+                    with self.r.transaction(event_write=True):
+                        self.fail("writer is still held")
+                self.assertTrue(is_busy_error(exc.exception))
+            self.assertEqual(wait_ms(), 1500)
+            self.assertFalse(self.r.db.in_transaction)
+            with self.r.transaction(event_write=True):
+                self.assertEqual(wait_ms(), 1500)
+
+    def test_short_capture_replay_does_not_inherit_live_window_or_mask_exception(self):
+        with self.assertRaisesRegex(ValueError, "abort"), hook_writes(
+                self.r, "PostToolUse", replay=True), hook_writes(self.r, "PostToolUse"):
+            with self.r.transaction(event_write=True):
+                self.assertLessEqual(self.r.db.execute("PRAGMA busy_timeout").fetchone()[0], 700)
+                raise ValueError("abort")
+        self.assertFalse(self.r.db.in_transaction)
+        self.assertEqual(self.r.db.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
+        with hook_writes(self.r, "Interrupt"), self.r.transaction(event_write=True):
+            self.assertEqual(self.r.db.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
+        with hook_writes(self.r, "UserPromptSubmit"), self.r.transaction(event_write=True):
+            self.assertGreater(self.r.db.execute("PRAGMA busy_timeout").fetchone()[0], 3500)
+
+    def test_existing_binding_does_not_acquire_a_writer_or_accept_a_different_project(self):
+        from agent_learning.runtime import ContractError
+        self.r.bind_session(self.p, "existing")
+        with self.writer(), busy_timeout(self.r.db, 0):
+            self.assertEqual(self.r.bind_session(self.p, "existing"), self.p)
+            with self.assertRaisesRegex(ContractError, "different workspace"):
+                self.r.bind_session("other", "existing")
+            with self.assertRaises(sqlite3.OperationalError):
+                self.r.bind_session(self.p, "new")
+
+    def test_first_registration_rolls_back_project_if_path_insert_fails(self):
+        other = self.workspace.parent / "second"
+        other.mkdir()
+        self.r.db.execute("CREATE TEMP TRIGGER fail_path BEFORE INSERT ON project_paths "
+                          "BEGIN SELECT RAISE(ABORT,'path conflict'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "path conflict"):
+            self.r.project(other)
+        self.assertFalse(self.r.db.in_transaction)
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM projects").fetchone()[0], 1)
+
+    def test_antigravity_and_dsh_wait_on_first_write_then_close_exact_native_receipt(self):
+        from agent_learning.antigravity import AntigravityAdapter
+        from agent_learning.dsh import DshAdapter
+
+        for host in ("antigravity", "dsh"):
+            with self.subTest(host=host), closing(Runtime(self.home, host=host, config={})) as r:
+                self.assertEqual(r.project(self.workspace), self.p)
+                if host == "antigravity":
+                    adapter = AntigravityAdapter(r, self.workspace)
+                    event = "PreInvocation"
+                    data = {"conversationId": "chat", "workspacePaths": [str(self.workspace)],
+                            "invocationNum": 0, "initialNumSteps": 0, "lastUserInput": "read file"}
+                    table = "antigravity_receipts"
+                else:
+                    adapter = DshAdapter(r, self.workspace)
+                    event = "PostToolUse"
+                    data = {"sessionId": "chat", "turn": 1, "name": "read", "callId": "c-1",
+                            "arguments": {"file_path": "notes.md"}, "result": {"isError": False},
+                            "dsh_capture_id": "163828ae-0199-426c-82cc-4bd47ca68980"}
+                    table = "dsh_receipts"
+                with busy_timeout(r.db, 20), self.writer(.22):
+                    result = adapter.handle(event, data)
+                    self.assertEqual(r.db.execute("PRAGMA busy_timeout").fetchone()[0], 20)
+                self.assertFalse(r.db.in_transaction)
+                self.assertEqual(adapter.handle(event, data), result)
+                states = r.db.execute(f"SELECT state FROM {table} WHERE project=? AND conversation=?",
+                                      (self.p, r.host_conversation("chat")))
+                self.assertEqual([row[0] for row in states], ["complete"])
+                if host == "dsh":
+                    self.assertEqual(result["dsh_capture_ack"], data["dsh_capture_id"])
+                else:
+                    self.assertIn("context_handle", str(result))
 
     def test_post_commit_contention_preserves_execution_guard_and_omits_context(self):
         for enforce in (False, True):

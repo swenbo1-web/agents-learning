@@ -13,6 +13,7 @@ import time
 
 from .runtime import ContractError, clean, clip, digest, encode
 from .public_observations import observed_public
+from .sqlite_policy import hook_writes
 
 
 EVENTS = {"PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse", "Stop"}
@@ -208,7 +209,6 @@ class AntigravityAdapter:
             raise ContractError("antigravity_installed_workspace_not_mounted")
         project = self.runtime.project(self.workspace)
         conversation = self.runtime.host_conversation(native)
-        self.runtime.bind_session(project, conversation)
         return project, conversation, mounted
 
     def _observable(self, kind, raw):
@@ -711,7 +711,7 @@ class AntigravityAdapter:
 
     def _public_input(self, project, conversation, observed, event_key, phase_guard):
         """Keep a body's absence/coverage observable without retaining its text."""
-        with self.runtime.transaction():
+        with self.runtime.transaction(event_write=True):
             phase_guard()
             identity = ["antigravity-public-input", conversation, event_key]
             task = self.runtime.task(project, conversation)
@@ -752,7 +752,7 @@ class AntigravityAdapter:
                 execution_epoch=task["execution_epoch"] if task else None)
 
     def _public_response(self, project, conversation, observed, event_key, phase_guard):
-        with self.runtime.transaction():
+        with self.runtime.transaction(event_write=True):
             phase_guard()
             task = self.runtime.task(project, conversation)
             metadata = {key: observed[key] for key in ("host_epoch", "generation", "capture_coverage")}
@@ -786,7 +786,7 @@ class AntigravityAdapter:
         text = observed.get("lastUserInput")
         if not isinstance(text, str) or not text.strip() or len(mounted) != 1:
             return
-        with self.runtime.transaction():
+        with self.runtime.transaction(event_write=True):
             phase_guard()
             boundary = observed["_prompt_archive_stop"] if "_prompt_archive_stop" in observed else (
                 self._prompt_archive_boundary(project, conversation))
@@ -1005,7 +1005,7 @@ class AntigravityAdapter:
 
     def _stop(self, project, conversation, observed, event_key, phase_guard, delivery_guard=None, *, recover=False):
         r = self.runtime
-        with r.transaction():
+        with r.transaction(event_write=True):
             current = r.db.execute("SELECT rowid,* FROM antigravity_receipts WHERE project=? AND conversation=? AND event_key=?",
                                    (project, conversation, event_key)).fetchone()
             if current is None:
@@ -1205,6 +1205,10 @@ class AntigravityAdapter:
         if event == "PreToolUse" and self.mode != "enforce":
             # observe 安装不接前置守卫；防止调用该入口暗中取得任务绑定。
             return {}
+        with hook_writes(self.runtime, event):
+            return self._handle(event, raw)
+
+    def _handle(self, event, raw):
         project, conversation, mounted = self._common(raw)
         observed = self._observable(event, raw)
         if event in {"PreInvocation", "PostInvocation", "Stop"}:
@@ -1220,7 +1224,8 @@ class AntigravityAdapter:
         r = self.runtime
         replayed_stop = False
         recover_stop = False
-        with r.transaction():
+        with r.transaction(event_write=True):
+            r.bind_session(project, conversation)
             epoch = self._epoch()
             # 在缓存查找前处理计数回退，旧 PreInvocation 不能绕过轨迹失效。
             trajectory = self._trajectory(project, conversation, observed)
@@ -1429,7 +1434,7 @@ class AntigravityAdapter:
                             if binding and binding["task_id"] is None:
                                 self._orphan_fault(project, conversation, epoch, normalized)
                     output = {}
-        with r.transaction():
+        with r.transaction(event_write=True):
             phase_guard()
             r.db.execute("UPDATE antigravity_receipts SET state='complete',output=? WHERE project=? AND conversation=? AND event_key=?",
                          (encode(output), project, conversation, event_key))
