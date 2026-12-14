@@ -94,6 +94,18 @@ class HybridRetrievalTests(unittest.TestCase):
         self.assertEqual(self.r.semantic_refresh(self.p)["status"], "disabled")
         self.assertEqual(self.provider.calls, [])
 
+    def test_new_turn_reuses_only_the_matching_semantic_query(self):
+        expected = self.publish()
+        self.r.semantic_refresh(self.p)
+        # The local fixture deliberately distinguishes these input vectors.
+        with patch.object(self.r, "search", wraps=self.r.search) as search:
+            self.assertNotIn(expected, self.r._context(self.p, "chat", query="Mémoire saturée"))
+            self.assertIn(expected, self.r._context(self.p, "chat", query="mémoire saturée"))
+            with self.r.transaction():
+                self.r._execution_fence(self.p, "chat", "new_user_prompt")
+            self.assertNotIn(expected, self.r._context(self.p, "chat", query="mémoire saturée"))
+            self.assertEqual(search.call_count, 2)
+
     def test_zero_lexical_overlap_uses_real_http_and_query_cache(self):
         expected = self.publish()
         built = self.r.semantic_refresh(self.p)

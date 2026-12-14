@@ -98,20 +98,32 @@ class AntigravityAdapterTests(unittest.TestCase):
         self.assertEqual(self.metric("knowledge_injected"), injected)
         self.assertLessEqual(len(second["injectSteps"][0]["ephemeralMessage"]), self.r.config["injection_max_chars"])
 
+    def compiler_card(self, item, number):
+        result = self.invocation(number, number * 2, lastUserInput="compiler error")
+        text = result["injectSteps"][0]["ephemeralMessage"]
+        return next(json.loads(line) for line in text.splitlines()
+                    if line.startswith('{"') and item["knowledge_id"] in line)
+
     def test_ephemeral_repeat_keeps_evidence_and_constraints_without_match_labels(self):
         item = self.publish()
-
-        def shown(i):
-            result = self.invocation(i, i * 2, lastUserInput="compiler error")
-            text = result["injectSteps"][0]["ephemeralMessage"]
-            return next(json.loads(line) for line in text.splitlines()
-                        if line.startswith('{"') and item["knowledge_id"] in line)
-
-        first, repeat = shown(0), shown(1)
+        first, repeat = self.compiler_card(item, 0), self.compiler_card(item, 1)
         self.assertTrue(first.pop("matched_terms"))
         self.assertEqual(first, repeat)
         self.assertEqual(repeat["limitations"], "Reported only")
         self.assertEqual(repeat["validation_level"], "reported")
+
+    def test_new_execution_repeats_current_evidence_without_restarting_identical_search(self):
+        item = self.publish()
+        first = self.compiler_card(item, 0)
+        searches = self.metric("search_queries")
+        before = self.r.task(self.p, self.c)["write_version"]
+        self.stop(finalModelOutput="checked")
+        repeated = self.compiler_card(item, 1)
+        self.assertGreater(self.r.task(self.p, self.c)["write_version"], before)
+        self.assertEqual(self.metric("search_queries"), searches)
+        self.assertTrue(first.pop("matched_terms"))
+        self.assertEqual(repeated, first)
+        self.assertEqual(repeated["limitations"], "Reported only")
 
     def test_same_invocation_replay_is_durable_and_does_not_repeat_retrieval(self):
         first = self.invocation()

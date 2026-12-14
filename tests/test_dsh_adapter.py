@@ -34,6 +34,26 @@ class DshAdapterAndV1FeaturesTests(unittest.TestCase):
         self.task = self.r.task_update(self.p, self.c, "fix pwsh pipeline issue", {"mode": "execute"})
         self.adapter = DshAdapter(self.r, self.workspace)
 
+    def test_same_question_after_stop_reuses_negative_result_across_bridge_processes(self):
+        native = {"sessionId": "dsh-session-1", "dsh_bridge_instance": "a" * 32}
+        start = self.adapter.handle("SessionStart", dict(native, source="startup"))
+        native["dsh_trajectory"] = start["dsh_trajectory"]
+        prompt = "compiler error"
+        self.adapter.handle("UserPromptSubmit", dict(native, turn=1, prompt=prompt))
+        self.adapter.handle("Stop", dict(native, turn=1, lastAssistantMessage="checked"))
+        version = self.r.task(self.p, self.c)["write_version"]
+        reopened = Runtime(self.home, config={}, host="dsh")
+        self.addCleanup(reopened.close)
+        adapter = DshAdapter(reopened, self.workspace)
+        with patch.object(reopened, "search", wraps=reopened.search) as search:
+            adapter.handle("UserPromptSubmit", dict(native, turn=2, prompt=prompt))
+            self.assertGreater(reopened.task(self.p, self.c)["write_version"], version)
+            search.assert_not_called()
+            adapter.handle("Stop", dict(native, turn=2, lastAssistantMessage="checked again"))
+            adapter.handle("UserPromptSubmit", dict(native, turn=3, prompt="database timeout"))
+            self.assertEqual(search.call_count, 1)
+            self.assertEqual(search.call_args.args[1], "database timeout")
+
     def test_missing_completion_input_preserves_verification_and_operation_identity(self):
         base = {"sessionId":"dsh-session-1", "callId":"verify-missing-input", "name":"pwsh"}
         with patch("subprocess.Popen") as model:

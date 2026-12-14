@@ -367,13 +367,24 @@ class KnowledgeContextMixin:
         from .knowledge_applicability import project_environment, automatic_applicability, automatic_version_usable
         environment = project_environment(workspace)
         semantic_signature = self.semantic_signature(project)
-        # 预算变化只影响待发卡容纳，不必重新召回；知识、来源、模型与任务变化需重查。
-        fault_result_signature = digest([retrieval_plan, filters, self._task_key(task),
-                                         manifest, epoch, semantic_signature, environment])
-        signature = digest([retrieval_plan, filters, self._task_key(task), manifest,
+        from .context_dedup import scope_key
+        work_context_epoch = initial["epoch"] + int(compact)
+        delivery_scope = scope_key(self, conversation, agent_id, workspace, task_state, work_context_epoch, environment)
+        # 新提问或宿主 Stop 会推进执行版本。仅活动主任务的普通检索可跨越此边界；
+        # 只复用引用，提交时仍核对完整写入版本、来源与撤销状态。
+        reuse_across_turns = bool(task and task["status"] == "active" and not agent_id and not queued_fault)
+        recall_scope = delivery_scope if reuse_across_turns else self._task_key(task)
+        if fault:
+            # 已排队的故障只因知识、来源、模型或任务变化重查，预算只影响展示。
+            fault_result_signature = digest([retrieval_plan, filters, self._task_key(task),
+                                             manifest, epoch, semantic_signature, environment])
+        signature = digest([retrieval_plan, filters, recall_scope, manifest,
                             epoch, self.config["injection_max_chars"], semantic_signature, environment])
         # 跨短时Hook进程保留重试冷却，不将临时嵌入失败永久缓存成无结果。
         previous_signature = initial["retrieval_signature"]
+        if reuse_across_turns and previous_signature.startswith("partial:"):
+            if previous_signature == "partial:" + digest([signature, self._task_key(task)]):
+                previous_signature = signature
         retry_at = 0.0
         if previous_signature.startswith("retry:"):
             parts = previous_signature.split(":", 2)
@@ -421,12 +432,9 @@ class KnowledgeContextMixin:
         candidate_items = []
         candidate_context_failed = False
         work_context_failed = False
-        work_context_epoch = initial["epoch"] + int(compact)
-        from .context_dedup import scope_key
         from .work_notice_delivery import FileNoticeGate
-        work_notices = FileNoticeGate(self, project, conversation, agent_id,
-            scope_key(self, conversation, agent_id, workspace, task_state, work_context_epoch, environment),
-            delivery, workspace=workspace)
+        work_notices = FileNoticeGate(self, project, conversation, agent_id, delivery_scope, delivery,
+                                      workspace=workspace)
         if (work_settings.get("enabled", True) and work_settings.get("automatic_context", True)
                 and work_settings.get("max_context_chars", 600)):
             # 文件触发独立于故障队列；工作历史只给索引，不能转成解法或执行许可。
@@ -1076,11 +1084,16 @@ class KnowledgeContextMixin:
             elif should_search and (not tool_only or fault):
                 refs = [{"knowledge_id": i["knowledge_id"], "revision": i["revision"], "match": i.get("match", {})} for i in recalled[:10]]
                 saved_signature = signature
+                diagnostics = search_result.get("recall_diagnostics", {})
                 if retryable:
                     # 最短五秒、最长一分钟；提醒链在冷却期间仍独立运行。
                     delay = search_result.get("retrieval", {}).get("retry_after_seconds", 5)
                     delay = max(5, min(60, delay if isinstance(delay, (int, float)) else 5))
                     saved_signature = f"retry:{time.time() + delay}:{signature}"
+                elif reuse_across_turns and (diagnostics.get("scan_limit_reached") or diagnostics.get("unreadable_records")
+                                             or search_result.get("retrieval", {}).get("scan_truncated")):
+                    # 扫描未完成或记录不可读时，只在本次执行版本内复用。
+                    saved_signature = "partial:" + digest([signature, self._task_key(task)])
                 self.db.execute(f"UPDATE {table} SET retrieval_signature=?,retrieval_refs=? WHERE {where}",
                                 (saved_signature, encode(refs), *key))
             if not tool_only and (_query_available or effective.strip()):

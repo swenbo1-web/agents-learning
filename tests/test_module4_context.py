@@ -78,6 +78,72 @@ class Module4ContextTests(unittest.TestCase):
         new = self.publish("compiler recovery")
         self.assertIn(new["knowledge_id"], self.text(self.hook("UserPromptSubmit", prompt="继续", turn_id="changed")))
 
+    def test_same_question_across_turns_keeps_recall_but_not_execution_or_revoked_cards(self):
+        item = self.publish("compiler")
+
+        def ask(turn):
+            return self.text(self.hook("UserPromptSubmit", prompt="compiler", turn_id=turn))
+
+        with patch.object(self.r, "search", wraps=self.r.search) as search:
+            self.assertIn(item["knowledge_id"], ask("first"))
+            before = self.r.task(self.p, "chat")
+            self.hook("PreToolUse", tool_use_id="check", tool_name="Read", turn_id="first")
+            self.hook("PostToolUse", tool_use_id="check", tool_name="Read", tool_response={"exit_code": 0}, turn_id="first")
+            self.hook("Stop", turn_id="first", last_assistant_message="checked")
+            self.assertNotIn(item["knowledge_id"], ask("again"))
+            after = self.r.task(self.p, "chat")
+            self.assertGreater(after["write_version"], before["write_version"])
+            self.assertGreater(after["execution_epoch"], before["execution_epoch"])
+            self.assertEqual(search.call_count, 1)
+            other = self.publish("compiler recovery")
+            self.assertIn(other["knowledge_id"], ask("published"))
+            self.assertEqual(search.call_count, 2)
+            restored = self.text(self.hook("SessionStart", source="compact"))
+            self.assertIn(item["knowledge_id"], restored)
+            self.assertEqual(search.call_count, 3)
+            self.assertNotIn(item["knowledge_id"], ask("restored"))
+            self.assertEqual(search.call_count, 3)
+            self.r.revoke(self.p, item["knowledge_id"], expected_revision=item["revision"])
+            warning = ask("revoked")
+            self.assertIn("已撤销", warning)
+            self.assertNotIn("compiler guidance", warning)
+            self.assertEqual(search.call_count, 4)
+
+    def test_incomplete_recall_does_not_cache_a_miss_across_prompt_fences(self):
+        for i, partial in enumerate(({"recall_diagnostics": {"scan_limit_reached": True}},
+                                     {"recall_diagnostics": {"unreadable_records": 1}},
+                                     {"retrieval": {"scan_truncated": True}})):
+            with self.subTest(partial=partial):
+                prompt = f"compiler{i}"
+                item = self.publish(prompt)
+                with patch.object(self.r, "search", return_value={"items": [], **partial}) as search:
+                    self.hook("UserPromptSubmit", prompt=prompt, turn_id=f"first-{i}")
+                    self.hook("UserPromptSubmit", prompt="继续", turn_id=f"same-{i}")
+                    self.assertEqual(search.call_count, 1)
+                with patch.object(self.r, "search", wraps=self.r.search) as search:
+                    repeated = self.text(self.hook("UserPromptSubmit", prompt=prompt, turn_id=f"retry-{i}"))
+                    self.assertEqual(search.call_count, 1)
+                    self.assertIn(item["knowledge_id"], repeated)
+
+    def test_reusing_references_rechecks_task_write_version_before_delivery(self):
+        self.publish("compiler")
+        self.hook("UserPromptSubmit", prompt="compiler", turn_id="initial")
+        writer = Runtime(self.home)
+        self.addCleanup(writer.close)
+        read = self.r.read
+
+        def advance(*args, **kwargs):
+            result = read(*args, **kwargs)
+            self.assertFalse(self.r.db.in_transaction)
+            with writer.transaction():
+                writer._execution_fence(self.p, "chat", "new_user_prompt")
+            return result
+
+        with patch.object(self.r, "search", side_effect=AssertionError("expected reference reuse")), \
+                patch.object(self.r, "read", side_effect=advance):
+            with self.assertRaisesRegex(ContractError, "context_changed"):
+                self.hook("UserPromptSubmit", prompt="compiler", turn_id="racing")
+
     def test_zero_match_plan_invalidates_after_publish(self):
         self.hook("UserPromptSubmit", prompt="newtopic", turn_id="missing")
         with patch.object(self.r, "search", side_effect=AssertionError("negative result queried")):
