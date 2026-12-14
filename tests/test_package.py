@@ -356,15 +356,27 @@ class PackageTests(unittest.TestCase):
             target, store = base / "export", base / "releases"
             def interrupted(source, package, staging):
                 (staging / "partial").write_text("partial", encoding="utf-8")
-                raise OSError("copy interrupted")
+                raise OSError(28, "private-copy-error", "private-path")
             with patch.object(installer, "_copy_payload", side_effect=interrupted):
-                with self.assertRaises(ContractError):
+                with self.assertRaisesRegex(ContractError, "codex/runtime_release/errno=28") as caught:
                     install(target, runtime_store=store)
+            self.assertNotIn("private-", str(caught.exception))
             self.assertFalse(target.exists())
             self.assertEqual(list(store.iterdir()), [])
             result = install(target, runtime_store=store)
             self.assertEqual(result["status"], "exported")
             self.assertEqual(validate_release_root(result["runtime_directory"])["version"], __version__)
+
+    def test_export_reports_release_validation_separately_from_os_errors(self):
+        with tempfile.TemporaryDirectory(prefix="alp-verify-export-") as temp:
+            base = Path(temp)
+            with patch.object(installer, "validate_release_root", side_effect=ReleaseError("private-manifest")):
+                with self.assertRaisesRegex(ContractError, "codex/runtime_release/release_verification") as caught:
+                    install(base / "export", runtime_store=base / "releases")
+            self.assertNotIn("private-", str(caught.exception))
+            self.assertFalse((base / "export").exists())
+            self.assertFalse(list(base.glob(".alp-staging-*")))
+            self.assertFalse(list((base / "releases").iterdir()))
 
     def test_export_copy_failure_leaves_only_complete_release_and_allows_retry(self):
         with tempfile.TemporaryDirectory(prefix="alp-atomic-export-") as temp:
@@ -379,8 +391,9 @@ class PackageTests(unittest.TestCase):
                 if calls == 2:
                     raise OSError("export interrupted")
             with patch.object(installer, "_copy_payload", side_effect=interrupted):
-                with self.assertRaises(ContractError):
+                with self.assertRaisesRegex(ContractError, "codex/host_resources/io_error") as caught:
                     install(target, runtime_store=store)
+            self.assertNotIn("export interrupted", str(caught.exception))
             self.assertFalse(target.exists())
             self.assertFalse(list(base.glob(".alp-staging-*")))
             releases = list(store.iterdir())

@@ -13,7 +13,7 @@ import tempfile
 from . import __version__
 from .release import MANIFEST_NAME, ReleaseError, manifest_for, validate_release_root, filesystem_path
 from .runtime import ContractError
-from .install_update import (installation_lock, inspect_installation, preserve_extra_files,
+from .install_update import (installation_lock, inspect_installation, io_error_code, preserve_extra_files,
                              safe_path, switch_installation, write_installation_manifest,
                              TARGET_HOSTS, antigravity_hooks, dsh_hooks, mcp_document, payload_mapping, snapshot)
 
@@ -417,15 +417,19 @@ def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, e
         )
         if workspace_conflict or home_conflict:
             raise ContractError("host bindings must keep project and knowledge data outside export and runtime directories")
+    stage = "installation_lock"
     try:
         with installation_lock(target):
+            stage = "verify_target"
             if previous is not None:
                 locked = inspect_installation(target, _hook_commands, expected_release_id, target_host=host)
                 if locked["snapshot"] != previous["snapshot"]:
                     raise ContractError("installation changed before update lock was acquired")
             elif target.exists():
                 raise ContractError("installation destination appeared during export; it was preserved")
+            stage = "runtime_release"
             runtime_directory, release = _release(source, package, store)
+            stage = "host_resources"
             staging = Path(tempfile.mkdtemp(prefix=".alp-staging-", dir=target.parent))
             stat = staging.stat()
             staging_identity = (stat.st_dev, stat.st_ino)
@@ -436,6 +440,7 @@ def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, e
                 else:
                     for name, original in payload_mapping(release["files"], host).items():
                         _copy_resource(runtime_directory / original, staging / name)
+                stage = "bindings"
                 dsh_multi = host == "dsh" and len(dsh_workspaces) > 1
                 pinned_workspace = None if dsh_multi else (str(workspace) if workspace is not None else None)
                 mcp = mcp_document(runtime_directory, selected_python, host,
@@ -479,10 +484,12 @@ def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, e
                     if home is not None:
                         receipt["home"] = str(home)
                 (staging / "runtime-release.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                stage = "verify_export"
                 _validate_resources(staging, host)
                 write_installation_manifest(staging, release["release_id"], host)
                 backup, adopted_extra_files, unchanged = None, [], False
                 if previous is not None:
+                    stage = "prepare_update"
                     adopted_extra_files = preserve_extra_files(previous, staging)
                     if snapshot(target) != previous["snapshot"]:
                         raise ContractError("installation destination changed during preparation; it was preserved")
@@ -492,17 +499,25 @@ def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, e
                     if unchanged:
                         validate_release_root(runtime_directory)
                     else:
+                        stage = "switch"
                         backup = switch_installation(previous, staging)
                 else:
+                    stage = "publish"
                     if target.exists():
                         raise ContractError("installation destination appeared during export; it was preserved")
                     staging.rename(target)
                 if not unchanged:
                     staging = None
             finally:
-                _cleanup_owned(staging, target.parent, staging_identity)
-    except (OSError, ReleaseError):
-        raise ContractError("plugin export could not complete; final destination was not published") from None
+                try:
+                    _cleanup_owned(staging, target.parent, staging_identity)
+                except OSError:
+                    stage = "cleanup"
+                    raise
+    except (OSError, ReleaseError) as error:
+        code = "release_verification" if isinstance(error, ReleaseError) else io_error_code(error)
+        raise ContractError("plugin export could not complete; final destination was not published "
+                            f"({host}/{stage}/{code})") from None
     result = {"status": "unchanged" if unchanged else ("updated" if upgrade else "exported"), "plugin_directory": str(target), "python": selected_python,
             "interpreter": interpreter,
             "runtime_directory": str(runtime_directory), "release_id": release["release_id"],

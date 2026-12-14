@@ -445,11 +445,12 @@ class InstallUpdateTests(unittest.TestCase):
         original = Path.rename
         def interrupted(path, destination):
             if path.name.startswith(".alp-staging-") and path.parent == self.root:
-                raise OSError("Windows files in use")
+                raise OSError(13, "private-content", "private-path")
             return original(path, destination)
         with patch.object(Path, "rename", new=interrupted):
-            with self.assertRaisesRegex(ContractError, "previous installation"):
+            with self.assertRaisesRegex(ContractError, "previous installation.*publish/errno=13") as caught:
                 install(self.target, upgrade=True, hook_mode="observe")
+        self.assertNotIn("private-", str(caught.exception))
         self.assertEqual(snapshot(self.target), before)
         self.assertFalse(list(self.root.glob(".alp-backup-*")))
         self.assertFalse(list(self.root.glob(".alp-staging-*")))

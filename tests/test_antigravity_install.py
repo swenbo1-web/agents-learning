@@ -52,6 +52,24 @@ class AntigravityInstallTests(unittest.TestCase):
         return install(self.target, runtime_store=self.store, hook_mode=mode,
                        host="antigravity", workspace=self.workspace, home=self.home)
 
+    def test_initial_publish_error_identifies_step_and_system_code_without_paths(self):
+        original = Path.rename
+        fault = PermissionError(13, "private-folder-A", "private-name-B")
+        fault.winerror = 32
+        def locked(path, target):
+            if target == self.target:
+                raise fault
+            return original(path, target)
+        with patch.object(Path, "rename", new=locked):
+            with self.assertRaisesRegex(ContractError, "antigravity/publish/winerror=32") as caught:
+                self.initial()
+        self.assertNotIn("private-", str(caught.exception))
+        self.assertNotIn(str(self.root), str(caught.exception))
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.home.exists())
+        self.assertFalse(list(self.root.glob(".alp-staging-*")))
+        self.assertFalse(list(self.root.glob(".alp-install-*.lock")))
+
     def test_native_export_pins_identity_paths_and_omits_observe_permission_hook(self):
         result = self.initial()
         self.assertEqual(result["target_host"], "antigravity")

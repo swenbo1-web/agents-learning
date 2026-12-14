@@ -477,6 +477,15 @@ def installation_lock(target):
             pass
 
 
+def io_error_code(error):
+    """Report just the native code. Exception text and filenames can contain private paths."""
+    for field in ("winerror", "errno"):
+        value = getattr(error, field, None)
+        if type(value) is int and 0 < value <= 0xffffffff:
+            return f"{field}={value}"
+    return "io_error"
+
+
 def switch_installation(previous, staging):
     """同卷切换，旧副本移出宿主发现目录；失败尽可能恢复。"""
     target = safe_path(previous["target"])
@@ -489,29 +498,34 @@ def switch_installation(previous, staging):
     from .installation_backups import allocate_backup, remove_backup_record
     backup = allocate_backup(previous)
     moved = False
+    stage = "backup"
     try:
         safe_path(backup)
         if backup.exists():
             raise ContractError("installation backup destination already exists")
         target.rename(backup)
         moved = True
+        stage = "verify_backup"
         if snapshot(backup) != previous["snapshot"]:
             raise ContractError("installation destination changed during switching")
         if target.exists() or _linked(target):
             raise ContractError("installation destination appeared during switching; backup was preserved")
+        stage = "publish"
         staging.rename(target)
     except (OSError, ContractError) as error:
         if moved and not target.exists() and not _linked(target):
             try:
                 backup.rename(target)
                 remove_backup_record(backup)
-            except OSError:
-                raise ContractError("installation switch failed; restore the retained backup at " + str(backup)) from None
+            except OSError as restore_error:
+                raise ContractError(f"installation switch failed (restore/{io_error_code(restore_error)}); "
+                                    "restore the retained backup at " + str(backup)) from None
         if moved and backup.exists():
             raise ContractError("installation switch failed; existing destination and backup were preserved at " + str(backup)) from None
         if not moved:
             remove_backup_record(backup)
         if isinstance(error, ContractError):
             raise
-        raise ContractError("installation switch failed; previous installation was preserved or restored") from None
+        raise ContractError("installation switch failed; previous installation was preserved or restored "
+                            f"({stage}/{io_error_code(error)})") from None
     return backup
