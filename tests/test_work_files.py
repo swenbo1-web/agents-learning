@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from agent_learning.work_files import checkout_key, checkout_root, file_links_from_payload, normalize_file_target
+from agent_learning.work_files import (checkout_key, checkout_root, current_file_version, file_links_from_payload,
+                                       normalize_file_target)
 
 
 def windows_short_path(test, path):
@@ -44,6 +45,29 @@ class WorkFileTests(unittest.TestCase):
     def test_outside_path_url_and_nul_are_rejected(self):
         for target in ("../outside.py", "https://example.org/a.py", "bad\0path"):
             self.assertIsNone(normalize_file_target(target, self.root))
+
+    def test_known_checkout_resolves_each_target_without_resolving_the_same_cwd(self):
+        root = self.root.resolve()
+        key = checkout_key(root)
+        roots = [{"path": str(root), "checkout_key": key, "primary": True}]
+        first, second = root / "a.py", root / "b.py"
+        first.write_text("one", encoding="utf-8")
+        second.write_text("two", encoding="utf-8")
+        seen, resolve = [], Path.resolve
+        def observe(path, *args, **kwargs):
+            seen.append(path)
+            return resolve(path, *args, **kwargs)
+        with patch.object(Path, "resolve", observe):
+            for target in (first, second):
+                fact = current_file_version(target.name, root, file_checkout=key, roots=roots)
+                self.assertEqual(fact["status"], "stat_observed")
+            self.assertNotIn(root, seen)
+            self.assertIn(first, seen)
+            self.assertIn(second, seen)
+            self.assertIsNone(normalize_file_target(str(root.parent / "other.py"), root, roots=roots))
+            item = normalize_file_target("b.py", root, roots=roots)
+            self.assertIn(root, seen)
+            self.assertEqual(item["relative_path"], second.name)
 
     def test_symlink_outside_workspace_is_rejected(self):
         outside = Path(self.temp.name) / "outside"

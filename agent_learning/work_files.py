@@ -107,10 +107,11 @@ def _normalize_file_target(value, workspace, *, observe_version=True, roots=None
             or any(ord(char) < 32 for char in value) or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value)):
         return None, "invalid_target"
     try:
-        cwd = Path(workspace).resolve()
         candidate = Path(value.strip())
         if not candidate.is_absolute():
-            candidate = cwd / candidate
+            # Receipt checks already supply an absolute target and approved
+            # roots. Only relative tool input needs a working directory.
+            candidate = Path(workspace).resolve() / candidate
         # Lexical containment first: a link from one authorized root into another
         # still cannot cross their checkout identities.
         candidate = Path(os.path.abspath(candidate))
