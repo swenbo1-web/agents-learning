@@ -6,6 +6,20 @@ import sqlite3
 import time
 
 
+def trim_owner_history(db, table, project, conversation, agent, limit):
+    """Retire only overflow in one derived window, including same-time writes."""
+    if table not in {"context_delivery_cache", "context_output_observations", "work_notice_delivery"}:
+        raise ValueError("unknown context history")
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("invalid context history limit")
+    # Each table has (project,conversation,agent,created) plus SQLite's
+    # implicit rowid. Walk it backwards and collect only excess row IDs.
+    db.execute(f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} "
+               "WHERE project=? AND conversation=? AND agent=? "
+               "ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET ?)",
+               (project, conversation, agent, limit))
+
+
 def _dirty_sql(affected):
     """只提升受影响正文修订的版本，不把其他项目或未关联事件算成变化。"""
     return f"""

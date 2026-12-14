@@ -7,16 +7,23 @@ import json
 _KEPT_PER_VIEW = 101  # work_file_diagnostics.summary reads up to 100 plus one overflow row.
 _BATCH_LIMIT = 1000
 
-_ELIGIBLE = """WITH ranked AS (
-    SELECT project,host,conversation,event_id,created,target_count,accepted_count,
-           filtered_count,reasons,RANK() OVER (
-               PARTITION BY host,conversation ORDER BY created DESC
-           ) AS recent_rank
-    FROM work_file_observations WHERE project=?
+# Seek to the 101st newest timestamp once per owner in the covering scope
+# index. Strict inequality protects the entire boundary tie, just like RANK.
+# Find boundaries before excluding recent or pending rows. CROSS JOIN
+# keeps the small owner set on the outside of the indexed date-range lookup.
+_ELIGIBLE = f"""WITH boundaries AS (
+    SELECT a.host, a.conversation,
+           (SELECT recent.created FROM work_file_observations AS recent
+            WHERE recent.project=a.project AND recent.host=a.host AND recent.conversation=a.conversation
+            ORDER BY recent.created DESC LIMIT 1 OFFSET {_KEPT_PER_VIEW - 1}) AS boundary
+    FROM work_file_observations AS a WHERE a.project=?
+    GROUP BY a.project,a.host,a.conversation HAVING count(*)>{_KEPT_PER_VIEW}
 ), eligible AS (
-    SELECT * FROM ranked AS o WHERE created<? AND recent_rank>? AND NOT EXISTS (
+    SELECT o.* FROM boundaries AS b CROSS JOIN work_file_observations AS o
+    WHERE o.project=? AND o.host=b.host AND o.conversation=b.conversation
+    AND o.created<min(?,b.boundary) AND NOT EXISTS (
         SELECT 1 FROM work_capture_pending AS pending
-        WHERE pending.project=? AND pending.event_id=o.event_id
+        WHERE pending.project=o.project AND pending.event_id=o.event_id
     )
 ) """
 
@@ -26,7 +33,7 @@ def cleanup_batch(db, project, cutoff):
     return [tuple(row) for row in db.execute(
         _ELIGIBLE + "SELECT project,host,conversation,event_id,created,target_count,accepted_count,"
         "filtered_count,reasons FROM eligible ORDER BY created,host,conversation,event_id LIMIT ?",
-        (project, cutoff, _KEPT_PER_VIEW, project, _BATCH_LIMIT),
+        (project, project, cutoff, _BATCH_LIMIT),
     )]
 
 
@@ -52,7 +59,7 @@ def preview_cleanup(db, project, cutoff):
         # slice. Rank preserves all ties at the recent-window boundary.
         eligible, reason_bytes = db.execute(
             _ELIGIBLE + "SELECT count(*),coalesce(sum(length(CAST(reasons AS BLOB))),0) FROM eligible",
-            (project, cutoff, _KEPT_PER_VIEW, project),
+            (project, project, cutoff),
         ).fetchone()
         if eligible:
             batch = cleanup_batch(db, project, cutoff)

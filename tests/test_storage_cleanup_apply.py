@@ -187,6 +187,50 @@ class StorageCleanupApplyTests(unittest.TestCase):
         self.assertEqual(self.observations(), self.rows)
         self.assertIsNone(self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='storage_file_diagnostic_batches'").fetchone())
 
+    def test_full_batch_rechecks_boundary_ties_even_after_publication(self):
+        # 999 older rows, then three tied candidates before the protected window.
+        with self.runtime.transaction():
+            self.db.executemany("INSERT INTO work_file_observations VALUES(?,?,?,?,?,?,?,?,?)", (
+                (self.project, "codex", "c", f"old-{i}", self.cutoff - 1500 + i, 1, 0, 1, "{}")
+                for i in range(999)))
+            self.db.execute("UPDATE work_file_observations SET created=? WHERE project=? AND event_id IN ('0','1','2')",
+                            (self.cutoff - 200.25, self.project))
+        plan = self.plan()
+        self.assertEqual(plan["batch_rows"], 1000)
+        publish = storage_cleanup_apply._publish_archive
+
+        def add_earlier_tie(*args):
+            checksum = publish(*args)
+            self.db.execute("INSERT INTO work_file_observations VALUES(?,?,?,?,?,?,?,?,?)",
+                            (self.project, "codex", "c", "-1", self.cutoff - 200.25, 1, 0, 1, "{}"))
+            return checksum
+
+        with patch.object(storage_cleanup_apply, "_publish_archive", side_effect=add_earlier_tie):
+            with self.assertRaisesRegex(ContractError, "preview changed"):
+                self.apply(plan["plan_id"])
+        self.assertEqual(len(self.observations()), 1105)
+        self.db.execute("DELETE FROM work_file_observations WHERE project=? AND event_id='-1'", (self.project,))
+        self.assertEqual(self.apply(plan["plan_id"])["status"], "cleaned")
+        self.assertEqual([row[3] for row in self.observations()][:2], ["1", "2"])
+        self.assertEqual(self.restore()["status"], "restored")
+        self.assertEqual(self.plan(), plan)
+
+    def test_short_batch_rechecks_the_full_retention_period(self):
+        publish = storage_cleanup_apply._publish_archive
+        # A different owner can add an eligible row later than every previewed row.
+        def add_later_owner(*args):
+            checksum = publish(*args)
+            with self.runtime.transaction():
+                self.db.executemany("INSERT INTO work_file_observations VALUES(?,?,?,?,?,?,?,?,?)", (
+                    (self.project, "dsh", "other", str(i), self.cutoff - 1 + i, 1, 0, 1, "{}")
+                    for i in range(102)))
+            return checksum
+
+        with patch.object(storage_cleanup_apply, "_publish_archive", side_effect=add_later_owner):
+            with self.assertRaisesRegex(ContractError, "preview changed"):
+                self.apply()
+        self.assertEqual(len(self.observations()), 207)
+
     def test_capture_repair_queued_during_archive_preparation_blocks_retirement(self):
         publish = storage_cleanup_apply._publish_archive
 

@@ -5,6 +5,8 @@ import json
 import time
 import uuid
 
+from .context_storage import trim_owner_history
+
 MAX_OUTPUTS = 256
 
 
@@ -119,7 +121,5 @@ def record(owner, observation):
          owner.observed_session_epoch, owner.scope, owner.observed_task_id, owner.observed_task_revision,
          owner.observed_assignment_id, owner.observed_context_epoch, owner.delivery,
          observation["output_chars"], observation["output_digest"], encode(observation["cards"]), time.time()))
-    owner.r.db.execute("DELETE FROM context_output_observations WHERE project=? AND conversation=? AND agent=? "
-        "AND rowid NOT IN (SELECT rowid FROM context_output_observations WHERE project=? AND conversation=? "
-        "AND agent=? ORDER BY created DESC,rowid DESC LIMIT ?)",
-        (owner.project, owner.conversation, owner.agent, owner.project, owner.conversation, owner.agent, MAX_OUTPUTS))
+    trim_owner_history(owner.r.db, "context_output_observations", owner.project,
+                       owner.conversation, owner.agent, MAX_OUTPUTS)

@@ -1375,6 +1375,8 @@ python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-pla
 
 `storage-cleanup-plan` 预览超过保留期、且超出诊断视图所需近期窗口的文件诊断记录。各视图保留最近 101 条及边界同时间戳的记录，待修复事件也受保护。候选数和原因文本字节仅供预览，文件系统可回收量待验证。两项命令均只读取现有数据库。受限查询标记为 `partial`，对应指标标记为 `unavailable`。
 
+自动提示指纹、上下文输出摘要和文件提醒记录分别按项目、会话和 Agent 保留最近 256 条。首次建立按会话查询的索引时，插件只替换与旧版定义完全一致的冗余索引。SQLite 可复用释放的页，数据库文件未必立即缩小。该维护不删除知识、原始事件或审核凭据。
+
 **归档后清理。** 使用一次预览返回的 `retain_days`、`cutoff` 和 `diagnostics.work_file_observations.plan_id` 批准准确的一批记录。清理先确认压缩归档可读，再复核计划并删除这批诊断。`storage-cleanup-restore` 可从原归档恢复。需要继续时重新预览，旧工具回调重放仍保留已归档记录的身份。
 
 ```powershell

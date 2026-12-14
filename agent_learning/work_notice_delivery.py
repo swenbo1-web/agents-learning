@@ -8,6 +8,8 @@ import re
 import sqlite3
 import time
 
+from .context_storage import trim_owner_history
+
 DEFER_SECONDS = 30
 MAX_FILE_VIEWS = 4
 SOURCE_RISK_KINDS = frozenset({"capture_mismatch", "source_missing", "summary_source_changed",
@@ -790,10 +792,8 @@ class FileNoticeGate:
         for key in keys:
             self.r.db.execute("INSERT OR REPLACE INTO work_notice_delivery VALUES(?,?,?,?,?,?)",
                              (self.project, self.conversation, self.agent, scope, key, time.time()))
-        self.r.db.execute("DELETE FROM work_notice_delivery WHERE project=? AND conversation=? AND agent=? "
-                          "AND rowid NOT IN (SELECT rowid FROM work_notice_delivery WHERE project=? "
-                          "AND conversation=? AND agent=? ORDER BY created DESC,rowid DESC LIMIT 256)",
-                          (self.project, self.conversation, self.agent, self.project, self.conversation, self.agent))
+        trim_owner_history(self.r.db, "work_notice_delivery", self.project,
+                           self.conversation, self.agent, 256)
 
 
 def protocol_only_file_summary(item):

@@ -1454,6 +1454,8 @@ python -B scripts/learning.py --workspace "$learningProject" storage-cleanup-pla
 
 `storage-cleanup-plan` previews file diagnostic observations outside the retention period and the recent windows used by diagnostic views. Each view keeps its latest 101 observations and ties at that boundary. Events pending repair are protected. The counts and reason text bytes describe candidates. Filesystem space savings require separate verification. Both commands read an existing database. A limited query gives a `partial` report with the affected metric marked `unavailable`.
 
+Delivery fingerprints, context output metadata and file notice records each keep the latest 256 entries per project, conversation and agent. When the per-conversation index is first installed, the plugin replaces the redundant index only if its definition matches the previous release exactly. SQLite can reuse the freed pages without shrinking the file immediately. This maintenance preserves knowledge, original events and review records.
+
 **Archive before cleanup.** Pass the preview's `retain_days`, `cutoff`, and `diagnostics.work_file_observations.plan_id` to approve the exact batch. Cleanup verifies the compressed archive, checks the plan again, then removes that batch of diagnostic observations. `storage-cleanup-restore` recovers the batch from its original archive. Preview again before approving a subsequent batch. Archived observations retain their identity during old hook replays.
 
 ```powershell

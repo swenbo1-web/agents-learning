@@ -252,7 +252,14 @@ def cleanup_diagnostics(home, workspace, archive, *, retain_days, cutoff, expect
             if receipt[0] != checksum:
                 raise ContractError("diagnostic archive does not match the cleanup receipt")
             return _result("already_" + receipt[1], project, expected_plan_id, len(rows), path)
-        if cleanup_batch(db, project, cutoff) != rows:
+        # A full batch is ordered by created first. Later timestamps cannot
+        # change its membership, but new rows tied at its end still can.
+        # Restrict the indexed scan, never the per-owner retention boundary.
+        # Short batches must still detect new eligible rows up to the cutoff.
+        recheck_cutoff = cutoff
+        if len(rows) == _BATCH_LIMIT:
+            recheck_cutoff = min(cutoff, math.nextafter(rows[-1][4], math.inf))
+        if cleanup_batch(db, project, recheck_cutoff) != rows:
             raise ContractError("cleanup preview changed; archive retained and no rows retired")
         _install_ledger(db)
         db.execute(f"INSERT INTO {_BATCHES} VALUES(?,?,?,'cleaned')", (project, expected_plan_id, checksum))

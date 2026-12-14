@@ -5,6 +5,8 @@ import json
 import sqlite3
 import time
 
+from .context_storage import trim_owner_history
+
 
 POLICY_VERSION = 1
 MAX_ENTRIES = 256
@@ -27,8 +29,18 @@ def _migrate(runtime):
         revision TEXT NOT NULL,source_version TEXT NOT NULL,material_key TEXT NOT NULL,
         text_key TEXT NOT NULL DEFAULT '',created REAL NOT NULL,
         PRIMARY KEY(project,scope,channel,item_id))""")
-    runtime.db.execute("CREATE INDEX IF NOT EXISTS context_delivery_material ON "
-                       "context_delivery_cache(project,scope,material_key)")
+    # The primary key already covers project/scope reads. Retire our old
+    # material index only on the first owner-index install. A legacy host may
+    # recreate it during a mixed rollout; never alternate DROP/CREATE on open.
+    if not runtime.db.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                              "AND name='context_delivery_owner'").fetchone():
+        runtime.db.execute("CREATE INDEX IF NOT EXISTS context_delivery_owner ON "
+                           "context_delivery_cache(project,conversation,agent,created)")
+        legacy = runtime.db.execute("SELECT sql FROM sqlite_master WHERE type='index' "
+                                    "AND name='context_delivery_material'").fetchone()
+        if legacy and legacy[0] == ("CREATE INDEX context_delivery_material ON "
+                                    "context_delivery_cache(project,scope,material_key)"):
+            runtime.db.execute("DROP INDEX context_delivery_material")
     from .work_notice_delivery import install
     install(runtime)
     from .context_observations import install as install_observations
@@ -342,10 +354,8 @@ class ContextDedup:
                                 (self.project, self.conversation, self.agent, self.scope, POLICY_VERSION,
                                  entry["channel"], entry["item_id"], entry["revision"], entry["source_version"],
                                  entry["material_key"], entry["text_key"], time.time()))
-                        self.r.db.execute("DELETE FROM context_delivery_cache WHERE project=? AND conversation=? AND agent=? "
-                            "AND rowid NOT IN (SELECT rowid FROM context_delivery_cache WHERE project=? AND conversation=? "
-                            "AND agent=? ORDER BY created DESC,rowid DESC LIMIT ?)",
-                            (self.project, self.conversation, self.agent, self.project, self.conversation, self.agent, MAX_ENTRIES))
+                        trim_owner_history(self.r.db, "context_delivery_cache", self.project,
+                                           self.conversation, self.agent, MAX_ENTRIES)
                 except sqlite3.Error:
                     if not self.r.db.in_transaction:
                         return  # A RAISE(ROLLBACK) must not start an implicit write.

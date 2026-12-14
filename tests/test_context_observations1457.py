@@ -226,6 +226,93 @@ class ContextObservationTests(unittest.TestCase):
         self.assertEqual(sum(row["agent"] == "" for row in rows), 256)
         self.assertEqual(sum(row["agent"] == "child" for row in rows), 1)
 
+    def test_three_metadata_windows_keep_newest_ties_and_ignore_busy_neighbours(self):
+        from agent_learning.work_notice_delivery import FileNoticeGate
+
+        owner = self.owner()
+        gate = FileNoticeGate(self.r, self.p, "reader", "", "window", "persistent")
+        db = self.r.db
+        with self.r.transaction():
+            for chat, agent in (("reader", ""), ("reader", "child"), ("other", "")):
+                scope = chat + agent
+                rows = [(self.p, chat, agent, scope, str(i), 10.0) for i in range(256)]
+                db.executemany("INSERT INTO work_notice_delivery VALUES(?,?,?,?,?,?)", rows)
+                db.executemany("INSERT INTO context_delivery_cache VALUES(?,?,?,?,1,'work',?,1,'v','m','t',?)", rows)
+                db.executemany("INSERT INTO context_output_observations VALUES(?,?,?,?,'codex',1,?,"
+                               "'task',1,'',1,'persistent',5,'digest','[]',?)",
+                               ((scope + '-' + key, p, c, a, s, t) for p, c, a, s, key, t in rows))
+            db.executemany("INSERT INTO context_delivery_cache VALUES(?,?,?,?,1,'work','x',1,'v','m','t',10)",
+                           ((self.p, f"c{i}", "", f"s{i}") for i in range(15000)))
+        with patch("time.time", return_value=10.0):
+            owner.pending = [dict(channel="work", item_id="new", revision="1", source_version="s",
+                                  material_key="m", text_key="t")]
+            steps = []
+            db.set_progress_handler(lambda: steps.append(None) or 0, 1000)
+            try:
+                owner.flush(output="metadata")
+                gate._record_keys(["new"], "window")
+            finally:
+                db.set_progress_handler(None, 0)
+        for table, key in (("context_delivery_cache", "item_id"), ("work_notice_delivery", "path_key"),
+                           ("context_output_observations", "id")):
+            with self.subTest(table=table):
+                data = list(db.execute(f"SELECT {key} FROM {table} WHERE project=? AND conversation='reader' "
+                                       "AND agent='' ORDER BY rowid", (self.p,)))
+                self.assertEqual(len(data), 256)
+                self.assertEqual(data[0][0], "reader-1" if key == "id" else "1")
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE project=? AND "
+                                            "(conversation='other' OR agent='child')", (self.p,)).fetchone()[0], 512)
+        self.assertLess(len(steps), 50)
+
+    def test_prior_receipt_adds_owner_index_once_without_losing_existing_output(self):
+        from agent_learning.runtime_storage import _signature, storage_ready
+
+        self.owner().flush(output="metadata")
+        db = self.r.db
+        before = [tuple(row) for row in self.rows()]
+        db.execute("DROP INDEX IF EXISTS context_delivery_owner")
+        legacy = "CREATE INDEX IF NOT EXISTS context_delivery_material ON context_delivery_cache(project,scope,material_key)"
+        db.execute(legacy)
+        db.execute("DELETE FROM runtime_storage_ready_signatures")
+        old = _signature().rsplit(":startup", 1)[0] + ":startup20"
+        db.execute("UPDATE runtime_storage_receipt SET signature=?,schema_cookie=? WHERE id=1",
+                   (old, db.execute("PRAGMA schema_version").fetchone()[0]))
+        self.assertFalse(storage_ready(self.r))
+        with patch("agent_learning.runtime_storage._signature", return_value=old):
+            self.assertTrue(storage_ready(self.r))
+        upgraded = Runtime(self.f.root / "home", config=self.r.config)
+        self.addCleanup(upgraded.close)
+        self.assertTrue(storage_ready(upgraded))
+        self.assertEqual([row[2] for row in upgraded.db.execute("PRAGMA index_info(context_delivery_owner)")],
+                         ["project", "conversation", "agent", "created"])
+        # Refresh the original connection's schema snapshot via a real
+        # catalog statement before checking the upgraded access path there.
+        self.assertTrue(db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='context_delivery_owner'").fetchone())
+        self.assertTrue(storage_ready(self.r))
+        self.assertEqual([tuple(row) for row in self.rows()], before)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 27)
+        self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='context_delivery_material'").fetchone())
+        # A previous host may recreate the old index when it starts. The
+        # current host should no longer issue DDL on every subsequent open.
+        from agent_learning.context_dedup import migrate
+        db.execute(legacy)
+        cookie = db.execute("PRAGMA schema_version").fetchone()[0]
+        migrate(self.r)
+        self.assertEqual(db.execute("PRAGMA schema_version").fetchone()[0], cookie)
+
+    def test_owner_index_install_preserves_a_custom_legacy_namesake(self):
+        from agent_learning.context_dedup import migrate
+        from agent_learning.context_storage import trim_owner_history
+
+        db = self.r.db
+        db.execute("DROP INDEX context_delivery_owner")
+        db.execute("CREATE INDEX context_delivery_material ON context_delivery_cache(revision)")
+        migrate(self.r)
+        self.assertEqual([r[2] for r in db.execute("PRAGMA index_info(context_delivery_material)")], ["revision"])
+        for table, limit in (("events", 256), ("work_notice_delivery", -1), ("context_delivery_cache", 0)):
+            with self.assertRaises(ValueError):
+                trim_owner_history(db, table, self.p, "reader", "", limit)
+
     def test_host_task_epoch_and_ephemeral_boundaries_are_visible(self):
         for host in ("codex", "antigravity", "dsh"):
             with self.subTest(host=host):
