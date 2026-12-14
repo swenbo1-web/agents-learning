@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,13 @@ from typing import Any
 
 
 MAX_INPUT_BYTES = 2 * 1024 * 1024
+# Codex embeds the full image in a view_image result. Only its wire size
+# receives extra room. The event passed to Runtime still has the usual limit.
+MAX_IMAGE_INPUT_BYTES = 16 * 1024 * 1024
+_IMAGE_REF_BYTES = len("sha256:") + 2 * hashlib.sha256().digest_size
+_IMAGE_HEADER = re.compile(
+    rb'"image_url"\s*:\s*"(data:(?:application/octet-stream|image/(?:png|jpeg|jpg|webp|gif|bmp));base64,)')
+_BASE64 = re.compile(rb"[a-zA-Z0-9+/]+={0,2}")
 EVENTS = {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop",
           "Interrupt", "SubagentStart", "SubagentStop"}
 MODES = {"observe", "enforce"}
@@ -102,6 +110,59 @@ def _mode(explicit: str | None) -> str | None:
         return None
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+
+def _read_event(kind: str | None) -> Any:
+    raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
+    marker = None
+    if len(raw) > MAX_INPUT_BYTES:
+        header = _IMAGE_HEADER.search(raw) if kind == "PostToolUse" else None
+        if not header:
+            raise OverflowError
+        raw += sys.stdin.buffer.read(MAX_IMAGE_INPUT_BYTES + 1 - len(raw))
+        start = header.end()
+        end = raw.find(b'"', start)
+        # Verify a single bounded, unescaped payload before parsing JSON.
+        # A small image beside a large arbitrary object must not expand the cap.
+        if (len(raw) > MAX_IMAGE_INPUT_BYTES or end <= start or (end - start) % 4
+                or len(raw) - (end - header.start(1)) + _IMAGE_REF_BYTES > MAX_INPUT_BYTES
+                or not _BASE64.fullmatch(raw, start, end)):
+            raise OverflowError
+        # Only parse a small JSON envelope, even for non-ASCII filenames.
+        # A private placeholder proves the exact field removed was the image.
+        marker = os.urandom(16).hex()
+        fingerprint = hashlib.sha256(memoryview(raw)[header.start(1):end]).hexdigest()
+        raw = raw[:header.start(1)] + marker.encode("ascii") + raw[end:]
+
+    event = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_object if marker else None)
+    if (isinstance(event, dict) and event.get("hook_event_name") == "PostToolUse"
+            and event.get("tool_name") == "view_image"):
+        parts = event.get("tool_response")
+        if isinstance(parts, list) and (not marker or len(parts) == 1):
+            remaining = MAX_INPUT_BYTES - len(raw)
+            for part in parts:
+                if not isinstance(part, dict) or part.get("type") != "input_image":
+                    continue
+                url = part.get("image_url")
+                if marker and url == marker:
+                    part["image_url"] = "sha256:" + fingerprint
+                    return event
+                if not marker and isinstance(url, str) and url.startswith("data:"):
+                    data = url.encode("utf-8")
+                    remaining += len(data) - _IMAGE_REF_BYTES
+                    part["image_url"] = "sha256:" + hashlib.sha256(data).hexdigest()
+            if remaining < 0:
+                raise OverflowError
+    if marker:
+        raise OverflowError
+    return event
+
+
 def main(arguments: list[str] | None = None) -> int:
     kind, explicit_mode, invalid_arguments = _arguments(sys.argv[1:] if arguments is None else arguments)
     environment_mode = os.environ.get("ALP_HOOK_MODE")
@@ -116,14 +177,13 @@ def main(arguments: list[str] | None = None) -> int:
         return 0
 
     try:
-        raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
-        if len(raw) > MAX_INPUT_BYTES:
-            _failure(kind, mode, "input_too_large")
-            return 0
-        event = json.loads(raw.decode("utf-8-sig"))
+        event = _read_event(kind)
         if not isinstance(event, dict):
             _failure(kind, mode, "input_invalid")
             return 0
+    except OverflowError:
+        _failure(kind, mode, "input_too_large")
+        return 0
     except (UnicodeError, ValueError, OSError, RecursionError):
         _failure(kind, mode, "input_invalid")
         return 0

@@ -463,6 +463,7 @@ class KnowledgeContextMixin:
         # 失效通知，不能绕过相关度门槛把无关旧卡重新塞回当前上下文。
         work_settings = self.config.get("work_memory", {})
         work_items = []
+        progress_option = None
         candidate_items = []
         candidate_context_failed = False
         work_context_failed = False
@@ -490,6 +491,11 @@ class KnowledgeContextMixin:
                         allow_unfocused_history=_query_available or bool(effective.strip()),
                         handoff_only=bool(work_query and not work_plan["automatic_safe"]),
                         conclusion_max_chars=240, applicability_query=work_focus, _notice_gate=work_notices)
+                    if (compact and active_goal and not fault and not tool_only and not file_only
+                            and work_query.strip() and work_plan["automatic_safe"] and len(work_items) >= 2):
+                        from .compact_progress import recent_write
+                        progress_option = recent_write(self, project, conversation, task, workspace,
+                                                       work_items, _source_event_id)
                 else:
                     # Safety/expiry notices stay independent of optional recall.
                     work_items = self.work_exposure_updates(project, conversation, agent_id, workspace=workspace,
@@ -990,6 +996,8 @@ class KnowledgeContextMixin:
                                               **({"checkout_key": file["checkout_key"]}
                                                  if file_state_key(file, work_item.get("file_state")) != file.get("relative_path", "") else {})}
                                              for file in files[:2] if isinstance(file, dict)]
+                        if changed_work:
+                            card = notices.concise_write_notice(work_item, card)
                         shortened_conclusion = False
                         if _work_refresh is not None and (not fault or work_item.get("state") != "failed"):
                             shortened = _work_refresh.shorten(dedup.scope, work_item, card)
@@ -1002,7 +1010,7 @@ class KnowledgeContextMixin:
                         note = "[工作历史] " + encode(card)
                         prefix_cost = len(work_header) + 1 if not work_delivered else 0
                         cost = len(note) + 1 + prefix_cost
-                        recheck_key = recheck_identity(work_item, card)
+                        recheck_key = recheck_identity(work_item, card, group_gaps=delivery == "persistent")
                         join = join_recheck(recheck_key, work_item, card, work_delivered, lines, work_budget - work_used)
                         if join:
                             position, note, cost, members = join
@@ -1064,6 +1072,21 @@ class KnowledgeContextMixin:
                                 cost = len(note) + 1 + prefix_cost
                         if cost > work_budget - work_used:
                             continue
+                        # A new edit may replace only an otherwise fitting, repeated
+                        # secondary index. Keep summaries, risks and the best match.
+                        if (progress_option and len(work_delivered) == 1 and not current_solutions
+                                and not (join or changed_work or source_risk or handoff or file_recheck
+                                         or expanded or card.get("summary") or card.get("files"))
+                                and work_delivered[0]["memory_id"] == work_items[0]["memory_id"]
+                                and work_item["memory_id"] == work_items[1]["memory_id"]):
+                            from .compact_progress import recovery_index
+                            option = recovery_index(self, project, conversation, current_task, progress_option,
+                                                    workspace, effective, notices)
+                            if option and not suppress_work(self, project, option[0], [*delivered, *candidate_delivered]):
+                                preview = "[工作历史] " + encode(option[1])
+                                if len(preview) + 1 <= work_budget - work_used:
+                                    work_item, card = option
+                                    note, cost = preview, len(preview) + 1
                         delivery_entry = dedup.prepare("work", work_item, card)
                         if dedup.repeated(delivery_entry):
                             continue
@@ -1086,7 +1109,7 @@ class KnowledgeContextMixin:
                         else:
                             lines.append(note)
                             work_delivered.append(dict(work_item, _visible_file_paths=visible_paths,
-                                                       _recheck_identity=recheck_key if visible_paths else None))
+                                                       _recheck_identity=recheck_key if visible_paths or not files else None))
                         work_used += cost
                         notices.record(work_item, card)
                         notices.record_index(work_item, card)

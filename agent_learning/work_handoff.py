@@ -28,6 +28,8 @@ _CONDITIONAL = re.compile(
     r"仅在|仅当|只有|除非|未经|前提|条件|"
     r"\b(?:if|unless|until|before|after|without|provided|except|only)\b", re.I)
 _CORRECTION = re.compile(r"更正|纠正|撤回|\b(?:correction|retracted|withdrawn)\b", re.I)
+_RISK = re.compile(r"反例|失效|撤销|冲突|风险|失败|不适用|"
+                   r"\b(?:counter[- ]?examples?|invalidated|revoked|conflicts?|risks?|failed|failures?)\b", re.I)
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+\S")
 _LABEL = re.compile(
     r"(?:未完成(?:事项|工作)?|待办(?:事项)?|待验证(?:事项)?|关键限制|约束(?:条件)?|"
@@ -50,6 +52,13 @@ def _priority(text):
     if _NEXT.search(text):
         return 1
     return 2
+
+
+def carries_handoff_details(text):
+    """Protect constraints even when a rendered index omitted its summary."""
+    return (not isinstance(text, str) or len(text) > _MAX_SCAN_CHARS or _priority(text) < 2
+            or bool(_CONDITIONAL.search(text) or _CORRECTION.search(text) or _LABEL.search(text)
+                    or _RISK.search(text)))
 
 
 def _groups(text):

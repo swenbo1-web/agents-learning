@@ -276,16 +276,14 @@ def visible_exposures(items):
     return result
 
 
-def recheck_identity(item, card):
-    """Only combine fully identified file observations in the current output.
+def recheck_identity(item, card, *, group_gaps=False):
+    """Match complete file observations or equivalent pathless warning text.
 
     This is not a cooldown. Every source still has to qualify and its ID must
     fit. Compare even the hidden paths so that the next warning is independent
     of the order in which the first two paths were rendered.
     """
-    if (not item.get("file_state_unverified") or item.get("type") != "file_change"
-            or item.get("state") not in {"unknown", "succeeded", "call_completed"}
-            or item.get("validation_level") != "tool_observed" or item.get("completion") != "complete"
+    if (not item.get("file_state_unverified") or item.get("completion") != "complete"
             or not item.get("source_version") or item.get("_same_exposed_source") is not True
             or item.get("source_changed") or item.get("_source_risk_kind") or item.get("_pending_source_risk")
             or item.get("candidate_reference_risk") or item.get("published_knowledge_risk")
@@ -295,6 +293,19 @@ def recheck_identity(item, card):
             or not card.get("read_required") or card.get("related_memories") or card.get("summary")):
         return None
     coverage, observation = item.get("coverage"), item.get("file_observation")
+    if (group_gaps and not card.get("files") and not item.get("_changed_file_paths")
+            and not card.get("file_version_changed") and item.get("file_state_changed")
+            and isinstance(observation, dict) and observation.get("reason") == "file_identity_unavailable"
+            and str(item.get("_uncertainty_token")).startswith("identity:")
+            and isinstance(coverage, dict) and item.get("type") in {"file_change", "work_summary", "public_summary"}
+            and item.get("state") in {"unknown", "succeeded", "call_completed", "model_reported", "reported"}):
+        # Share only the wording. No path identity or version is inferred.
+        # Each unsuppressed member keeps its own uncertainty token.
+        return ("identity_missing", item["type"], coverage.get("truncated"), coverage.get("full_original_available"),
+                {k: v for k, v in card.items() if k not in {"memory_id", "revision"}})
+    if (item.get("type") != "file_change" or item.get("validation_level") != "tool_observed"
+            or item.get("state") not in {"unknown", "succeeded", "call_completed"}):
+        return None
     states, files = item.get("file_state"), item.get("files")
     changed = item.get("_changed_file_paths")
     unverified = item.get("_unverified_file_paths") or []
@@ -329,6 +340,8 @@ def join_recheck(identity, item, card, delivered, lines, available):
         combined = dict(card, memory_id=previous["memory_id"], revision=previous["revision"],
                         related_memories=[{"memory_id": m["memory_id"], "revision": m["revision"]}
                                           for m in [*members[1:], item]])
+        if not card.get("files"):
+            combined["recheck"] = "使用前分别核对各记录的文件范围。"
         note = "[工作历史] " + encode(combined)
         # The contiguous work lines correspond one-to-one with delivered.
         extra = len(note) - len(lines[-offset])
@@ -655,7 +668,7 @@ class FileNoticeGate:
 
     def annotate(self, item):
         """Use the trusted context owner, never an identity from a recall item."""
-        previous = self.r.db.execute("SELECT source_version,file_state FROM work_exposures "
+        previous = self.r.db.execute("SELECT source_version,file_state,method,delivery FROM work_exposures "
             "WHERE project=? AND conversation=? AND agent=? AND memory_id=?",
             (self.project, self.conversation, self.agent, item["memory_id"])).fetchone()
         item["_same_exposed_source"] = bool(previous and previous["source_version"] == item["source_version"])
@@ -664,9 +677,36 @@ class FileNoticeGate:
         item["_pending_source_risk"] = bool(previous and item.get("_source_risk_kind") in SOURCE_RISK_KINDS
                                              and previous["source_version"] != item["source_version"])
         fallback = json.loads(previous["file_state"]) if previous and previous["file_state"] else {}
-        mark_file_transition(item, displayed_file_baseline(self.r, self.project, self.conversation,
-                                                         self.agent, item, fallback, self.observer_checkout))
+        baseline = displayed_file_baseline(self.r, self.project, self.conversation, self.agent, item,
+                                           fallback, self.observer_checkout)
+        mark_file_transition(item, baseline)
+        item.pop("_prior_file_version", None)
+        files = item.get("files", ())
+        if (item["_same_exposed_source"] and previous["method"] == "hook"
+                and previous["delivery"] == "persistent" and len(baseline) == 1
+                and item.get("type") == "file_change" and item.get("state") == "unknown"
+                and item.get("validation_level") == "tool_observed" and item.get("files_count") == len(files) == 1
+                and files[0].get("relation") == "write_target"
+                and (item.get("file_observation") or {}).get("complete") and file_notice(item)):
+            item["_prior_file_version"] = baseline
         return item
+
+    def concise_write_notice(self, item, card):
+        """Shorten the wording only after this scope saw the preceding version."""
+        prior = item.get("_prior_file_version")
+        files = card.get("files", ())
+        if (not prior or any(member.get("_prior_file_version") != prior or member["file_state"] != item["file_state"]
+                             for member in item.get("_notice_members", ()))
+                or not card.get("file_version_changed") or len(files) != 1
+                or files[0].get("relation") != "write_target" or files[0].get("version_changed") is not True
+                or visible_file_keys(card) != prior.keys() or not self.covered_paths(prior)):
+            return card
+        # The top-level flags apply unambiguously to the single visible path.
+        # Keep the original identity, evidence, read contract and coverage.
+        path = {k: v for k, v in files[0].items() if k in ("path", "checkout_key")}
+        result = dict(card, files=[path], title="写入目标的元数据再次变化，使用前请复核")
+        result.pop("recheck", None)
+        return result
 
     def _keys(self, item):
         from .runtime import digest

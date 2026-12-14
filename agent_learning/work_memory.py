@@ -671,10 +671,11 @@ def _identity_reminder(item, row, stored, unresolved, scope, *, focus_id, focus_
                    for path in unresolved)
 
 
-def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_summary=False):
+def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_summary=False,
+                            task=None, observer=None, previous_checkout=None):
     """Keep passive file changes pending for a task that actually uses the source."""
     from .work_notice_delivery import file_notice, SOURCE_RISK_KINDS
-    if not task_id or row["task_id"] == task_id:
+    if not task_id:
         return False
     # Leaving a checkout does not establish a file change. A manual expansion
     # of the warning also cannot turn it into a change in the new checkout.
@@ -688,6 +689,18 @@ def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_
         and observation.get("reason") == "file_state_unverified"
         and observation.get("total_count") == observation.get("checked_count") == len(files) > 0
         and all(f.get("current_version", {}).get("status") == "outside_workspace" for f in files))
+    if row["task_id"] == task_id:
+        # A task can continue in a second worktree. Defer only automatic
+        # observations verified in their own former primary. Losing a linked
+        # root inside the same checkout is still a real availability warning.
+        if (not outside or not task or not observer or not previous_checkout or observer == previous_checkout
+                or row["shown_method"] != "hook" or row["shown_delivery"] != "persistent"
+                or row["workspace_key"] != previous_checkout or row["task_revision"] != task["revision"]
+                or not _same_exposure_task(row["shown_task"], task)
+                or not all(f.get("checkout_key") == previous_checkout
+                           and item["_previous_file_status"].get(_file_focus_key(f)) == "stat_observed"
+                           for f in files)):
+            return False
     if not outside and row["shown_method"] != "hook":
         return False
     if not outside and not repeated_summary and (item.get("type") != "file_change" or item.get("state") != "unknown"
@@ -1664,7 +1677,8 @@ class WorkMemoryMixin:
             failed_owners = set(getattr(self, "_work_file_schedule_failures", ()))
             cursors = getattr(self, "_work_file_check_fallback", {})
             rows = self.db.execute("SELECT m.*,x.source_version AS shown_version,x.file_state AS shown_file_state,"
-                                   "x.task_key AS shown_task,x.method AS shown_method FROM work_exposures x "
+                                   "x.task_key AS shown_task,x.method AS shown_method,x.delivery AS shown_delivery "
+                                   "FROM work_exposures x "
                                    "JOIN work_memories m ON m.project=x.project AND m.id=x.memory_id "
                                    "WHERE x.project=? AND x.conversation=? AND x.agent=? ORDER BY x.created DESC LIMIT ?",
                                    (project, conversation, agent_id or "", WORK_EXPOSURE_OWNER_LIMIT)).fetchall()
@@ -1811,7 +1825,8 @@ class WorkMemoryMixin:
                     repeated = (focus_id and str(prior).startswith("summary:")
                                 and prior == _notice_gate.summary_uncertainty_token(item))
                     if _unrelated_prior_notice(row, item, focus_id, _focus_paths, focus_query,
-                                               repeated_summary=repeated):
+                                               repeated_summary=repeated, task=task, observer=primary,
+                                               previous_checkout=stored.get("primary_checkout")):
                         # The original baseline remains pending. Independent
                         # query/file recall can still select this source.
                         continue
@@ -1996,6 +2011,12 @@ class WorkMemoryMixin:
                         continue
                 if _notice_gate is not None and _notice_gate.deferred(item):
                     continue
+                if (compact and not agent_id and delivery == "persistent" and len(result) < 2
+                        and not (links or handoff_only or handoff_scope or file_changed or file_unseen)
+                        and previous and self._work_handoff_usable(item)):
+                    from .compact_progress import repeated_background
+                    if repeated_background(previous, item, body, task_state, context_epoch, first=not result):
+                        item["_previous_background_at"] = previous["created"]
                 result.append(item)
                 seen.add(item["memory_id"])
                 if parent:

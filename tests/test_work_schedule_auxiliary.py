@@ -63,17 +63,98 @@ class WorkScheduleAuxiliaryTests(unittest.TestCase):
         return self.runtime.work_exposure_updates(self.project, "reader", workspace=self.workspace)
 
     def seed_partial_receipt(self):
-        self.seed(1, files=3)
-        memory, paths = self.memories[0]
-        saved = json.loads(self.runtime.db.execute("SELECT file_states FROM work_file_check_schedule").fetchone()[0])
-        self.assertEqual(len(saved), 3)
-        del saved[next(key for key in saved if key.endswith(":" + paths[2].name))]
-        self.runtime.db.execute("UPDATE work_file_check_schedule SET file_states=?", (json.dumps(saved),))
-        return memory, paths
+        self.seed_partial_receipts(1)
+        return self.memories[0]
+
+    def seed_partial_receipts(self, count):
+        self.seed(count, files=3)
+        for memory, paths in self.memories:
+            row = self.runtime.db.execute("SELECT file_states FROM work_file_check_schedule WHERE memory_id=?",
+                                          (memory,)).fetchone()
+            saved = json.loads(row[0])
+            self.assertEqual(len(saved), 3)
+            del saved[next(key for key in saved if key.endswith(":" + paths[2].name))]
+            self.runtime.db.execute("UPDATE work_file_check_schedule SET file_states=? WHERE memory_id=?",
+                                    (json.dumps(saved), memory))
 
     def tool_context(self, *, query="", raw=None):
         return self.runtime._context(self.project, "reader", query=query, workspace=self.workspace,
                                      raw=raw, tool_only=True)
+
+    def test_identity_gaps_share_wording_but_keep_independent_receipts_and_baselines(self):
+        self.seed_partial_receipts(9)
+        db = self.runtime.db
+        self.runtime.config["work_memory"].update(max_items=3, max_context_chars=600)
+        sql = "SELECT memory_id,file_state FROM work_exposures WHERE conversation='reader' ORDER BY memory_id"
+        before = db.execute(sql).fetchall()
+        shown = []
+        for _ in range(3):
+            text = self.tool_context()
+            self.assertLessEqual(len(text), 600)
+            self.assertNotIn("item", text)
+            self.assertEqual(text.count("[工作历史] "), 1)
+            card = json.loads(text.split("[工作历史] ")[1])
+            self.assertTrue(card["source_files_unverified"] and card["read_required"])
+            self.assertNotIn("files", card)
+            self.assertEqual(len(card["related_memories"]), 2)
+            shown.extend(m["memory_id"] for m in [card, *card["related_memories"]])
+        self.assertCountEqual(shown, [m for m, _ in self.memories])
+        self.assertEqual(self.tool_context(), "")
+        self.assertEqual(before, db.execute(sql).fetchall())
+        receipts = db.execute("SELECT COUNT(DISTINCT uncertainty_token) FROM work_file_check_schedule "
+                              "WHERE conversation='reader' AND uncertainty_token LIKE 'identity:%'").fetchone()
+        self.assertEqual(receipts[0], 9)
+        for row in db.execute("SELECT cards FROM context_output_observations WHERE conversation='reader'"):
+            entry, = json.loads(row[0])
+            self.assertEqual((entry["member_count"], entry["file_warning"]), (3, "identity_missing"))
+            self.assertNotIn("file_state_digest", entry)
+        # A later transition on one of the checked files belongs only to its own source.
+        affected = shown[1]
+        path = dict(self.memories)[affected][0]
+        path.write_text("new evidence", encoding="utf-8")
+        notice = self.tool_context()
+        self.assertIn(affected, notice)
+        self.assertIn(path.name, notice)
+        self.assertNotIn("related_memories", notice)
+
+    def test_tight_budget_keeps_undisplayed_identity_warnings_pending(self):
+        self.seed_partial_receipts(3)
+        self.runtime.config["work_memory"]["max_context_chars"] = 380
+        first = self.tool_context()
+        self.assertNotIn("related_memories", first)
+        shown = {m for m, _ in self.memories if m in first}
+        self.assertEqual(len(shown), 1)
+        rows = self.runtime.db.execute("SELECT memory_id FROM work_file_check_schedule WHERE conversation='reader' "
+                                       "AND uncertainty_token LIKE 'identity:%'")
+        self.assertEqual({row[0] for row in rows}, shown)
+        self.runtime.config["work_memory"]["max_context_chars"] = 600
+        second = self.tool_context()
+        self.assertEqual({m for m, _ in self.memories if m in second}, {m for m, _ in self.memories} - shown)
+        self.assertEqual(self.tool_context(), "")
+
+    def test_gap_grouping_cannot_mix_risks_known_transitions_or_evidence_levels(self):
+        from agent_learning.work_notice_delivery import recheck_identity
+        item = dict(type="work_summary", state="model_reported", completion="complete",
+                    file_state_changed=True, file_state_unverified=True, source_version="same",
+                    _same_exposed_source=True, _uncertainty_token="identity:observed",
+                    file_observation={"reason": "file_identity_unavailable"},
+                    coverage={"full_original_available": True}, _changed_file_paths=[])
+        card = dict(reference_role="source_update", source_files_unverified=True, read_required=True,
+                    state="model_reported", validation_level="model_reported")
+        identity = recheck_identity(item, card, group_gaps=True)
+        self.assertIsNotNone(identity)
+        self.assertIsNone(recheck_identity(item, card))  # No ephemeral batching.
+        for update in ({"source_changed": True}, {"pending_counterexample_count": 1},
+                       {"_changed_file_paths": ["observed.py"]}, {"_source_risk_kind": "source_failed"},
+                       {"_same_exposed_source": False}, {"_uncertainty_token": None},
+                       {"published_knowledge_risk": ["revoked"]}, {"candidate_reference_risk": True}):
+            with self.subTest(update=update):
+                self.assertIsNone(recheck_identity({**item, **update}, card, group_gaps=True))
+        self.assertNotEqual(identity, recheck_identity(dict(item, coverage={"truncated": True}),
+                                                      card, group_gaps=True))
+        for update in ({"state": "unknown", "validation_level": "tool_observed"},
+                       {"task_binding_known": False}, {"files": [{"path": "current.py"}]}):
+            self.assertNotEqual(identity, recheck_identity(item, {**card, **update}, group_gaps=True))
 
     def test_unchanged_legacy_warning_does_not_repeat_on_progress_writes(self):
         memory, _ = self.seed_partial_receipt()

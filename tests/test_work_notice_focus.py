@@ -113,6 +113,90 @@ class WorkNoticeFocusTests(unittest.TestCase):
         self.change("alpha.py", "updated")
         self.assertTrue(self.context(2, path="alpha.py"))
 
+    def test_same_task_switch_waits_for_actual_file_use_without_acknowledging_a_change(self):
+        source = self.observed_write("alpha.py")
+        baseline = self.exposure(source)
+        other = self.root / "other-checkout"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            self.assertEqual(self.context(query="继续推进", tool_only=False), [])
+            self.assertEqual(self.context(1, path="unrelated.py"), [])
+        self.assertEqual(self.exposure(source), baseline)
+        self.assertEqual(self.context(2), [])
+        self.change("alpha.py", "actual change")
+        changed, = self.context(3)
+        self.assertTrue(changed["file_version_changed"])
+        with patch.object(self, "workspace", other):
+            self.assertEqual(self.context(40, path="unrelated.py"), [])
+            named, = self.context(41, query="查看 alpha.py 的版本", tool_only=False)
+            self.assertTrue(named["source_files_unverified"])
+            self.assertIn("checkout_key", named["files"][0])
+
+    def test_same_task_switch_preserves_manual_or_untrusted_observations(self):
+        self.observed_write("alpha.py", method="mcp")
+        self.observed_write("beta.py")
+        other = self.root / "other-checkout"
+        other.mkdir()
+        with self.r.transaction():
+            self.r.db.execute("UPDATE work_exposures SET task_key='{}' WHERE method='hook'")
+        with patch.object(self, "workspace", other):
+            cards = self.context(path="unrelated.py")
+        self.assertCountEqual([path["path"] for card in cards if card.get("source_files_unverified")
+                               for path in card["files"]], ["alpha.py", "beta.py"])
+
+    def test_repeated_verified_write_shrinks_without_losing_version_or_silencing_risks(self):
+        source = self.observed_write("alpha.py")
+        self.change("alpha.py", "first change")
+        initial, = self.context()
+        self.assertIn("recheck", initial)
+        self.change("alpha.py", "second distinct change")
+        shorter, = self.context(31)
+        self.assertLess(len(encode(shorter)), len(encode(initial)) - 60)
+        self.assertEqual(shorter["files"], [{"path": "alpha.py"}])
+        self.assertIn("复核", shorter["title"])
+        for key in ("memory_id", "revision", "state", "validation_level", "read_required", "reference_role",
+                    "file_version_changed", "file_state_changed"):
+            self.assertEqual(shorter[key], initial[key])
+        self.assertEqual(shorter["memory_id"], source["memory_id"])
+        self.assertEqual(self.context(62), [])
+        (self.workspace / "alpha.py").unlink()
+        missing, = self.context(63)
+        self.assertTrue(missing["source_files_unverified"])
+        self.assertIn("recheck", missing)
+        self.restore("alpha.py")
+        recovered, = self.context(64)
+        self.assertIn("recheck", recovered)
+        self.assertFalse(recovered.get("file_version_changed"))
+        self.change("alpha.py", "new change after restoration")
+        self.assertIn("recheck", self.context(95)[0])
+
+    def test_prior_version_cannot_shorten_first_notice_in_new_context(self):
+        self.observed_write("alpha.py")
+        self.change("alpha.py", "first change")
+        self.context()
+        self.change("alpha.py", "new change after compact")
+        card, = self.context(31, compact=True, tool_only=False)
+        self.assertTrue(card["file_version_changed"])
+        self.assertIn("recheck", card)
+
+    def test_grouped_repeated_writes_keep_all_source_ids_and_manual_boundaries(self):
+        first = self.observed_write("alpha.py")
+        self.change("alpha.py", "first edit")
+        self.assertIn("recheck", self.context()[0])
+        second = self.observed_write("alpha.py")
+        self.change("alpha.py", "another edit")
+        card, = self.context(31)
+        self.assertEqual(card["files"], [{"path": "alpha.py"}])
+        self.assertCountEqual([c["memory_id"] for c in (card, *card["related_memories"])],
+                              [first["memory_id"], second["memory_id"]])
+        self.assertEqual(self.exposure(first), self.exposure(second))
+        self.assertEqual(self.context(62), [])
+        self.observed_write("alpha.py", method="mcp")
+        self.change("alpha.py", "third distinct edit")
+        full, = self.context(93)
+        self.assertIn("recheck", full)
+        self.assertEqual(full["files"][0]["relation"], "write_target")
+
     def test_foreign_checkout_does_not_make_old_edits_current(self):
         from agent_learning.work_memory import _unrelated_prior_notice
         row = {"task_id": "old", "shown_task": '{"id":"current"}', "shown_method": "mcp"}

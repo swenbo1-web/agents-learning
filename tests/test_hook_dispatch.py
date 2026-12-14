@@ -1,6 +1,7 @@
 """Hook 故障策略与真实入口检查；隔离数据目录，不启用宿主或模型。"""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -52,21 +53,21 @@ class HookDispatchTests(unittest.TestCase):
         runtime.handle_hook.return_value = {} if response is None else response
         runtime.handle_hook.side_effect = hook_error
         factory = Mock(return_value=runtime, side_effect=runtime_error)
-        release = types.ModuleType("agent_learning.release")
-        release.validate_entry = Mock(side_effect=validation_error)
+        from agent_learning import release
+        validator = Mock(side_effect=validation_error)
         with patch.dict(os.environ, environment or self.environment, clear=True), \
                 patch.object(dispatch.sys, "stdin", types.SimpleNamespace(buffer=buffer or io.BytesIO(body))), \
                 patch.object(dispatch.sys, "stdout", output), \
                 patch("agent_learning.project_admission.require_project_installation",
                       return_value={"workspace": str(self.workspace)}), \
-                patch.dict(sys.modules, {"agent_learning.release": release}), \
+                patch.object(release, "validate_entry", validator), \
                 patch("agent_learning.runtime.Runtime", factory):
             code = dispatch.main(arguments if arguments is not None else ["--event", "PreToolUse"])
         self.assertEqual(code, 0)
         wire = output.getvalue()
         self.assertEqual(len(wire.splitlines()), 1)
         self.assertNotIn("private-fault-detail", wire)
-        return json.loads(wire), runtime, factory, release
+        return json.loads(wire), runtime, factory, validator
 
     def assert_denied(self, result, classification):
         output = result["hookSpecificOutput"]
@@ -94,6 +95,84 @@ class HookDispatchTests(unittest.TestCase):
         buffer.read.assert_called_once_with(dispatch.MAX_INPUT_BYTES + 1)
         self.assert_denied(result, "input_too_large")
         factory.assert_not_called()
+
+    def image_post(self, size, *, fill="A", mime="application/octet-stream", **overrides):
+        event = dict(self.event, hook_event_name="PostToolUse", tool_name="view_image",
+                     tool_input={"path": "preview.png"}, tool_response=[{
+                         "type": "input_image", "detail": "auto",
+                         "image_url": f"data:{mime};base64," + fill * size,
+                     }])
+        event.update(overrides)
+        return json.dumps(event).encode()
+
+    def test_image_post_keeps_identity_and_digest_only_above_and_below_limit(self):
+        def send(body):
+            result, runtime, _, _ = self.invoke(body, arguments=["--event", "PostToolUse"])
+            self.assertEqual(result, {})
+            event = runtime.handle_hook.call_args.args[0]
+            self.assertEqual(event["tool_use_id"], "call-a")
+            self.assertEqual(event["tool_input"], {"path": "preview.png"})
+            part, = event["tool_response"]
+            self.assertEqual(part["type"], "input_image")
+            self.assertEqual(part["detail"], "auto")
+            url = json.loads(body)["tool_response"][0]["image_url"]
+            self.assertEqual(part["image_url"], "sha256:" + hashlib.sha256(url.encode()).hexdigest())
+            self.assertNotIn("success", event)
+            self.assertLess(len(json.dumps(event)), 1024)
+            self.assertNotIn("base64,", json.dumps(event))
+            return event
+
+        body = self.image_post(2_150_812)
+        self.assertGreater(len(body), dispatch.MAX_INPUT_BYTES)
+        self.assertEqual(send(body), send(body))
+        self.assertNotEqual(send(body), send(self.image_post(2_150_812, fill="B")))
+        send(self.image_post(4096, mime="image/png"))
+
+    def test_small_mixed_image_result_preserves_text_and_error_without_binary_content(self):
+        event = json.loads(self.image_post(2048))
+        warning = {"type": "text", "text": "preview was incomplete"}
+        event["tool_response"].extend([warning, dict(event["tool_response"][0])])
+        event["error"] = "decode failed"
+        result, runtime, _, _ = self.invoke(json.dumps(event).encode(), arguments=["--event", "PostToolUse"])
+        self.assertEqual(result, {})
+        recorded = runtime.handle_hook.call_args.args[0]
+        self.assertEqual(recorded["error"], event["error"])
+        self.assertEqual(recorded["tool_response"][1], warning)
+        self.assertNotIn("base64,", json.dumps(recorded))
+
+    def test_exact_image_wire_limit_and_header_order(self):
+        body = self.image_post(dispatch.MAX_INPUT_BYTES, mime="image/webp")
+        event = dict(reversed(list(json.loads(body).items())))
+        body = b"\xef\xbb\xbf" + json.dumps(event).encode()
+        with patch.object(dispatch, "MAX_IMAGE_INPUT_BYTES", len(body)):
+            result, runtime, _, _ = self.invoke(body, arguments=["--event", "PostToolUse"])
+            self.assertEqual(result, {})
+            runtime.handle_hook.assert_called_once()
+            output, _, factory, _ = self.invoke(body + b" ", arguments=["--event", "PostToolUse"])
+            self.assertIn("input_too_large", output["systemMessage"])
+            factory.assert_not_called()
+
+    def test_oversize_exception_is_limited_to_one_well_formed_image_post(self):
+        size = dispatch.MAX_INPUT_BYTES
+        body = self.image_post(size)
+        for invalid in (
+            self.image_post(size, tool_name="Bash"),
+            self.image_post(size, hook_event_name="Stop"),
+            self.image_post(size, mime="text/plain"),
+            self.image_post(size, fill="!"),
+            self.image_post(size, extra="x" * size),
+            self.image_post(size, tool_response=[], extra=json.loads(body)["tool_response"]),
+            body.replace(b'"input_image"', b'"text"'),
+            body.replace(b'"tool_name":', b'"tool_name":"Bash","tool_name":'),
+            body[:-1],
+        ):
+            output, _, factory, _ = self.invoke(invalid, arguments=["--event", "PostToolUse"])
+            self.assertIn("input_", output["systemMessage"])
+            factory.assert_not_called()
+        with patch.object(dispatch, "MAX_IMAGE_INPUT_BYTES", len(body) - 1):
+            output, _, factory, _ = self.invoke(body, arguments=["--event", "PostToolUse"])
+            self.assertIn("input_too_large", output["systemMessage"])
+            factory.assert_not_called()
 
     def test_deeply_nested_json_is_a_safe_input_failure(self):
         result, _, factory, _ = self.invoke(
@@ -158,12 +237,12 @@ class HookDispatchTests(unittest.TestCase):
                 runtime.close.assert_called_once()
 
     def test_release_guard_runs_before_runtime_and_fails_closed(self):
-        result, _, factory, release = self.invoke(
+        result, _, factory, validator = self.invoke(
             arguments=["--event", "PreToolUse", "--hook-mode", "enforce"],
             validation_error=ValueError("private-fault-detail"))
         self.assert_denied(result, "release_unverified")
         factory.assert_not_called()
-        release.validate_entry.assert_called_once_with(dispatch.__file__)
+        validator.assert_called_once_with(dispatch.__file__)
 
     def test_posttool_failure_remains_informational_under_enforcement(self):
         body = json.dumps(dict(self.event, hook_event_name="PostToolUse")).encode("utf-8")
@@ -220,6 +299,25 @@ class HookDispatchTests(unittest.TestCase):
         self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn("当前任务状态", result["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertTrue((self.home / "runtime.sqlite3").is_file())
+
+    def test_real_image_post_closes_operation_without_storing_image_or_claiming_success(self):
+        self.event.update(tool_name="view_image", tool_input={"path": "preview.png"})
+        self.run_entry(["--event", "PreToolUse", "--hook-mode", "observe"])
+        self.event = json.loads(self.image_post(2_150_812))
+        for _ in range(2):
+            result = self.run_entry(["--event", "PostToolUse", "--hook-mode", "observe"])
+            self.assertNotIn("systemMessage", result)
+        db = sqlite3.connect(self.home / "runtime.sqlite3")
+        self.addCleanup(db.close)
+        row, = db.execute("SELECT o.state,o.observation,o.conflict,e.type,e.payload FROM operations o "
+                          "JOIN events e ON e.id=o.last_event WHERE o.tool_name='view_image'")
+        state, observation, conflict, kind, payload = row
+        self.assertNotIn(state, ("started", "running", "succeeded"))
+        self.assertIn(observation, ("call_completed", "unknown"))
+        self.assertEqual((kind, conflict), ("PostToolUse", 0))
+        self.assertNotIn("base64,", payload)
+        self.assertIn("sha256:", payload)
+        self.assertEqual(db.execute("SELECT count(*) FROM events WHERE type='PostToolUse'").fetchone()[0], 1)
 
     def test_real_entry_observe_overrides_enforce_config(self):
         self.configure({"enforce_task_policy": True})
