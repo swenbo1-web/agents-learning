@@ -12,6 +12,7 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import re
 import stat
 
 
@@ -19,6 +20,8 @@ _MAX_ANCESTORS = 16
 _MAX_PATH_PARTS = 128
 _BACKEND_ENV = "ALP_CODEX_HOST_BACKEND"
 _MAX_SNAPSHOT_CHARS = 16384
+_STORE_PACKAGE = re.compile(
+    r"OpenAI\.Codex_[0-9]{1,5}(?:\.[0-9]{1,5}){3}_(?:x64|arm64)__2p2nqsd0c76g0", re.I | re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,38 @@ def _process_image(pid):
         return None
 
 
+def _store_backend(path):
+    return (len(path.parents) >= 4 and path.name.lower() == "codex.exe"
+            and path.parents[0].name.lower() == "resources" and path.parents[1].name.lower() == "app"
+            and path.parents[3].name.lower() == "windowsapps"
+            and _STORE_PACKAGE.fullmatch(path.parents[2].name) is not None)
+
+
+@lru_cache(maxsize=1)
+def _package_path_api():
+    """Cache the Windows function binding, never a package registration."""
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        lookup = ctypes.WinDLL("kernel32", use_last_error=True).GetPackagePathByFullName
+    except AttributeError as exc:
+        raise _unavailable() from exc
+    lookup.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.UINT), wintypes.LPWSTR]
+    lookup.restype = wintypes.LONG
+    return ctypes, wintypes, lookup
+
+
+def _registered_package_root(full_name):
+    """Look up only the observed Store package in the current user's registration."""
+    ctypes, wintypes, lookup = _package_path_api()
+    size = wintypes.UINT(32768)
+    buffer = ctypes.create_unicode_buffer(size.value)
+    if lookup(full_name, ctypes.byref(size), buffer) != 0 or not Path(buffer.value).is_absolute():
+        raise _unavailable()
+    return Path(buffer.value)
+
+
 def _backend_image(image):
     """Recognize the desktop's native backend layout, never the Codex UI.
 
@@ -118,6 +153,8 @@ def _backend_image(image):
     """
     path = Path(image)
     parents = path.parents
+    if _store_backend(path):
+        return True
     return (path.name.lower() == "codex.exe" and len(parents) >= 4
             and parents[1].name.lower() == "bin" and parents[2].name.lower() == "codex"
             and parents[3].name.lower() == "openai")
@@ -147,6 +184,14 @@ def _file_identity(path, workspace):
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode):
         raise _unavailable()
+    if _store_backend(path):
+        # A package on another volume can be registered via a WindowsApps
+        # alias. Match the package directory too: a hard link to the binary
+        # alone does not authenticate the surrounding application files.
+        package = _registered_package_root(path.parents[2].name)
+        if (not package.samefile(path.parents[2])
+                or not os.path.samestat(info, (package / "app" / "resources" / "codex.exe").stat())):
+            raise _unavailable()
     resolved = path.resolve(strict=True)
     try:
         resolved.relative_to(workspace)

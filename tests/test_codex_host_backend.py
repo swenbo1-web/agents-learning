@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_learning import admin_providers as providers, host_cli
+from agent_learning.admin_queue import record_executor_failure
 from agent_learning.runtime import Runtime
 
 
@@ -85,6 +86,94 @@ class CodexHostBackendTests(unittest.TestCase):
                 self.assertEqual(result["executable_source"], "host_ancestor")
                 self.assertEqual(result["launch_kind"], "executable")
         self.which.assert_not_called()
+
+    def test_store_backend_follows_registered_live_image_across_hook_exit(self):
+        for arch in ("x64", "arm64"):
+            package = self.root / "WindowsApps" / f"OpenAI.Codex_26.1209.5187.0_{arch}__2p2nqsd0c76g0"
+            exe = self.executable(package / "app" / "resources" / "codex.exe")
+            self.images[self.backend_pid] = replace(self.images[self.backend_pid], image=str(exe))
+            with self.subTest(arch=arch), patch.object(host_cli, "_registered_package_root", return_value=package) as find:
+                for command in (["codex"], providers.codex_http_command()):
+                    self.assertEqual(self.resolve(command)["args"], [str(exe), *command[1:]])
+                find.assert_called_with(package.name)
+                env = host_cli.codex_background_environment(os.environ, windows=True)
+                with patch.dict(os.environ, env), patch.dict(self.images, {self.pid: None}):
+                    self.assertEqual(self.resolve()["args"], [str(exe)])
+                    find.return_value = self.root / "different"
+                    self.unavailable()
+        self.which.assert_not_called()
+
+    def test_store_backend_fails_closed_on_mismatched_or_unavailable_registration(self):
+        package = self.root / "WindowsApps" / "OpenAI.Codex_26.1.2.0_x64__2p2nqsd0c76g0"
+        exe = self.executable(package / "app" / "resources" / "codex.exe")
+        self.images[self.backend_pid] = replace(self.images[self.backend_pid], image=str(exe))
+        other = self.root / "different"
+        self.executable(other / "app" / "resources" / "codex.exe")
+        with patch.object(host_cli, "_registered_package_root", return_value=other) as find:
+            self.unavailable()
+            find.side_effect = OSError("package removed")
+            self.unavailable()
+            env = host_cli.codex_background_environment(os.environ, windows=True)
+            self.assertEqual(env[host_cli._BACKEND_ENV], "unavailable")
+
+    def test_store_backend_recovers_same_model_without_clearing_path_refusals(self):
+        runtime = Runtime(self.root / "home")
+        self.addCleanup(runtime.close)
+        project = runtime.project(self.workspace)
+        runtime.admin_configure(project, True, model_mode="fixed", model="test-model", command=["codex"])
+        package = self.root / "WindowsApps" / "OpenAI.Codex_26.1.2.0_x64__2p2nqsd0c76g0"
+        exe = self.executable(package / "app" / "resources" / "codex.exe")
+        original = providers.resolve_command
+        with patch.object(providers, "resolve_command", side_effect=lambda command: original(command, _windows=True)), \
+                patch.object(host_cli, "_registered_package_root", return_value=package), \
+                patch("subprocess.Popen") as launch:
+            self.images[self.backend_pid] = replace(self.images[self.backend_pid], image=str(self.path_cli))
+            previous = runtime.resolve_admin_executor(project)
+            for _ in range(8):
+                record_executor_failure(runtime, project, previous, "model_unavailable")
+            self.assertEqual(runtime.admin_routing_status(project)["reason"], "model_change_required")
+            self.images[self.backend_pid] = replace(self.images[self.backend_pid], image=str(exe))
+            status = runtime.admin_routing_status(project)
+            self.assertTrue(status["ready"])
+            self.assertEqual(status["executor"]["model"], previous["model"])
+            self.assertNotEqual(status["executor"]["launcher_signature"], previous["launcher_signature"])
+            self.images[self.backend_pid] = replace(self.images[self.backend_pid], image=str(self.path_cli))
+            self.assertEqual(runtime.admin_routing_status(project)["backoff"]["failures"], 8)
+            launch.assert_not_called()
+
+    def test_store_registration_requires_matching_directory_and_file_identities(self):
+        package = self.root / "WindowsApps" / "OpenAI.Codex_26.1.2.0_x64__2p2nqsd0c76g0"
+        exe = self.executable(package / "app" / "resources" / "codex.exe")
+        alias = self.root / "registered" / package.name
+        registered = alias / "app" / "resources" / "codex.exe"
+        registered.parent.mkdir(parents=True)
+        try:
+            os.link(exe, registered)
+        except OSError:
+            self.skipTest("hard links unavailable")
+        self.images[self.backend_pid] = replace(self.images[self.backend_pid], image=str(exe))
+        with patch.object(host_cli, "_registered_package_root", return_value=alias):
+            self.unavailable()
+            # Simulate the same package registered through a volume alias.
+            with patch.object(Path, "samefile", return_value=True) as same:
+                self.assertEqual(self.resolve()["args"], [str(exe)])
+                same.assert_called_with(package)
+                registered.unlink()
+                self.executable(registered)
+                self.unavailable()
+
+    def test_store_layout_does_not_accept_arbitrary_package_or_ui(self):
+        package = "OpenAI.Codex_26.1.2.0_x64__2p2nqsd0c76g0"
+        for folder, name, relative in (
+                ("WindowsApps", package.replace("2p2nqsd0c76g0", "other"), "app/resources/codex.exe"),
+                ("WindowsApps", package.replace("26.1.2.0", "latest"), "app/resources/codex.exe"),
+                ("WindowsApps", package, "app/codex.exe"),
+                ("WindowsApps", package, "app/ChatGPT.exe"),
+                ("other", package, "app/resources/codex.exe")):
+            image = self.root / folder / name / relative
+            self.images[self.backend_pid] = replace(self.images[self.backend_pid], image=str(image))
+            with self.subTest(image=image):
+                self.assertEqual(self.resolve()["args"], [str(self.path_cli)])
 
     def test_hint_has_priority_without_reading_the_process_chain(self):
         with patch.dict(os.environ, {"CODEX_CLI_PATH": str(self.path_cli)}):
