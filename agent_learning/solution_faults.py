@@ -12,7 +12,9 @@ _INVERSE_ACTION = re.compile(r"(?:取消|解除|撤销|撤回|退出)\s*$")
 _DISCARD_ACTION = re.compile(
     r"(?:(?<!不要)忽略|跳过|不管|不处理|不是|并非|"
     r"(?:不要|不用|不必|无需|别|先不|暂不)再?(?:管|看|分析|排查|处理|检查|关注))\s*$")
-_DONE = r"(?:(?:已经?|早就|刚刚?)(?:解决|修复|修好|恢复|处理完(?:成)?)|不用再管)了?"
+_RESOLUTION = r"(?:解决|修复|修好|恢复|消失|处理(?:好|完(?:成)?))"
+# “现在处理好” is a request. A time word alone does not establish completion.
+_DONE = rf"(?:(?:已经?|早就|刚刚?){_RESOLUTION}了?|(?:刚才|昨天|今天|现在|目前){_RESOLUTION}了|不用再管了?)"
 CLOSED = re.compile(_DONE + r"$|\s(?:is|was|has been) (?:fixed|resolved)\.?$", re.I)
 _REOPENED = re.compile(r"(" + _DONE + r")[，,]\s*(?:但是?|不过)?(?=(?:现在|刚才|今天)?(?:又|再[次度]?|仍然)?复现)")
 QUALIFIER = re.compile(r"如果|假如|是否|能否|除非|不要忽略|还[没未]|尚未|但|而是|改为|仍需|仍然|不确定|再查|然后|复现")
@@ -52,7 +54,14 @@ _ORDINAL = re.compile(r"第[一二三四五六七八九十百0-9]{1,6}[\u3400-\u
 # result. These are *targets* of edits, unlike "提示超时，怎么排查？".
 ARTEFACT = re.compile(
     r"翻译|(?:翻|转|改写?|译)[成为](?:简体|繁体)?[中英日俄德法韩西][文语]|演练脚本|调研问卷"
-    r"|(?:单测|测试|工单|用例)(?:名称|标题)|(?:名叫|名为).{1,48}演示"
+    r"|(?:单测|测试|工单|用例)(?:名称|标题|名(?=$|[，,。！？]))|(?:名叫|名为).{1,48}演示"
+    r"|(?:放|写|填|插)[到进入][^，,。；;！？\n]{0,12}文档(?:中|里)?(?:用作|作为|做|当)(?:示例|反例|样例)"
+    r"|这(?:句话|段话|条提示|条报错)(?:做成|改为|翻成|改成)多语言"
+    r"|(?:给|为)[^，,。；;！？\n]{1,48}(?:添加|增加|加)(?:一?[张个])?(?:插图|复制按钮)"
+    r"|(?:设计|写|新增|生成)[^，,。；;！？\n]{1,48}的错误提示"
+    r"|(?:的|这条)提示(?:(?:改|调)(?:大|小|短|长)|缩短|缩小|放大|加长)"
+    r"|(?:改|调整|修改)[^，,。；;！？\n]{1,48}的默认设置"
+    r"|(?:设置|调整|修改)[^，,。；;！？\n]{1,48}(?:失效|过期|超时)时间(?:为|至|到|设为)"
     r"|这(?:句话|段话|段文字)(?:放|添|加|写|插)[到进入](?:示例|样例|文档|测试|用例)"
     r"|(?:文案|提示(?:文字|窗口)|图标|统计).{0,10}(?:改|调整|调大|缩短|放大|设计)"
     r"|(?:写|改|设计|增加|新增|添加|生成|调大|缩小).{0,48}(?:文案|图标|统计|提示文字|提示窗口)"
@@ -64,13 +73,19 @@ _CLAUSE_BREAK = re.compile(r"([，,。；;！!？?\r\n]|但(?!是?(?:又|再))�
 _DENIAL = re.compile(r"(?:并非|不是|没有|并未|没|未|不再|无|不|排除|否认|(?:no|without|not) )\s*$")
 _UNCERTAIN = re.compile(r"是否|是不是|有没有|不确定")
 _HEALTHY = re.compile(r"(?<![不未没])(?<!没有)(?:正常|成功|正确)|没(?:有)?问题|还在$|并未")
+_RESOLVED_REPLY = re.compile(
+    r"(?:(?:目前|现在|后来|刚才|已经?)(?:都|也|已经?)?(?:正常了|好了|恢复了|解决了|处理好了|不再出现了)"
+    r"|(?:是|那是)?(?:上周|上次|昨天|以前)的(?:问题|事)?)")
+_REVISIT = re.compile(r"^(?:但(?:是)?|不过)?(?:今天|现在|刚才|我想|帮我|请)?(?:又|再次|仍然|还是|复现|复盘|追溯|为什么)")
 _ADVERBS = re.compile(r"(?:却|还|也)?(?:一直|始终|仍然?|经常|总是|偶尔|有时|还是|依然)?")
 _OTHER_OPERATION = re.compile(r"(?:删除|关闭|编辑|打印)\s*$")
 _NEGATED_RESULT = re.compile(r"^(?:并没有复现|没有再复现|并?不是(?:报错|异常|故障|问题))了?$")
 _TIMEOUT_SETTING = re.compile(r"^的?(?:时间|时长|参数|配置|阈值|上限|默认值)")
 _DESIRED_RESULT = re.compile(r"^(?:是|属于)(?:新|业务|产品|正常|预期的?)?(?:需求|功能|行为|效果|结果)")
-_NEXT_STEP = re.compile(r"^(?:成功|完成|结束|完)?(?:[以之]?后|再|接着|随后|然后)|^(?:成功|完成|结束|完)")
-_SAME_RESULT = re.compile(r"了?(?:才|就|却|又|也|还是|仍然?|一直|总是|经常|偶尔)?(?:报|提示|显示|返回)?了?")
+_SAME_RESULT = re.compile(
+    r"(?:时|的时候|过程中|(?:成功|完成|结束|完)?(?:[以之]?后|再|接着|随后|然后))?了?"
+    r"(?:才|就|却|又|也|还是|仍然?|一直|总是|经常|偶尔|有时|突然|频繁|再次|反复|始终|依然|怎么会|为什么会?)?"
+    r"(?:报|提示|显示|返回)?了?")
 _TIMEOUT_LINK = re.compile(r"(?:时|后|的时候|的?请求|操作|接口|过程中?)?(?:就|又|一直|总是|偶尔|经常|仍然?|"
                            r"没有|是不是|有没有|是否|会不会|为什么|怎么会)?"
                            r"(?:报|提示|出现|显示|发生|返回|等待|报错)?了?(?:请求|响应|连接)?")
@@ -87,7 +102,10 @@ _FAULT_VARIANTS = {
     "blank": re.compile(r"一片白"),
 }
 # Match the specific decoding failure before the generic suffix "失败".
-_TERMINAL_FAULTS = {**SYMPTOMS, **FAULT_TITLES}
+# These status words can disqualify a literal issue in the wrong clause.
+# They are not evidence for a new synonym match.
+_STATUS = re.compile(r"重复|延迟")
+_TERMINAL_FAULTS = {**SYMPTOMS, **FAULT_TITLES, "status": _STATUS}
 
 # Whole, bounded reports. A pair of shared words cannot establish who did
 # what to which object. Only remove the inflection inside a recognized form.
@@ -98,6 +116,14 @@ _ORDER = re.compile(r"([\u3400-\u9fff]{2,12}?)(导[入出])(?:来|去|完)?(?:[�
                     r"(?:经常|常常|总是|有时)?(?:不对|错了|是?[错乱]的|乱了)")
 _PRINT = re.compile(r"([\u3400-\u9fff]{2,12}?)(?:(?:能预览|预览正常)[，,]\s*)?"
                     r"一?打印(?:出来)?(?:一片白|只出(?:了)?(?:一张)?白纸)")
+_PREVIEW_PRINT = re.compile(r"预览([\u3400-\u9fff]{2,12}?)(?:正常|没问题)[，,]\s*一?打印(?:出来)?(?:就是|全是|只出)(?:一张)?白纸")
+_TRANSFER_RESULT = re.compile(
+    r"([\u3400-\u9fff]{2,12}?)(导出|导入)(?:来|去|完)?(?:之后|以后|后)?(?:都是|全是|变成了?)(?:问号|方块|方框)")
+_FAILED_UPLOAD = re.compile(r"(?:这个|这份)?([\u3400-\u9fff]{2,12}?)传不上去(?:[，,]\s*报错了?)?")
+_FAILED_ACTION = re.compile(
+    r"(?:我?(?:在[\u3400-\u9fff]{1,6})?点了(?:好?几|两|三)次[，,]\s*)?"
+    r"([\u3400-\u9fff]{2,12}?)(?:还是|一直|总是|怎么也)?(撤销|撤回|删除|关闭)不掉")
+_CLICK_RESULT = re.compile(r"我?点了(删除|关闭)[，,]\s*([\u3400-\u9fff]{2,12}?)(?:还是|一直|总是)?([删关])不掉")
 _MERGE_LOSS = re.compile(r"合并了?(?:[两几三四五多]个)?([\u3400-\u9fff]{2,12}?)(?:之?后)?[，,]\s*"
                          r"(?:怎么)?少了(?:好几|[几一两三四五])[张条个份笔]([\u3400-\u9fff]{2,12})")
 _PAID = re.compile(r"(?:支付|付(?:完|过|了)?钱)(?:之|以)?后(?:同?一笔)?([\u3400-\u9fff]{2,12}?)(?:好像)?算了两次")
@@ -117,6 +143,16 @@ def _reported_result(text, name):
         return "order", m[2] + m[1]
     if m := _PRINT.fullmatch(text):
         return "blank", "打印" + m[1]
+    if m := _PREVIEW_PRINT.fullmatch(text):
+        return "blank", "打印" + m[1]
+    if m := _TRANSFER_RESULT.fullmatch(text):
+        return "encoding", m[2] + m[1]
+    if m := _FAILED_UPLOAD.fullmatch(text):
+        return "effect", "上传" + m[1]
+    if m := _FAILED_ACTION.fullmatch(text):
+        return "effect", m[2] + m[1]
+    if (m := _CLICK_RESULT.fullmatch(text)) and m[1][0] == m[3]:
+        return "effect", m[1] + m[2]
     if m := _MERGE_LOSS.fullmatch(text):
         return "lost", "合并" + m[1] + "后" + m[2]
     if m := _PAID.fullmatch(text):
@@ -149,6 +185,14 @@ def _clauses(text, remove_copy):
     for i in range(0, len(parts), 2):
         part = parts[i].strip()
         if part:
+            # Only a bare reply can close the previous mention. A statement
+            # about another object or an explicit recurrence keeps it live.
+            if i + 2 < len(parts) and parts[i + 1] in ("，", ",", "？", "?"):
+                reply = parts[i + 2].strip()
+                denied = parts[i + 1] in ("？", "?") and reply in ("没有", "不是", "并没有")
+                if (denied or _RESOLVED_REPLY.fullmatch(reply)) and not (
+                        i + 4 < len(parts) and _REVISIT.match(parts[i + 4].strip())):
+                    continue
             previous = parts[i - 2].strip() if i and parts[i - 1] in ("，", ",") else ""
             unique[part, previous] = None
     return text, healthy, tuple(unique)
@@ -228,10 +272,9 @@ def _step_requested(body, title, text):
 
 
 def _same_action(suffix):
-    # “撤回之后提示失败” reports the result of the withdrawal.
-    # “撤回之后签名失败” assigns the fault to a subsequent operation.
-    boundary = _NEXT_STEP.match(suffix)
-    return not boundary or bool(_SAME_RESULT.fullmatch(suffix, boundary.end()))
+    # Between the action and its result accept only timing and reporting
+    # words. 删除项目成员 cannot use 删除项目, even without a step separator.
+    return bool(_SAME_RESULT.fullmatch(suffix))
 
 
 def _live_mention(text, hit, topic, kind):
@@ -265,6 +308,8 @@ def _live_mention(text, hit, topic, kind):
         # 读取/导入/解析 describe the same input path. "导出" is distinct.
         # The table/edition gate checks the explicit object separately.
         return "导出" not in before or "导出" in topic
+    if kind == "status":
+        return bool(found and _ADVERBS.fullmatch(suffix))
     if any(action not in before for action in _TRANSFER.findall(topic)) and _TRANSFER.search(before):
         return False
     if hit.lastgroup == "field":
@@ -319,6 +364,9 @@ def _continues_action(previous, hit, topic, kind):
     if not has_topic(previous, topic):
         return False
     prefix, _, suffix = previous.rpartition(topic)
+    if kind == "status" and (not _ADVERBS.fullmatch(suffix)
+                             or hit.string.startswith(("的是", "发生在"), hit.end())):
+        return False
     if kind == "timeout":
         if not _WAIT_SUFFIX.fullmatch(suffix) or _INVERSE_ACTION.search(prefix):
             return False
@@ -339,6 +387,8 @@ def inactive_fault(body, request, title):
     else:
         return False
     # A prior editing task should not silence a later live issue.
+    if kind == "status" and marker[0] not in request["text"]:
+        return False
     text, healthy, clauses = _view(request, bool(request.get("artefact") and not ARTEFACT.search(title)))
     if not clauses:
         return True
@@ -361,6 +411,8 @@ def inactive_fault(body, request, title):
                                for m in re.finditer(r"(?=([\u3400-\u9fff]{2}))", topic)):
                 continue
             for hit in rx.finditer(part):
+                if kind == "status" and hit[0] != marker[0]:
+                    continue
                 # Exclude the parameter or explicit feature request locally.
                 # A later occurrence can still describe a real incident.
                 tail = part[hit.end():hit.end() + 24].lstrip()

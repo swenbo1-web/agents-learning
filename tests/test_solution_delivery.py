@@ -414,6 +414,73 @@ class SolutionDeliveryTests(unittest.TestCase):
             with self.subTest(q=q):
                 self.assertEqual(self.shown(q), [])
 
+    def test_a_fault_used_as_copy_or_a_setting_is_searchable_but_not_an_active_failure(self):
+        for name, title, edits in (
+                ("avon", "提交凭证失败", ("给提交凭证失败加个复制按钮", "把提交凭证失败放进帮助文档当反例",
+                                    "提交凭证失败，请将这句话做成多语言", "设计一个提交凭证失败的错误提示")),
+                ("mira", "导入流水超时", ("把导入流水超时的提示改小一些", "调整导入流水超时的默认设置")),
+                ("violet", "访问令牌失效", ("设置访问令牌失效时间为七天", "说明一下“访问令牌失效”这个测试名")),
+                ("willow", "接收通知延迟", ("给接收通知延迟补一个用例标题", "为接收通知延迟加一张插图"))):
+            key = self.solution(f"{name} {title}", name + " 服务")
+            for edit in edits:
+                query = name + " " + edit
+                with self.subTest(query=query):
+                    self.assertEqual(self.shown(query), [])
+                    self.assertIn(key, [i["knowledge_id"] for i in self.r.search(self.p, query)["items"]])
+            self.assertEqual(self.shown(f"{name} {title}，如何排查？"), [key])
+
+    def test_resolution_is_local_to_the_affected_action_and_keeps_a_later_recurrence(self):
+        item = self.solution("avon 提交凭证失败", "avon 服务")
+        for text in ("之前提交凭证失败，现在都正常了", "提交凭证失败？没有，和这个无关",
+                     "提交凭证失败，上周的。今天网页打不开", "提交凭证失败昨天处理好了",
+                     "提交凭证失败的情况已经消失了，再加一个帮助链接"):
+            with self.subTest(text=text):
+                self.assertEqual(self.shown("avon " + text), [])
+        for text in ("提交凭证失败，短信现在正常了", "提交凭证失败，没处理好",
+                     "提交凭证失败，现在解决", "提交凭证失败请今天修复", "提交凭证失败，我要现在处理好",
+                     "提交凭证失败昨天处理好了，今天又复现", "提交凭证失败，现在正常了，但又复现了",
+                     "提交凭证失败，请确认是否处理好了", "提交凭证失败，现在正常了，帮我复盘原因",
+                     "昨天改了错误提示。提交凭证失败，现在怎么修？"):
+            with self.subTest(text=text):
+                self.assertEqual(self.shown("avon " + text), [item])
+
+    def test_repetition_or_latency_on_another_object_does_not_override_a_healthy_step(self):
+        for name, title, other in (
+                ("delta", "同步名单重复", "同步名单很顺，重复的是群发提醒"),
+                ("larch", "发送邮件延迟", "发送邮件正常，延迟的是手机短信")):
+            key = self.solution(name + " " + title, name + " 应用")
+            self.assertEqual(self.shown(name + " " + other), [])
+            self.assertEqual(self.shown(name + " " + title + "已经解决，不再排查"), [])
+            self.assertEqual(self.shown(name + " " + title + "，怎么解决？"), [key])
+            self.assertEqual(self.shown(name + " " + title[:-2] + "，" + title[-2:] + "了"), [key])
+            self.assertEqual(self.shown(name + " " + title[:-2] + "，" + title[-2:] + "的是其他模块"), [])
+
+    def test_colloquial_results_require_exact_action_direction_and_object(self):
+        for name, title, live, mismatch in (
+                ("lemon", "导出通讯录乱码", "通讯录导出来之后都是问号", "通讯录导入以后全是问号"),
+                ("pebble", "上传头像失败", "这个头像传不上去，报错了", "这个头像传不下来，报错了"),
+                ("rose", "撤销审核失败", "我点了好几次，审核还是撤销不掉", "我点了好几次，审核还是撤回不掉"),
+                ("drake", "删除分组失败", "我点了删除，分组一直删不掉", "我点了删除，分组成员一直删不掉"),
+                ("dune", "打印回执单空白页", "预览回执单没问题，一打印就是白纸", "预览回执单没问题，一打印标签就是白纸")):
+            key = self.solution(f"{name} {title}", name + " 应用")
+            self.assertEqual(self.shown(name + " " + mismatch), [])
+            with self.subTest(live=live):
+                self.assertEqual(self.shown(name + " " + live), [key])
+
+    def test_action_cannot_match_a_longer_object_through_an_unchecked_suffix(self):
+        parent = self.solution("flint 删除项目失败", "flint 管理台")
+        child = self.solution("flint 删除项目成员失败", "flint 管理台")
+        for q in ("删除项目成员失败", "删除项目成员时失败", "删除项目成员，失败了"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown("flint " + q), [child])
+        for q in ("删除项目时还是失败", "删除项目又提示失败", "删除项目之后就失败了"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown("flint " + q), [parent])
+        for q in ("删除项目属性失败", "项目设置删除失败", "删除项目的说明失败", "删除项目现在处理好了",
+                  "删除项目失败现在处理好了", "能不能把删除项目失败的提示缩短一点"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown("flint " + q), [])
+
     def test_operation_numbers_are_not_prefixes_even_when_only_one_solution_exists(self):
         item = self.solution("pico 同步通道1超时", "pico 服务")
         self.assertEqual(self.shown("pico 同步通道1超时，如何排查？"), [item])
