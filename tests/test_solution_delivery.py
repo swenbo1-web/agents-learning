@@ -383,11 +383,13 @@ class SolutionDeliveryTests(unittest.TestCase):
 
     def test_direction_and_active_object_are_required_even_if_the_verb_moves(self):
         item = self.solution("wren 上传文件超时", "wren 工单")
-        for q in ("wren 文件上传时超时", "wren 文件一上传就提示超时", "wren 上传文件没有超时吗？"):
+        for q in ("wren 文件上传时超时", "wren 文件一上传就提示超时", "wren 上传文件没有超时吗？",
+                  "wren 上传文件经常显示请求超时", "wren 上传文件是否超时", "wren 上传文件为什么超时"):
             with self.subTest(q=q):
                 self.assertEqual(self.shown(q), [item])
         for q in ("wren 文件下载超时，上传是正常的", "wren 上传正常，文件下载超时",
-                  "wren 文件上传成功，保存超时", "wren 上传图片超时，文件上传正常"):
+                  "wren 文件上传成功，保存超时", "wren 上传图片超时，文件上传正常",
+                  "wren 上传文件再签名超时", "wren 文件上传后签名超时", "wren 上传文件的验证码超时"):
             with self.subTest(q=q):
                 self.assertEqual(self.shown(q), [])
 
@@ -462,6 +464,82 @@ class SolutionDeliveryTests(unittest.TestCase):
                   "marl 白天自动同步没成功", "marl 夜间自动同步后白天自动同步没成功"):
             with self.subTest(q=q):
                 self.assertEqual(self.shown(q), [])
+
+    def test_request_words_do_not_split_an_application_or_merge_inverse_actions(self):
+        request = knowledge_index.normalized_query_plan("acorn 撤销申请失败，请查原因")
+        self.assertIn("申请", request["terms"])
+        self.assertNotIn("请查", request["terms"])
+        target = self.solution("acorn 撤销申请失败", "acorn 招聘")
+        plain = self.solution("acorn 申请失败", "acorn 招聘")
+        self.assertEqual(self.shown("acorn 撤销申请失败，请查原因"), [target])
+        self.assertEqual(self.shown("acorn 申请失败，请查原因"), [plain])
+        self.assertEqual(self.shown("acorn 撤销订单失败，请查原因"), [])
+        self.assertEqual(self.shown("acorn 先不管撤销申请失败，改一下字体"), [])
+
+    def test_shared_endings_cannot_supply_a_different_object_or_an_intended_outcome(self):
+        for name, title, wrong in (
+                ("lynx", "入职申请失败", ("离职申请失败", "撤回入职申请失败", "删除入职申请失败",
+                                       "发起申请时入职资料校验失败")),
+                ("lyric", "在线审批失败", ("离线审批失败", "在线支付成功，离线审批失败")),
+                ("murex", "打印申请单空白页", ("打印申请单后只有备注是白纸", "打印申请单预览一片白，正式打印正常",
+                                            "不要看打印申请单空白页", "打印申请单空白页，我刚处理完了")),
+                ("lotus", "支付后积分翻倍", ("支付后积分翻倍不是报错", "活动需要支付后积分翻倍，请帮实现",
+                                          "支付后另一个账户的积分没变化，退款积分翻倍")),
+                ("gull", "导出名单顺序错误", ("导出名单顺序错误并没有复现",))):
+            item = self.solution(f"{name} {title}", f"{name} 系统")
+            for query in wrong:
+                with self.subTest(query=query):
+                    self.assertEqual(self.shown(f"{name} {query}"), [])
+            self.assertEqual(self.shown(f"{name} 请查看{title}"), [item])
+
+    def test_reported_results_keep_the_exact_action_and_object(self):
+        for name, title, query, negatives in (
+                ("juniper", "合并相册后照片丢失", "合并了两个相册，怎么少了几张照片", (
+                    "合并了两个相册，怎么少了几张照片的批注", "合并相册后，少了几段视频",
+                    "合并了两个相框，怎么少了几张照片", "取消合并相册后，少了几张照片")),
+                ("almond", "支付后返利翻倍", "付过钱之后一笔返利算了两次，如何排查", (
+                    "付完钱后运费算了两次", "支付后返利要算两次，准备做活动", "支付后返利算了两次才是正确的")),
+                ("pea", "合并账单后积分翻倍", "合并后，账单上的积分好像算了两次", (
+                    "合并后，账单上的积分规则算了两次", "合并后，账单上的积分正常，运费算了两次")),
+                ("shale", "打印出货单空白页", "出货单预览正常，打印出来一片白", (
+                    "退货单预览正常，打印出来一片白", "出货单预览一片白，打印正常", "出货单的备注一打印只出白纸")),
+                ("coal", "撤回报名失败", "撤回报名怎么点都没能撤掉", (
+                    "撤回报名怎么点都没能删掉", "撤回报名成功，没能撤掉的是邮件", "取消撤回报名怎么点都没能撤掉")),
+                ("sunset", "导出目录顺序错误", "目录导出来之后的顺序经常是错的", (
+                    "目录导入完之后的顺序总是不对", "导出目录后，批注的顺序是错的", "目录的附件导出来之后的顺序是乱的")),
+                ("eros", "保存协议超时", "点了保存协议就卡在那里，等了很久也没反应", (
+                    "保存协议后开始发布，等了很久没反应", "保存协议成功，过了好久都没动静",
+                    "保存协议就卡在那里，等了很久没反应的是预览窗口", "保存协议后支付等了很久也没反应"))):
+            key = self.solution(f"{name} {title}", f"{name} 应用 第三版", content="查验当前记录和执行结果。")
+            with self.subTest(name=name):
+                self.assertEqual(self.shown(f"{name} {query}"), [key])
+            for wrong in (*negatives, query + "，已解决", "改写“" + query + "”", "不是" + query,
+                          "第四版 " + query, "另一个系统 other " + query):
+                with self.subTest(query=wrong):
+                    self.assertEqual(self.shown(f"{name} {wrong}"), [])
+
+    def test_printing_and_translating_the_same_issue_are_different_requests(self):
+        key = self.solution("reed 打印收据空白页", "reed 柜台")
+        for q in ("reed 把打印收据空白页改成英文", "reed 将打印收据空白页翻成法语",
+                  "reed 把打印收据空白页改写为日文", "reed 打印收据空白页的提示文字怎么改成中文",
+                  "reed 做一个打印收据空白页的图标", "reed 以后给打印收据空白页加统计"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [])
+        self.assertEqual(self.shown("reed 收据一打印只出白纸"), [key])
+        self.assertEqual(self.shown("把登录页改成英文。reed 打印收据空白页，怎么排查？"), [key])
+
+    def test_result_paraphrase_needs_current_evidence_and_respects_repeat_budget(self):
+        q = "sail 清册导入完之后的顺序总是不对"
+        title, scope = "sail 导入清册顺序错误", "sail 档案"
+        pending = self.solution(title, scope, pending=True)
+        candidate_references.configure(self.r, self.p, True, 0)
+        self.assertNotIn(pending, self.context(q, compact=True))
+        key = self.solution(title, scope)
+        self.assertEqual(self.shown(q, compact=False), [key])
+        self.assertEqual(self.shown(q, compact=False), [])
+        self.assertEqual(self.shown(q), [key])
+        self.assertTrue(self.r.search(self.p, q)["items"][0]["match"]["symptom_fallback"])
+        self.assertTrue(self.r.search(self.p, "sail 清册导入完之后的顺序正常")["items"])
 
     def test_prior_owner_and_affected_field_have_to_match_together(self):
         key = self.solution("dusk 切换门店后店徽未刷新", "dusk 营业台")

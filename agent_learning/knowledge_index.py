@@ -30,10 +30,11 @@ _EN_REQUEST_WORDS = {"please", "help", "find", "check", "inspect", "explain", "a
                      "detail", "details", "carefully", "first", "then", "finally", "how", "what", "why",
                      "the", "a", "an", "to", "of", "for", "in", "on", "and", "or", "is", "are", "can",
                      "could", "would", "should", "this", "that", "with", "my", "our", "me", "we"}
-_ZH_REQUEST = re.compile("|".join(sorted({"请先", "帮我", "请问", "一下", "认真", "深度", "详细", "仔细",
+# Keep the noun 申请 intact when stripping polite prefixes such as 请先.
+_ZH_REQUEST = re.compile(r"(?<!申)请(?:先|问)?|" + "|".join(sorted({"帮我", "一下", "认真", "深度", "详细", "仔细",
                         "查找", "查询", "检查", "看看", "查看", "解决", "分析", "如何", "怎么", "怎样",
                         "问题", "这个", "那个", "这些", "我们", "现在", "目前", "相关", "内容", "方法",
-                        "说明", "给出", "进行", "可以", "需要", "是否", "能够", "然后", "最后", "请"},
+                        "说明", "给出", "进行", "可以", "需要", "是否", "能够", "然后", "最后"},
                        key=lambda value: (-len(value), value))))
 _MAX_QUERY_TERMS = 128
 _LEXICAL_CANDIDATES = 128
@@ -42,7 +43,7 @@ _MAX_QUERY_CHARS = 65536
 _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
-_MATCH_POLICY_VERSION = 21
+_MATCH_POLICY_VERSION = 22
 _RANK_POLICY_VERSION = 5
 _RECHECK_LOOKAHEAD = 8
 _RECALL_POLICY_VERSION = 1
@@ -316,13 +317,18 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
         eligible = True
     scope_result = solution_scope(body, _named) if _named else None
     symptom_fallback = False
-    if (not eligible and scope_result == "named_symptom" and exact and not focus
+    # A newly recognized report always needs current evidence, even if it
+    # also contains enough literal terms to pass the normal coverage test.
+    assisted = scope_result == "reported_result" or (scope_result == "named_symptom" and not eligible)
+    if scope_result == "reported_result":
+        eligible = False
+    if (assisted and exact and not focus
             and all(anchor in _named["names"] and re.fullmatch(r"[a-z]+[0-9]+", anchor)
                     or edition_anchor(body, anchor, _named) for anchor in anchors)):
         eligible = symptom_fallback = True
     action_overlap = False
     environment_only = False
-    if not eligible and strong:
+    if not eligible and strong and scope_result != "reported_result":
         # 长中文请求会降低全句覆盖；连续四字的问题短语仍可作为明确命中依据。
         positive_text = " ".join(positive_body.get(key, "") for key in ("title", "content", "applicability")
                                  if isinstance(positive_body.get(key, ""), str))

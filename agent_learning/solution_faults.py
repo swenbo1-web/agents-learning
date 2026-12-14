@@ -8,8 +8,9 @@ import re
 from .knowledge_topics import topic_text
 
 
-_INVERSE_ACTION = re.compile(r"(?:取消|解除|撤销|退出)\s*$")
-_DONE = r"(?:(?:已经?|早就)(?:解决|修复|修好|恢复|处理完(?:成)?)|不用再管)了?"
+_INVERSE_ACTION = re.compile(r"(?:取消|解除|撤销|撤回|退出)\s*$")
+_DISCARD_ACTION = re.compile(r"(?:(?<!不要)忽略|跳过|不管|不用管|别管|不处理|不要看|不是|并非)\s*$")
+_DONE = r"(?:(?:已经?|早就|刚刚?)(?:解决|修复|修好|恢复|处理完(?:成)?)|不用再管)了?"
 CLOSED = re.compile(_DONE + r"$|\s(?:is|was|has been) (?:fixed|resolved)\.?$", re.I)
 _REOPENED = re.compile(r"(" + _DONE + r")[，,]\s*(?:但是?|不过)?(?=(?:现在|刚才|今天)?(?:又|再[次度]?|仍然)?复现)")
 QUALIFIER = re.compile(r"如果|假如|是否|能否|除非|不要忽略|还[没未]|尚未|但|而是|改为|仍需|仍然|不确定|再查|然后|复现")
@@ -48,18 +49,28 @@ _ORDINAL = re.compile(r"第[一二三四五六七八九十百0-9]{1,6}[\u3400-\u
 # A short request can mention the entire issue as a label or as an intended
 # result. These are *targets* of edits, unlike "提示超时，怎么排查？".
 ARTEFACT = re.compile(
-    r"翻译|转成英文|演练脚本|调研问卷|(?:单测|测试|工单|用例)(?:名称|标题)|(?:名叫|名为).{1,48}演示"
+    r"翻译|(?:翻|转|改写?|译)[成为](?:简体|繁体)?[中英日俄德法韩西][文语]|演练脚本|调研问卷"
+    r"|(?:单测|测试|工单|用例)(?:名称|标题)|(?:名叫|名为).{1,48}演示"
     r"|(?:文案|提示(?:文字|窗口)|图标|统计).{0,10}(?:改|调整|调大|缩短|放大|设计)"
     r"|(?:写|改|设计|增加|新增|添加|生成|调大|缩小).{0,48}(?:文案|图标|统计|提示文字|提示窗口)"
-    r"|(?:设置|插入|添加).{0,8}(?:翻倍|空白页)")
+    r"|(?:做|画)一?个[^，,。；;！？\n]{1,48}的(?:图标|提示窗口)"
+    r"|给[^，,。；;！？\n]{1,48}加(?:一个?)?(?:统计|图标)"
+    r"|(?:设置|插入|添加|加一张).{0,8}(?:翻倍|空白页)"
+    r"|(?:活动|需求|功能)(?:要求|需要|希望)[^，,。；;！？\n]{1,24}翻倍")
 _CLAUSE_BREAK = re.compile(r"([，,。；;！!？?\r\n]|但(?!是?(?:又|再))是?|而是|不过)")
 _DENIAL = re.compile(r"(?:并非|不是|没有|并未|没|未|不再|无|不|排除|否认|(?:no|without|not) )\s*$")
 _UNCERTAIN = re.compile(r"是否|是不是|有没有|不确定")
 _HEALTHY = re.compile(r"(?<![不未没])(?<!没有)(?:正常|成功|正确)|没(?:有)?问题|还在$|并未")
 _ADVERBS = re.compile(r"(?:却|还|也)?(?:一直|始终|仍然?|经常|总是|偶尔|有时|还是|依然)?")
+_OTHER_OPERATION = re.compile(r"(?:删除|关闭|编辑|打印)\s*$")
+_NEGATED_RESULT = re.compile(r"^(?:并没有复现|没有再复现|并?不是(?:报错|异常|故障|问题))了?$")
+_TIMEOUT_LINK = re.compile(r"(?:时|后|的时候|的?请求|操作|接口|过程中?)?(?:就|又|一直|总是|偶尔|经常|仍然?|"
+                           r"没有|是不是|有没有|是否|会不会|为什么|怎么会)?"
+                           r"(?:报|提示|出现|显示|发生|返回|等待|报错)?了?(?:请求|响应|连接)?")
+_PRINT_LINK = re.compile(r"(?:时|后)?(?:打印|打|印|输出)?(?:出来)?(?:就|却|只|总是)?(?:了|打出|出现|显示|是|全是|都是|有|只有)?(?:一张|一片)?")
 _WAIT_SUFFIX = re.compile(
-    r"(?:时|后|以后|之后|的时候)?(?:卡住|卡死|一直转圈|"
-    r"(?:卡|停)在(?:这|(?:请求|正在)?(?:处理|加载|排队)中))?了?")
+    r"(?:时|后|以后|之后|的时候)?(?:就?(?:卡住|卡死|一直转圈|"
+    r"(?:卡|停)在(?:这|[这那][里儿]|(?:请求|正在)?(?:处理|加载|排队)中)))?了?")
 _FAULT_VARIANTS = {
     "stale": re.compile(r"没(?:有)?(?:刷新|更新)|还(?:停留|停)在|还是上一"
                         r"|(?:仍然?|依然|还)(?:显示|展示)(?:前|上)一?个"
@@ -70,6 +81,45 @@ _FAULT_VARIANTS = {
 }
 # Match the specific decoding failure before the generic suffix "失败".
 _TERMINAL_FAULTS = {**SYMPTOMS, **FAULT_TITLES}
+
+# Whole, bounded reports. A pair of shared words cannot establish who did
+# what to which object. Only remove the inflection inside a recognized form.
+_HELP = re.compile(r"[，,]\s*(?:请问)?(?:怎么(?:办|处理|解决)|如何排查|为什么)$")
+_CLICK = re.compile(r"((?:删除|关闭|撤销|撤回)[\u3400-\u9fff]{2,12}?)(?:按钮)?"
+                    r"(?:怎么点|点了(?:好?几|多|两|三|四|五)次)(?:还是|也|都)?(?:没能|未能)([删关撤])掉")
+_ORDER = re.compile(r"([\u3400-\u9fff]{2,12}?)(导[入出])(?:来|去|完)?(?:[以之]?后)?的顺序"
+                    r"(?:经常|常常|总是|有时)?(?:不对|错了|是?[错乱]的|乱了)")
+_PRINT = re.compile(r"([\u3400-\u9fff]{2,12}?)(?:(?:能预览|预览正常)[，,]\s*)?"
+                    r"一?打印(?:出来)?(?:一片白|只出(?:了)?(?:一张)?白纸)")
+_MERGE_LOSS = re.compile(r"合并了?(?:[两几三四五多]个)?([\u3400-\u9fff]{2,12}?)(?:之?后)?[，,]\s*"
+                         r"(?:怎么)?少了(?:好几|[几一两三四五])[张条个份笔]([\u3400-\u9fff]{2,12})")
+_PAID = re.compile(r"(?:支付|付(?:完|过|了)?钱)(?:之|以)?后(?:同?一笔)?([\u3400-\u9fff]{2,12}?)(?:好像)?算了两次")
+_MERGED = re.compile(r"合并(?:之|以)?后[，,]\s*([\u3400-\u9fff]{2,12}?)上的([\u3400-\u9fff]{2,12}?)(?:好像)?算了两次")
+_LONG_WAIT = re.compile(r"(?:过|等)了(?:好久|很久|半天)(?:也|都|还是)?没(?:有)?(?:动静|反应|响应)")
+
+
+def _reported_result(text, name):
+    """Extract one complete action and outcome following the named product."""
+    if len(text) > 256 or not text.startswith(name):
+        return None
+    text = _HELP.sub("", text[len(name):].lstrip(" ：:，,").rstrip(" 。！!？?"))
+    text = text.removeprefix("我这边").removeprefix("的")
+    if (m := _CLICK.fullmatch(text)) and m[1][0] == m[2]:
+        return "effect", m[1]
+    if m := _ORDER.fullmatch(text):
+        return "order", m[2] + m[1]
+    if m := _PRINT.fullmatch(text):
+        return "blank", "打印" + m[1]
+    if m := _MERGE_LOSS.fullmatch(text):
+        return "lost", "合并" + m[1] + "后" + m[2]
+    if m := _PAID.fullmatch(text):
+        return "double", "支付后" + m[1]
+    if m := _MERGED.fullmatch(text):
+        return "double", "合并" + m[1] + "后" + m[2]
+    parts = re.split(r"[，,]\s*", text, maxsplit=1)
+    if len(parts) == 2 and _LONG_WAIT.fullmatch(parts[1]):
+        return "timeout", parts[0].removeprefix("点了").removeprefix("点")
+    return None
 
 
 class Request(dict):
@@ -105,6 +155,34 @@ def _view(request, remove_copy):
     if key not in request.views:
         request.views[key] = _clauses(text, remove_copy)
     return request.views[key]
+
+
+def reported_scope(body, request, name, title):
+    """A report can support only the exact verified issue, never an adjacent step."""
+    text = request["text"]
+    if len(text) > 256:
+        return None
+    key = ("result", name, text)
+    views = request.views if isinstance(request, Request) else {}
+    if key not in views:
+        views[key] = _reported_result(text, name)
+    report = views[key]
+    if not report:
+        return None
+    kind, action = report
+    marker = _TERMINAL_FAULTS[kind].search(title)
+    if not marker or marker.end() != len(title):
+        return None
+    topic = title[:marker.start()]
+    if kind == "timeout":
+        matches = len(topic) >= 2 and action.startswith(topic) and _WAIT_SUFFIX.fullmatch(action[len(topic):])
+    else:
+        matches = action == topic
+    if (not matches or request["negative"] or request["quoted"] or request["edition_veto"]
+            or request.get("artefact") or body.get("validation_level") != "tool_success"
+            or any(s.strip() not in topic_text(s) for s in (title, body["applicability"]))):
+        return "subject_mismatch"
+    return "reported_result"
 
 
 def has_topic(text, topic):
@@ -149,6 +227,26 @@ def _live_mention(text, hit, topic, kind):
     after = text[hit.end():hit.end() + 32]
     if _DENIAL.search(before) and not _UNCERTAIN.search(before) and not after.startswith("吗"):
         return False
+    # Do not turn 撤销申请失败 into 申请失败 or vice versa. A product
+    # name may appear before the dismissal, outside a leading disclaimer.
+    if kind == "effect" and topic.startswith("夜间"):
+        before = re.sub(r"(?:[昨今]晚|夜里|晚上|夜间)的?", "夜间", before)
+    prefix, found, suffix = before.rpartition(topic)
+    if _NEGATED_RESULT.fullmatch(after):
+        return False
+    if found and (_DISCARD_ACTION.search(prefix) or inverse_only(before, topic)):
+        return False
+    if not found and kind == "effect" and _INVERSE_ACTION.fullmatch(topic[:2]) and not after.startswith(topic):
+        return False
+    # A shared suffix in 入职申请 / 离职申请 cannot establish the action.
+    # The same transfer in reverse word order is still explicit.
+    if kind == "effect" and (hit[0] in ("失败", "失效") or hit.lastgroup == "unsuccessful"):
+        if found and _OTHER_OPERATION.search(prefix):
+            return False
+        if not found:
+            return transposed(topic, before) and not hit.lastgroup
+    if kind == "double" and "后" in topic and not found:
+        return False
     if kind == "column_count":
         # 读取/导入/解析 describe the same input path. "导出" is distinct.
         # The table/edition gate checks the explicit object separately.
@@ -160,25 +258,32 @@ def _live_mention(text, hit, topic, kind):
     if hit.lastgroup == "unsuccessful":
         # Keep the action adjacent. "同步完校验没成功" describes the check.
         # Preserve schedule qualifiers rather than matching a shared suffix.
-        if topic.startswith("夜间"):
-            before = re.sub(r"(?:[昨今]晚|夜里|晚上|夜间)的?", "夜间", before)
-        prefix, target, suffix = before.rpartition(topic)
-        return bool(target and _ADVERBS.fullmatch(suffix) and not _INVERSE_ACTION.search(prefix))
+        return bool(found and _ADVERBS.fullmatch(suffix) and not _INVERSE_ACTION.search(prefix))
+    if kind == "timeout" and hit[0] == "超时":
+        # Keep a later action from lending its timeout to an earlier one.
+        if found:
+            return has_topic(before, topic) and bool(_TIMEOUT_LINK.fullmatch(suffix.strip()))
+        return transposed(topic, before, timeout=True)
     if kind in ("encoding", "timeout"):
         return (has_topic(before, topic) and not inverse_only(before, topic)) or transposed(topic, before)
+    if kind == "blank" and topic.startswith("打印") and len(topic) >= 4:
+        _, document, tail = before.rpartition(topic[2:])
+        return bool(document and _PRINT_LINK.fullmatch(tail) and (found or "打印" in tail or "打出来" in tail))
     # Keep the affected object in the clause reporting the fault. A product
     # or feature in an earlier successful step cannot supply this evidence.
-    target = topic[2:] if kind == "blank" and topic.startswith("打印") and len(topic) >= 4 else topic[-2:]
+    target = topic[-2:]
     return has_topic(before, target) or after.startswith((target, "任何" + target, "正常" + target))
 
 
-def transposed(topic, text):
+def transposed(topic, text, *, timeout=False):
     """Only the same transfer and the same concrete object, in one clause."""
     if not (4 <= len(topic) <= 12 and _TRANSFER.match(topic)):
         return False
     action, obj = topic[:2], topic[2:]
-    return bool(re.fullmatch(r"[\u3400-\u9fff]+", obj)
-                and re.search(re.escape(obj) + r"(?:一|再|的)?" + action, text))
+    if not re.fullmatch(r"[\u3400-\u9fff]+", obj):
+        return False
+    return any(not timeout or _TIMEOUT_LINK.fullmatch(text[m.end():].strip())
+               for m in re.finditer(re.escape(obj) + r"(?:一|再|的)?" + action, text))
 
 
 def _continues_action(previous, hit, topic, kind):
@@ -195,7 +300,8 @@ def _continues_action(previous, hit, topic, kind):
             return False
     elif inverse_only(previous, topic):
         return False
-    return not _HEALTHY.search(previous) and not CLOSED.search(previous)
+    return (not _DISCARD_ACTION.search(previous.rpartition(topic)[0])
+            and not _HEALTHY.search(previous) and not CLOSED.search(previous))
 
 
 def inactive_fault(body, request, title):

@@ -338,6 +338,10 @@ def solution_scope(body, request):
         return "subject_mismatch"
     symptoms = request["symptoms"]
     check_topic = present and not any(a != name for a in request.get("specific", ()))
+    if check_topic and not symptoms and not names.difference({name}):
+        result = faults.reported_scope(body, request, name, rest)
+        if result:
+            return result
     kinds = faults.symptoms(rest) if symptoms else []
     if kinds and not set(symptoms).intersection(kinds):
         return "subject_mismatch"
