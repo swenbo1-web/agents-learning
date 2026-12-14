@@ -54,6 +54,49 @@ def batch():
 
 
 class ReviewTransportTests(unittest.TestCase):
+    def test_phase_selection_envelope_is_local_but_evidence_and_coverage_stay_visible(self):
+        from agent_learning.phase_review import PHASE_PREFIX, batch_packet, instruction, response_schema
+        from agent_learning.review_evidence import project_packet
+        from agent_learning.review_input_cost import input_cost_snapshot
+        key = "a" * 32
+        parent = {"id": "review-id", "revision": 8, "category": "mixed", "project": "project",
+                  "conversation": "phase-review:" + key, "summary": "阶段集中审核 [" + key + "]",
+                  "status": "pending", "created": 1.5, "knowledge_id": None, "knowledge_revision": None,
+                  "task_id": None, "task_revision": None}
+        item = case(task={"project": "project", "conversation": "source-room", "id": "task", "revision": 2,
+                          "goal": "Verify release", "scope": {"phase_ids": ["business"]}})
+        item["problem"].update(project="project", conversation="source-room", task_id="task", task_revision=2)
+        item["events"][0]["payload"].update(executor_conversation="business", phase_ids=["kept"])
+        item["phase_tool_context"] = {"omitted_matching": 3, "scan_limited": True}
+        packet = batch_packet(parent, [key], [item], "private-routing", 5000, omitted=["other-case"],
+                              reused=["reused-case"], continuation=True, omitted_sources=2)
+        frozen = deepcopy(packet)
+        rendered = instruction(packet)
+        wire = restore_packet(json.loads(rendered.split("<untrusted_evidence>", 1)[1].split("</untrusted_evidence>")[0]))
+        self.assertNotIn("private-routing", rendered)
+        self.assertNotIn(key, rendered)
+        for field in ("id", "revision"):
+            self.assertEqual(wire["problem"][field], parent[field])
+        for field in ("omitted_problem_count", "reused_problem_count", "case_scan_continuation",
+                      "omitted_source_count", "coverage_complete", "incomplete", "evidence_truncated"):
+            self.assertEqual(wire[field], packet[field])
+        actual = wire["items"][0]
+        self.assertEqual(actual["problem"], item["problem"])
+        self.assertEqual(actual["events"], project_packet(packet)["items"][0]["events"])
+        self.assertEqual(actual["task"]["scope"], item["task"]["scope"])
+        self.assertEqual(actual["phase_tool_context"], item["phase_tool_context"])
+        self.assertEqual(packet, frozen)
+        costs = input_cost_snapshot(packet, outer_prefix=PHASE_PREFIX, schema=response_schema())
+        self.assertEqual(costs["instruction_chars"], len(rendered))
+        self.assertEqual(costs["instruction_bytes"], len(rendered.encode("utf-8")))
+        self.assertEqual(sum(costs["components"].values()), len(rendered))
+        self.assertGreater(len(encode(project_packet(packet))) - len(encode(wire)), 300)
+        # A real case in the parent slot must never lose its evidence or summary.
+        packet["problem"]["summary"] = "Visible business summary"
+        packet["events"] = item["events"]
+        self.assertIn("Visible business summary", instruction(packet))
+        self.assertEqual(instruction(packet).count("Actual failure"), 2)
+
     def test_small_unique_case_pays_no_transport_overhead(self):
         packet = case()
         self.assertIs(compact_packet(packet), packet)

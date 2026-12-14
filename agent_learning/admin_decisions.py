@@ -40,7 +40,7 @@ def install_decisions(runtime):
             updated REAL NOT NULL,PRIMARY KEY(project,problem))""")
 
 
-def _business_reference(item, candidate=False):
+def _business_reference(item, candidate=False, *, comparison=False):
     """引用身份/修订保留；候选案例归属与原事件身份不制造新的业务知识。"""
     from .runtime import clean
 
@@ -48,6 +48,10 @@ def _business_reference(item, candidate=False):
         return clean(item)
     excluded = _TRANSPORT | ({"problem", "problem_id", "problem_revision", "evidence_refs"} if candidate else set())
     result = {key: clean(value) for key, value in item.items() if key not in excluded}
+    # A new display warning on an unchanged comparison must not by itself
+    # invalidate a paid review. Its source ID, revision and business text stay.
+    if comparison and result.get("reference_status") == "pending_decision":
+        result.pop("reference_status")
     if candidate and isinstance(result.get("body"), dict):
         result["body"] = {key: value for key, value in result["body"].items()
                           if key not in {"problem_id", "problem_revision", "evidence_refs"}}
@@ -67,7 +71,8 @@ def dependencies(packet, evidence_signature=None):
             # 原材料已经产生的候选是该次决定的产物，不能又触发同材料重新调用模型。
             values = [item for item in values if not isinstance(item, dict)
                       or item.get("origin_evidence_signature") != evidence_signature]
-        result[key] = sorted((_business_reference(item, key == "related_candidates") for item in values), key=encode)
+        result[key] = sorted((_business_reference(item, key == "related_candidates", comparison=True)
+                              for item in values), key=encode)
     result["target_knowledge"] = _business_reference(packet.get("target_knowledge"))
     result["review_context_revision"] = packet.get("review_context_revision", 0)
     if packet.get("purpose") == "history_review":

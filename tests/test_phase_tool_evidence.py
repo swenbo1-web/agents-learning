@@ -97,6 +97,23 @@ class PhaseToolEvidenceTests(unittest.TestCase):
             "applicability": "This isolated terminal task", "limitations": "Tool outcome is not professional validation",
             "evidence_refs": refs}
 
+    def test_thread_receipt_can_close_without_becoming_complete_phase_evidence(self):
+        digest = "c4a0" * 16
+        params = {"turn_id": "peer", "tool_use_id": "peer", "tool_name": "mcp__codex_app__read_thread",
+                  "tool_input": {"threadId": "peer"}}
+        self.hook("PreToolUse", **params)
+        self.hook("PostToolUse", **params, truncated=True, tool_response={"isError": False,
+                  "omitted_thread_text": {"sha256": digest, "bytes": 3000000}})
+        phase = self.finish("Inspected a thread receipt with digest " + digest)
+        packet = self.packet(phase)
+        self.assertEqual(self.selected_tools(packet), [])
+        self.assertGreater(packet["phase_tool_context"]["excluded"]["partial_source"], 0)
+        event = self.r.db.execute("SELECT id,outcome FROM events WHERE type='PostToolUse'").fetchone()
+        self.assertEqual(event["outcome"], "call_completed")
+        case = self.r.feedback(self.p, self.c, "Check the receipt separately", category="operation",
+                               event_refs=[event["id"]])
+        self.assertTrue(self.r.review_packet(self.p, case["id"])["evidence_truncated"])
+
     def test_succeeded_original_observation_is_attached_to_existing_case(self):
         observed = self.tool("diagnostic", "TERM_DIAG_ALPHA was observed")
         phase = self.finish()

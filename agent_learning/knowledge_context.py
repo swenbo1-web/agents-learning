@@ -277,7 +277,8 @@ class KnowledgeContextMixin:
         from .solution_scope import (ambiguous_solution_ids, conflicting_recipe,
                                      optional_edition_conflicts, scope_conflict)
         from .automatic_relevance import AWAITING_GOAL, GOAL_READY, automatic_query_focus, coordination_only
-        from .knowledge_output import _summary, _shrink_summary, automatic_source_usable, reference_status
+        from .knowledge_output import (_summary, _shrink_summary, automatic_source_usable,
+                                       reference_status, reference_title, SCOPED_REFERENCES)
         from .work_memory import _prompt_text
         def current_prompt_available():
             return not _source_event_id or self.db.execute(
@@ -659,7 +660,7 @@ class KnowledgeContextMixin:
                 observation = knowledge_file_observation(self, project, item, workspace)
                 file_state = file_observation_state(observation)
                 recheck = reference_status({**item, **file_state})
-                if recheck == "historical_scope":
+                if recheck in SCOPED_REFERENCES:
                     # One optional historical index per recall. Existing source
                     # and file risk notifications do not use this allowance.
                     if historical_selected:
@@ -713,7 +714,7 @@ class KnowledgeContextMixin:
                         card["semantic_score"] = item["match"].get("semantic_score")
                 if recheck:
                     # A title or an applicability note can carry the stale claim too.
-                    card.update(title="历史资料，需复核", content_summary="", read_required=True,
+                    card.update(title=reference_title(recheck), content_summary="", read_required=True,
                                 reference_status=recheck)
                     for field in ("applicability", "limitations", "metadata"):
                         card.pop(field, None)
@@ -734,7 +735,7 @@ class KnowledgeContextMixin:
                             "maturity": item.get("maturity", "candidate")}
                     card.update(file_state)
                     if recheck:
-                        card.update(title="历史资料，需复核", reference_status=recheck)
+                        card.update(title=reference_title(recheck), reference_status=recheck)
                     if caveat:
                         card["source_caveat"] = caveat
                     # Tiny budgets retain identity, source risk and the evidence

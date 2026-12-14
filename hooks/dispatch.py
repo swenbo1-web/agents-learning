@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -17,6 +18,11 @@ MAX_INPUT_BYTES = 2 * 1024 * 1024
 # Codex embeds the full image in a view_image result. Only its wire size
 # receives extra room. The event passed to Runtime still has the usual limit.
 MAX_IMAGE_INPUT_BYTES = 16 * 1024 * 1024
+MAX_THREAD_INPUT_BYTES = 16 * 1024 * 1024
+_THREAD_CHUNK = 128 * 1024
+_THREAD_TEXT = re.compile(
+    rb'"tool_response"\s*:\s*\{\s*(?:"isError"\s*:\s*(?:true|false)\s*,\s*)?'
+    rb'"content"\s*:\s*\[\s*\{\s*(?:"type"\s*:\s*"text"\s*,\s*)?"text"\s*:\s*"')
 _IMAGE_REF_BYTES = len("sha256:") + 2 * hashlib.sha256().digest_size
 _IMAGE_HEADER = re.compile(
     rb'"image_url"\s*:\s*"(data:(?:application/octet-stream|image/(?:png|jpeg|jpg|webp|gif|bmp));base64,)')
@@ -117,12 +123,90 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _thread_digest(raw: bytes, pos: int) -> tuple[bytes, str, int]:
+    """Consume just the JSON string, retaining a bounded suffix, digest and UTF-8 size."""
+    decoder = json.JSONDecoder()
+    digest = hashlib.sha256()
+    size = 0
+    received = len(raw)
+
+    def read_more(limit):
+        nonlocal received
+        extra = sys.stdin.buffer.read(min(limit, MAX_THREAD_INPUT_BYTES + 1 - received))
+        received += len(extra)
+        if received > MAX_THREAD_INPUT_BYTES:
+            raise OverflowError
+        return extra
+
+    if received > MAX_THREAD_INPUT_BYTES:
+        raise OverflowError
+    while True:
+        if len(raw) - pos < _THREAD_CHUNK:
+            raw = raw[pos:] + read_more(_THREAD_CHUNK)
+            pos = 0
+        # Leave an incomplete UTF-8 sequence for the next block. A synthetic
+        # closing quote lets the JSON decoder stop at the real one if present.
+        chunk, _ = codecs.utf_8_decode(raw[pos:pos + _THREAD_CHUNK], "strict", False)
+        for _ in range(12):  # longest JSON escape pair is \uXXXX\uXXXX
+            try:
+                text, end = decoder.raw_decode('"' + chunk + '"')
+                data = text.encode("utf-8")
+                break
+            except ValueError:
+                # Never skip malformed bytes. Retry only at the boundary and
+                # reprocess the whole unfinished escape in the next block.
+                chunk = chunk[:-1]
+        else:
+            raise ValueError("invalid thread text")
+        digest.update(data)
+        size += len(data)
+        if end < len(chunk) + 2:
+            suffix = raw[pos + len(chunk[:end - 2].encode("utf-8")) + 1:]
+            if len(suffix) > MAX_INPUT_BYTES:
+                raise OverflowError
+            suffix += read_more(MAX_INPUT_BYTES + 1 - len(suffix))
+            return suffix, digest.hexdigest(), size
+        if not chunk:
+            break
+        pos += len(chunk.encode("utf-8"))
+    raise ValueError("unterminated thread text")
+
+
+def _large_thread_post(raw: bytes, start: int) -> dict[str, Any]:
+    """Only one MCP text string may exceed the envelope cap. Never ingest its transcript."""
+    suffix, fingerprint, size = _thread_digest(raw, start + 1)
+    marker = os.urandom(16).hex()
+    if start + len(suffix) + len(marker) + 2 > MAX_INPUT_BYTES:
+        raise OverflowError
+    envelope = raw[:start] + b'"' + marker.encode("ascii") + b'"' + suffix
+    event = json.loads(envelope.decode("utf-8-sig"), object_pairs_hook=_unique_object)
+    if (not isinstance(event, dict) or event.get("hook_event_name") != "PostToolUse"
+            or event.get("tool_name") != "mcp__codex_app__read_thread"):
+        raise OverflowError
+    response = event.get("tool_response")
+    if (not isinstance(response, dict) or response.keys() != {"content", "isError"}
+            or not isinstance(response["isError"], bool)
+            or response["content"] != [{"type": "text", "text": marker}]):
+        raise OverflowError
+    event["tool_response"] = {"isError": response["isError"], "omitted_thread_text": {
+        "sha256": fingerprint, "bytes": size}}
+    event["truncated"] = True
+    if len(json.dumps(event, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")) > MAX_INPUT_BYTES:
+        raise OverflowError
+    return event
+
+
 def _read_event(kind: str | None) -> Any:
     raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
     marker = None
     if len(raw) > MAX_INPUT_BYTES:
-        header = _IMAGE_HEADER.search(raw) if kind == "PostToolUse" else None
+        if kind != "PostToolUse":
+            raise OverflowError
+        header = _IMAGE_HEADER.search(raw)
         if not header:
+            thread = _THREAD_TEXT.search(raw)
+            if thread:
+                return _large_thread_post(raw, thread.end() - 1)
             raise OverflowError
         raw += sys.stdin.buffer.read(MAX_IMAGE_INPUT_BYTES + 1 - len(raw))
         start = header.end()

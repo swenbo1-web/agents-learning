@@ -13,6 +13,26 @@ _HISTORICAL_SCOPE = re.compile(
     r"\b(?:this|that) (?:run|benchmark run|deployment stage) only\b", re.I)
 _PHASE_SCOPE = re.compile(r"本轮|本次|本阶段|本批|该次试验|当前可见的待确认|"
                           r"\b(?:this|that) (?:experiment|stage|trial|batch)\b", re.I)
+_DECISION = (r"(?:分工|职责|主责|负责(?!人)|归属|接口约定|交接方案|项目决策|"
+             r"\b(?:responsibilit(?:y|ies)|responsible for|ownership|role assignment|project decision|interface agreement)\b)")
+_DECISION_SUBJECT = re.compile(_DECISION, re.I)
+_OWNER = r"(?:管理员|负责人|用户|项目方)"
+_CONFIRM = r"(?:确认|批准|拍板)(?=$|[\s、，。；：.,;:!?！？）)]|(?:上述|该|此)?(?:分工|职责|方案))"
+_UNSETTLED = re.compile(
+    rf"(?:待|未获(?:得)?|未得到|缺少|仍需|还需)(?:由)?{_OWNER}(?:最终)?{_CONFIRM}|"
+    rf"{_OWNER}的?(?:确认|批准)(?:仍|尚)?(?:待核实|待确认|未完成|未取得)|"
+    rf"{_OWNER}(?:仍|尚)?未{_CONFIRM}|"
+    r"尚未拍板|尚未定案|^(?:仍|尚)?待确认[。.]?$|"
+    r"\b(?:pending|awaiting|requires?) (?:final )?(?P<approver>owner |admin(?:istrator)? |user )?(?:approval|confirmation)\b",
+    re.I)
+_DECISION_BOUNDARY = re.compile(
+    rf"(?:^|[、，。；：.,;:\n（(和与及]|{_DECISION}(?:方案| is)?)\s*(?:但|尚|仍|等|目前|有)?$", re.I)
+_PROPOSAL = re.compile(
+    r"(?:拟由|建议由|计划由)[^，。；\n]{1,48}负责|"
+    rf"(?:待确认|尚未确认|拟议|建议)的?{_DECISION}|"
+    rf"{_DECISION}(?:方案)?(?:仍|尚)?(?:待确认|未确认|待定|待批准|未定案)|"
+    rf"\b(?:proposed|tentative|unconfirmed) (?:split of )?{_DECISION}", re.I)
+SCOPED_REFERENCES = frozenset({"historical_scope", "pending_decision"})
 
 
 def _encode(value):
@@ -38,6 +58,37 @@ def automatic_source_usable(item):
     return item.get("source_health") == "valid" and not item.get("pending_counterexample_count")
 
 
+def pending_decision(item):
+    """A proposed allocation is not settled by recording it as a project fact."""
+    if item.get("validation_level", "reported") != "reported":
+        return False
+    fields = [_text(item.get(key)) for key in ("title", "content", "applicability", "limitations")]
+    # A separate unverified measurement is not a pending decision. Only
+    # explicit approval caveats may qualify a claim across field boundaries.
+    if not any(_DECISION_SUBJECT.search(field) for field in fields):
+        return False
+    for field in fields:
+        if _PROPOSAL.search(field):
+            return True
+        # A different subject before the approval verb (e.g. deployment)
+        # must not turn a confirmed division of responsibilities into a draft.
+        for match in _UNSETTLED.finditer(field):
+            start = max(0, match.start() - 64)
+            if _DECISION_BOUNDARY.search(field, start, match.start()):
+                return True
+            # An English trailing condition can follow an assignment directly.
+            if (match["approver"] and match[0].lower().startswith(("pending", "awaiting"))
+                    and not field[start:match.start()].rstrip().lower().endswith((" is", " are", " was", " were"))):
+                return True
+    return False
+
+
+def reference_title(status, *, candidate=False):
+    if status == "pending_decision":
+        return "项目分工或决策待确认"
+    return "待定历史资料，需复核" if candidate else "历史资料，需复核"
+
+
 def reference_status(item):
     """Use observed risks and explicit scope, never age alone, for safe previews."""
     from .source_caveats import context_caveat
@@ -48,6 +99,8 @@ def reference_status(item):
         return "source_recheck"
     if item.get("source_files_changed") or item.get("source_files_unverified"):
         return "file_recheck"
+    if pending_decision(item):
+        return "pending_decision"
     applicability = _text(item.get("applicability"))
     if item.get("validation_level", "reported") == "reported" and (
             _PHASE_SCOPE.search(applicability) or _HISTORICAL_SCOPE.search(applicability)
@@ -134,7 +187,7 @@ def _card(item):
     if not result["content_summary"] and item.get("content"):
         result["read_required"] = True
     if result.get("reference_status"):
-        result.update(title="历史资料，需复核", content_summary="", applicability="", limitations="",
+        result.update(title=reference_title(result["reference_status"]), content_summary="", applicability="", limitations="",
                       read_required=True, truncated=True)
     if match.get("method") in {"lexical", "semantic", "hybrid"}:
         result["match"]["method"] = match["method"]

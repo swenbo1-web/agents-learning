@@ -671,9 +671,10 @@ def _environment_check(runtime, project, item, workspace, *, query="", automatic
             from .solution_scope import scope_conflict
             if scope_conflict(comparison, request or _named_query(query)):
                 return None
-        from .knowledge_output import reference_status
-        if reference_status(comparison) == "historical_scope":
-            item["reference_status"] = "historical_scope"
+        from .knowledge_output import reference_status, SCOPED_REFERENCES
+        status = reference_status(comparison)
+        if status in SCOPED_REFERENCES:
+            item["reference_status"] = status
     environment = project_environment(workspace)
     applicability = (automatic_applicability(comparison, environment, query=query) if query
                      else _manifest_applicability(comparison, environment))
@@ -778,9 +779,10 @@ def read(runtime, project, context_handle, candidate_id, expected_version, secti
             "reference_only": True, "execution_authority": False, "validation_level": item["validation_level"], "source_health": "valid",
             "warning": "Unpublished; verify before use.", "section": section, "offset": offset,
             "total_chars": len(content), "content": "", "next_offset": offset}
-        from .knowledge_output import reference_status
-        if reference_status(body) == "historical_scope":
-            result["reference_status"] = "historical_scope"
+        from .knowledge_output import reference_status, SCOPED_REFERENCES
+        status = reference_status(body)
+        if status in SCOPED_REFERENCES:
+            result["reference_status"] = status
         if item.get("source_files_unverified"):
             result["source_files_unverified"] = True
         remaining = max(0, len(content) - offset)

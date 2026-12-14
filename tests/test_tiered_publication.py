@@ -27,7 +27,8 @@ class TieredPublicationTests(unittest.TestCase):
         return self.r.feedback(self.p, "root", summary, category="project")
 
     def reviewer(self, *, category="project", kind="fact", title="SQLite Atlas", content="Project store uses SQLite",
-                 callback=None, batch=False, evidence_refs=None):
+                 callback=None, batch=False, evidence_refs=None,
+                 limitations="Sourced statement; not verified against current execution"):
         base = fake_reviewer("candidate", callback=callback)
 
         class Reviewer(base):
@@ -36,7 +37,7 @@ class TieredPublicationTests(unittest.TestCase):
                 response = json.loads(inner.output.read_text(encoding="utf-8"))
                 response["candidate"].update(title=title, content=content, category=category, knowledge_kind=kind,
                     applicability="This project and the cited source version only",
-                    limitations="Sourced statement; not verified against current execution")
+                    limitations=limitations)
                 if evidence_refs is not None:
                     response["candidate"]["evidence_refs"] = evidence_refs
                 if batch:
@@ -95,6 +96,44 @@ class TieredPublicationTests(unittest.TestCase):
         self.assertTrue(item["sources"])
         self.assertFalse(item["current_tool_success"])
         self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 1)
+
+    def test_pending_assignment_is_filed_once_for_review_not_promoted_to_project_fact(self):
+        self.enable()
+        result = self.review(self.fact("Indexer and loader handoff"), title="索引与加载模块的分工",
+            content="索引器负责查找记录，加载器负责读取正文。", limitations="已完成一项试验，正式接口和管理员确认仍待核实。")
+        self.assertEqual(result["publication"]["reason"], "project decision pending confirmation", result)
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM active").fetchone()[0], 0)
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 1)
+        pending, = self.r.db.execute("SELECT id FROM candidates WHERE status='candidate'")
+        self.assertTrue(self.r.publish(self.p, pending[0])["knowledge_id"])
+
+    def test_pending_performance_measurement_is_not_a_pending_assignment(self):
+        self.enable()
+        result = self.review(self.fact("Storage split"), title="模块分工已确认",
+            content="索引器负责查找记录。", limitations="性能仍待核实，尚未确认吞吐量。")
+        self.assertEqual(result["publication"]["status"], "published", result)
+
+    def test_pending_decision_requires_a_reported_decision_and_explicit_uncertainty(self):
+        from agent_learning.knowledge_output import pending_decision, reference_status
+        for title, note in (("模块分工", "管理员尚未确认。"), ("交接方案", "待确认"),
+                            ("模块分工", "缺少管理员确认。"), ("分工尚待管理员批准", ""),
+                            ("Ownership is pending confirmation", ""),
+                            ("建议由甲组负责索引", ""), ("职责待定", ""),
+                            ("Team A is responsible for indexing", "Awaiting final confirmation."),
+                            ("Proposed split of responsibilities", "")):
+            with self.subTest(title=title):
+                body = {"title": title, "limitations": note, "validation_level": "reported"}
+                self.assertTrue(pending_decision(body))
+                self.assertFalse(pending_decision(dict(body, validation_level="tool_success")))
+                self.assertEqual(reference_status(dict(body, source_files_changed=True)), "file_recheck")
+                self.assertEqual(reference_status(dict(body, pending_counterexample_count=1)), "source_recheck")
+        for text in ("导出文件仍需管理员确认", "负责人尚未确认吞吐量", "确认分工后点击批准按钮",
+                     "The project decision is final. Performance remains unverified.",
+                     "Table ownership was approved.", "Requires owner approval to run the migration.",
+                     "分工已明确，生产部署仍需管理员确认。", "分工已确认，管理员尚未确认吞吐量。",
+                     "文件职责：等待用户确认按钮变亮后读取配置。",
+                     "Module ownership is settled. Deployment is pending approval."):
+            self.assertFalse(pending_decision({"content": text}), text)
 
     def test_legacy_feedback_does_not_republish_a_corrected_recording(self):
         self.enable()
@@ -296,6 +335,18 @@ class TieredPublicationTests(unittest.TestCase):
             self.assertEqual(self.r.read(self.p, row[0])["knowledge_tier"], "source_reference")
         self.assertTrue(result["job"]["publication_automatic"])
         self.assertEqual(len(result["job"]["last_result"]["reviews"][0]["publications"]), 2)
+
+    def test_authorized_history_keeps_only_the_unsettled_sibling_pending(self):
+        self.enable()
+        request = self.history()
+        with patch("agent_learning.admin.subprocess.Popen", self.reviewer(batch=True, title="拟议的分工",
+                   content="建议由索引组负责合并历史记录。")):
+            result = self.r.history_run(self.p, request["job_id"], allow_review=True, max_calls=1,
+                                        max_seconds=60, auto_reference=True)
+        counts = result["job"]["counts"]
+        self.assertEqual((counts["candidates"], counts["published_candidates"], counts["calls"]), (2, 1, 1))
+        self.assertEqual(result["job"]["last_result"]["reviews"][0]["publications"][0]["reason"],
+                         "project decision pending confirmation")
 
     def test_history_permission_requires_enabled_tiered_policy_and_review(self):
         request = self.history()

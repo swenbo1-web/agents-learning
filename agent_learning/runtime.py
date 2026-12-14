@@ -1311,6 +1311,10 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                      if turn and kind in {"UserPromptSubmit", "Stop"} else None)
         payload = {k: raw[k] for k in ("tool_name", "tool_input", "tool_response", "prompt", "source",
                                      "last_assistant_message", "agent_type", "turn_id") if k in raw}
+        # A wire-level projection (e.g. a large thread receipt) is already
+        # partial even when its digest fits the local event storage budget.
+        if kind == "PostToolUse" and raw.get("truncated") is True:
+            payload["truncated"] = True
         if kind in {"UserPromptSubmit", "Stop"}:
             from .public_observations import observed_public
             payload.update({key: raw[key] for key in ("completion", "capture_coverage", "truncated",

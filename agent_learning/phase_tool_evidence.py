@@ -75,6 +75,7 @@ def _budget_preview(runtime, project, problem, phase, packet=None):
     from .phase_review import batch_packet, item_char_budget
     maximum = runtime.admin_effective_config(project)["max_input_chars"]
     parent = dict(problem, id="0" * 36, revision=2, task_id=None, task_revision=None,
+                  conversation="phase-review:" + "0" * 32,
                   summary="阶段集中审核 [" + "0" * 32 + "]", category="mixed",
                   knowledge_id=None, knowledge_revision=None)
     phase_ids = [phase["id"]] + ["0" * 36] * 19

@@ -93,6 +93,7 @@ eligible_future_review_only:['Evidence meets the narrow automatic publication ch
 'target knowledge requires trusted governance':['The target requires explicit governance approval','目标知识需明确治理批准'],
 'existing knowledge requires trusted governance':['The existing knowledge requires explicit governance approval','已有知识需明确治理批准'],
 'requires sourced project fact':['Requires a sourced project fact; other daily conclusions need review','需要有来源的项目事实；其他日常结论仍需审核'],
+'project decision pending confirmation':['Confirm the proposed project responsibilities or decision before publishing','项目分工或决策尚待确认，请核实后再发布'],
 'reference requires scope and limitations':['Reference needs explicit scope and limitations','参考需有明确适用范围与限制'],
 'reference source is unhealthy':['Reference source failed or is disputed','参考来源失败或存在冲突'],
 'reference requires archived provenance':['Reference requires frozen source identity and content hash','参考需有冻结来源身份与内容指纹'],

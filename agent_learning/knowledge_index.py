@@ -532,7 +532,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
 
     def search(self, project, query, limit=5, filters=None, *, _automatic=False, _environment=None):
         from .runtime import ContractError, digest, encode, knowledge_filters
-        from .knowledge_output import automatic_source_usable, reference_status
+        from .knowledge_output import automatic_source_usable, reference_status, SCOPED_REFERENCES
 
         if not isinstance(query, str):
             raise ContractError("query must be a string")
@@ -649,7 +649,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                 # Break topical ties before limiting the more expensive evidence
                 # lookups. Historical references still qualify on their own.
                 historical = (_automatic and len(values) > 4
-                              and reference_status(values[4]["body"]) == "historical_scope")
+                              and reference_status(values[4]["body"]) in SCOPED_REFERENCES)
                 # When coverage ties, prefer the requested edition before
                 # applying the limit. Keep all variants available for inspection.
                 preferred = preference is not None and requested_edition(values[4]["body"], preference)

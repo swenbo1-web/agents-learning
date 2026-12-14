@@ -47,6 +47,42 @@ _EVENT_WINDOW = 512
 _REFERENCE_LIMIT = 6
 
 
+def _omit_phase_routing(projected):
+    """Trim only the generated selection envelope on the detached model copy."""
+    if projected.get("purpose") != "phase_review" or not isinstance(projected.get("items"), list):
+        return
+    parent = projected.get("problem")
+    if not isinstance(parent, dict) or not isinstance(parent.get("conversation"), str):
+        return
+    key = parent["conversation"].removeprefix("phase-review:")
+    if (not key or key == parent["conversation"] or parent.get("summary") != f"阶段集中审核 [{key}]"
+            or parent.get("category") != "mixed" or parent.get("knowledge_id") or parent.get("task_id")
+            or projected.get("events") or projected.get("task")):
+        return
+    # All decisions reference actual item problems. The aggregate ID/revision
+    # and exact coverage totals remain visible, not IDs of unsent cases.
+    for field in ("executor_conversation", "item_max_chars", "phase_ids"):
+        projected.pop(field, None)
+    for field in ("omitted", "reused"):
+        count = projected.get(field + "_problem_count")
+        ids = projected.get(field + "_problem_ids")
+        if isinstance(ids, list) and type(count) is int and count >= len(ids):
+            projected.pop(field + "_problem_ids")
+    local_fields = {"conversation", "summary", "project", "created", "task_id", "task_revision",
+                    "knowledge_id", "knowledge_revision", "resolution_status", "status"}
+    projected["problem"] = {k: v for k, v in parent.items() if k not in local_fields}
+    for field in ("related_knowledge", "related_candidates", "events", "task"):
+        if not projected.get(field):
+            projected.pop(field, None)
+    # Keep repeated tasks intact for lossless cross-item sharing in batches.
+    if len(projected["items"]) == 1 and isinstance(projected["items"][0], dict):
+        case = projected["items"][0]
+        task, problem = case.get("task"), case.get("problem")
+        if isinstance(task, dict) and isinstance(problem, dict):
+            case["task"] = {k: v for k, v in task.items()
+                            if k not in ("project", "conversation") or not isinstance(v, str) or v != problem.get(k)}
+
+
 def _instruction_parts(packet):
     """One model projection for rendering and optional local cost snapshots."""
     from .review_transport import TRANSPORT_KEY, TRANSPORT_PREFIX, compact_packet
@@ -57,6 +93,7 @@ def _instruction_parts(packet):
         packet = {key: value for key, value in packet.items() if key != "_local_admission"}
     history = HISTORY_REVIEW_PREFIX if packet.get("purpose") == "history_review" else ""
     projected = project_packet(packet)
+    _omit_phase_routing(projected)
     references = REFERENCE_PREFIX if has_short_refs(projected) else ""
     visible = compact_packet(projected)
     transport = TRANSPORT_PREFIX if visible is not projected and TRANSPORT_KEY in visible else ""
@@ -88,6 +125,7 @@ def _has_invalidated_source(item):
 
 def _related_knowledge(item):
     from .runtime import clip
+    from .knowledge_output import pending_decision
 
     fields = ("knowledge_id", "revision", "validation_level", "knowledge_tier", "pending_counterexample_count",
               "knowledge_kind", "source_health", "current_tool_success")
@@ -97,6 +135,8 @@ def _related_knowledge(item):
     else:
         result.update({key: clip(item[key], limit) for key, limit in (
             ("title", 100), ("content", 240), ("applicability", 100), ("limitations", 100))})
+        if pending_decision(item):
+            result["reference_status"] = "pending_decision"
     return result
 
 
@@ -534,6 +574,7 @@ class ReviewPacketMixin:
     def _review_related(self, project, problem_id, query):
         from .runtime import clean, clip
         from .review_evidence import invalidated_refs
+        from .knowledge_output import pending_decision
 
         knowledge = []
         seen_kids = set()
@@ -622,6 +663,8 @@ class ReviewPacketMixin:
                 continue
             item = {"candidate_id": row["id"], "status": row["status"], "title": clip(body["title"], 100),
                     "content": clip(body["content"], 240), "applicability": clip(body["applicability"], 100)}
+            if pending_decision(body):
+                item["reference_status"] = "pending_decision"
             # 只对最终三个候选按精确JSON身份使用索引取来源，避免扫描全部审核响应。
             origin = self.db.execute("SELECT evidence_signature FROM review_receipts WHERE project=? "
                                      "AND decision='candidate' AND json_extract(response,'$.candidate_id')=? "

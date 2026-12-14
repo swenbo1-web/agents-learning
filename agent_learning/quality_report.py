@@ -43,7 +43,10 @@ def _formal(db, project, examples, since, until):
         level = level if level in ("reported", "tool_success") else "unknown"
         levels[level] += 1
         identity = {"knowledge_id": row["id"], "revision": row["revision"]}
-        scoped = reference_status(body) == "historical_scope"
+        status = reference_status(body)
+        scoped = status == "historical_scope"
+        if status == "pending_decision":
+            findings.append(status)
         findings_by_id[row["id"]] = {**identity, "issues": findings, "validation_level": level,
                                      "historical_scope": scoped}
         if scoped:

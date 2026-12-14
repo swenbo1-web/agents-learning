@@ -281,6 +281,30 @@ class Module5PacketTests(unittest.TestCase):
         self.assertEqual(ids, [event["id"] for event in second["events"]])
         self.assertEqual(_fingerprint(first), _fingerprint(second))
 
+    def test_comparison_retains_decision_warning_beyond_preview_without_new_review_identity(self):
+        from agent_learning.admin_decisions import dependency_signature
+        for published in (False, True):
+            subject = "AtlasOwnership" if published else "BeaconOwnership"
+            problem = self.problem(subject)
+            event_id = self.r.review_packet(self.p, problem["id"])["events"][0]["id"]
+            draft = self.r.submit_candidate(self.p, problem_id=problem["id"], problem_revision=problem["revision"],
+                title=subject + " 模块分工", content="甲组件负责索引。", category="project", knowledge_kind="fact",
+                applicability=subject, limitations="资料仅供参考。" * 18 + "管理员确认仍待核实。" + "无补充。" * 30,
+                evidence_refs=[event_id], validation_level="reported")
+            if published:
+                self.r.publish(self.p, draft["candidate_id"])
+            follow = self.problem(subject + " 模块分工")
+            packet = self.r.review_packet(self.p, follow["id"])
+            slot = "related_knowledge" if published else "related_candidates"
+            related, = packet[slot]
+            self.assertEqual(related["reference_status"], "pending_decision")
+            self.assertIn('"reference_status":"pending_decision"', review_instruction(packet))
+            signature = dependency_signature(packet)
+            related.pop("reference_status")
+            self.assertEqual(signature, dependency_signature(packet))
+            related["content"] += "新增事实"
+            self.assertNotEqual(signature, dependency_signature(packet))
+
     def test_candidate_related_reuses_strong_match_gate(self):
         source = self.problem("检查电子表格")
         event_id = self.r.review_packet(self.p, source["id"])["events"][0]["id"]

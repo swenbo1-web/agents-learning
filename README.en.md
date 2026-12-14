@@ -158,6 +158,8 @@ Open **Review & settings → Administrator settings** from any host control pane
 3. **Archive first, review separately.** Each history card separates archived cases, primary reviews, candidates and publications. Confirm a finite review of that frozen batch: defaults are 5 calls and 180 seconds, adjustable up to 20 calls and 600 seconds. This does not scan new sources or automatically resume. Under the tiered policy, explicitly permit sourced-reference publication for this one batch together with its call/time budget; without that permission, candidates still await approval. Closing the page does not cancel an approved bounded worker; progress and request receipts remain available.
 4. **Defer bare failures locally.** Daily cases containing only failed tools and no recovery or public explanation wait for more evidence without a model call. Relevant new evidence makes them eligible for reconsideration. Explicit per-case review remains available.
 
+Tiered publication holds reported assignments and decisions with explicit signs of pending approval for human review, including authorized history batches. Previously published entries remain readable. Automatic previews flag the decision without repeating the claim, and `quality-report` lists `pending_decision` for review. This wording check cannot establish whether a project owner has approved the decision.
+
 These cards show public records and observable evidence, not internal model reasoning. Reported statements, tool success, candidates and formal publication remain distinct; tool success is not business correctness or user acceptance.
 
 
@@ -1082,6 +1084,8 @@ In a persistent context, older records that lack a checkout identity can share a
 After repeated compactions, a fresh write target can replace an already displayed secondary index when the leading match repeats and there is no healthy task handoff. The plugin checks at most 12 recent records from the same conversation, preserves constraints and corrections, and rechecks task ownership, checkout and file state before delivery. The index labels the result as unverified and uses the existing context budget.
 
 Codex Hook input normally has a 2 MiB limit. The fixed `PostToolUse` entry accepts up to 16 MiB for a single inline Base64 image from `view_image`. It replaces the image data with a SHA-256 digest before passing the event to storage. The remaining event must still fit within 2 MiB.
+
+For single-text-block `mcp__codex_app__read_thread` receipts above 2 MiB, the fixed `PostToolUse` entry accepts up to 16 MiB. It keeps a SHA-256 digest of the text, its UTF-8 byte count, the original `isError` flag and the call metadata. The remaining event must fit within 2 MiB. Completion alone cannot verify a claim in another conversation.
 
 On-demand work-history reads track page completeness separately. After every page of one section has been returned within the same connection, progress-only updates can keep using a short receipt; `reread=true` requests presentation again. File, source, task-revision or context-boundary changes require fresh checks. Receipts do not prove model reading or backfill automatic-context coverage. The native DSH short-process tool opens a new connection for each call and currently cannot reuse these read receipts across requests.
 

@@ -42,6 +42,15 @@ class ProjectQualityTests(unittest.TestCase):
         self.reader.rollback()
         self.assertEqual(self.inspect()["formal"]["active"], 1)
 
+    def test_unsettled_decision_is_a_read_only_review_lead_until_superseded(self):
+        prior = self.f.publish(title="PRIVATE_TEXT", content="Proposed split of responsibilities between teams.")
+        report = self.inspect()["formal"]
+        self.assertEqual(report["issue_counts"].get("pending_decision"), 1)
+        self.assertEqual(report["historical_scope"], 0)
+        self.assertEqual(report["examples"][0]["knowledge_id"], prior["knowledge_id"])
+        self.f.publish(title="PRIVATE_TEXT", content="The division of responsibilities was approved.", replaces=prior)
+        self.assertNotIn("pending_decision", self.inspect()["formal"]["issue_counts"])
+
     def test_active_only_current_bodies_no_old_or_other_project_equality(self):
         self.f.publish(project="other")
         prior = self.f.publish()

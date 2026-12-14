@@ -90,6 +90,9 @@ def publication_gate(runtime, project, packet, body, proposal, *, mode="verified
         return "requires sourced project fact"
     if not body["applicability"].strip() or not body["limitations"].strip():
         return "reference requires scope and limitations"
+    from .knowledge_output import pending_decision
+    if pending_decision(body):
+        return "project decision pending confirmation"
     # Provenance is checked again at acceptance/publication. A bare tool error
     # cannot become a project fact just because a model changed its category.
     public_source = False

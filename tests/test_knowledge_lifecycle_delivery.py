@@ -39,6 +39,37 @@ class LifecycleDeliveryTests(unittest.TestCase):
             self.assertEqual(cards[0]["knowledge_id"], current["knowledge_id"])
             self.assertIn("new advice", cards[0]["content_summary"])
 
+    def test_pending_decision_is_neutral_even_on_old_revisions_and_work_history(self):
+        published, source = self.f.published(title="dedupfocus 甲组负责存储", content="dedupfocus 甲组负责存储。",
+            limitations="验收通过。管理员确认仍待核实。")
+        key = published["knowledge_id"]
+        for _ in range(2):
+            hit = search_preview(self.r.search(self.p, "dedupfocus"))["items"][0]
+            self.assertEqual(hit["reference_status"], "pending_decision")
+            self.assertTrue(hit["read_required"])
+            self.assertNotIn("甲组", json.dumps(hit, ensure_ascii=False))
+        self.assertIn("甲组", read_page(self.r.read(self.p, key))["content"])
+        output = self.f.context()
+        self.assertIn("pending_decision", output)
+        self.assertNotIn("甲组", output)
+        self.assertNotIn(source["memory"]["memory_id"], output)
+        current, _ = self.publish("Current mapping", "dedupfocus current procedure")
+        self.assertEqual(self.r.search(self.p, "dedupfocus", limit=1, _automatic=True)["items"][0]["knowledge_id"],
+                         current["knowledge_id"])
+
+    def test_pending_candidate_checks_full_text_before_card_and_preserves_manual_read(self):
+        self.f.enable_candidates()
+        draft, _ = self.f.candidate(title="dedupfocus ownership: Team Orange", content="dedupfocus draft",
+            limitations="Source. " + "x" * 200 + " Pending owner approval.")
+        hit, = candidates.search(self.r, self.p, "dedupfocus", context_handle=self.f.handle,
+                                 workspace=self.f.workspace, delivery="persistent", limit=1)
+        self.assertEqual(hit["candidate_id"], draft["candidate_id"])
+        self.assertIn("pending_decision", card(hit))
+        self.assertNotIn("Orange", card(hit))
+        manual = candidates.read(self.r, self.p, self.f.handle, hit["candidate_id"], hit["reference_version"])
+        self.assertEqual(manual["reference_status"], "pending_decision")
+        self.assertEqual(manual["content"], "dedupfocus draft")
+
     def test_only_historical_hits_are_bounded_and_keep_a_neutral_reference(self):
         for i in range(15):
             self.publish("dedupfocus dump " + str(i), "dedupfocus old claim " + str(i), historical=True)

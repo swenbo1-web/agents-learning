@@ -174,6 +174,80 @@ class HookDispatchTests(unittest.TestCase):
             self.assertIn("input_too_large", output["systemMessage"])
             factory.assert_not_called()
 
+    def thread_post(self, text, *, error=False, **overrides):
+        # Response before name, text before type: JSON object order is immaterial.
+        event = {"tool_response": {"content": [{"text": text, "type": "text"}], "isError": error},
+                 "session_id": self.event["session_id"], "cwd": str(self.workspace), "tool_use_id": "call-a",
+                 "hook_event_name": "PostToolUse", "tool_name": "mcp__codex_app__read_thread",
+                 "tool_input": {"threadId": "peer"}, **overrides}
+        return json.dumps(event, ensure_ascii=False).encode("utf-8")
+
+    def test_large_thread_receipt_keeps_status_and_identity_without_transcript(self):
+        text = '对话\n"转义"\\' + "x" * dispatch.MAX_INPUT_BYTES
+        for error in (False, True):
+            body = self.thread_post(text, error=error)
+            output, runtime, _, _ = self.invoke(body, arguments=["--event", "PostToolUse"])
+            self.assertEqual(output, {})
+            event = runtime.handle_hook.call_args.args[0]
+            self.assertEqual(event["tool_input"], {"threadId": "peer"})
+            self.assertEqual(event["tool_use_id"], "call-a")
+            self.assertIs(event["truncated"], True)
+            self.assertEqual(event["tool_response"], {
+                "isError": error, "omitted_thread_text": {"sha256": hashlib.sha256(text.encode()).hexdigest(),
+                                                          "bytes": len(text.encode())}})
+            self.assertLess(len(json.dumps(event)), 1024)
+        small = self.thread_post("small")
+        _, runtime, _, _ = self.invoke(small, arguments=["--event", "PostToolUse"])
+        self.assertEqual(runtime.handle_hook.call_args.args[0], json.loads(small))
+
+    def test_thread_digest_reassembles_escapes_and_utf8_on_every_chunk_boundary(self):
+        for ascii_only in (True, False):
+            for offset in range(32):
+                with self.subTest(ascii_only=ascii_only, offset=offset):
+                    text = "x" * offset + ('\U0001f63a\u4e2d\n\\\t"\x00' * 65)
+                    body = json.dumps(json.loads(self.thread_post(text)), ensure_ascii=ascii_only,
+                                      sort_keys=ascii_only).encode("utf-8")
+                    stream = io.BytesIO(body)
+                    with patch.object(dispatch, "MAX_INPUT_BYTES", 512), patch.object(dispatch, "_THREAD_CHUNK", 32), \
+                            patch.object(dispatch.sys, "stdin", types.SimpleNamespace(buffer=stream)):
+                        result = dispatch._read_event("PostToolUse")
+                    self.assertEqual(result["tool_response"]["omitted_thread_text"],
+                                     {"bytes": len(text.encode()), "sha256": hashlib.sha256(text.encode()).hexdigest()})
+                    self.assertEqual(stream.tell(), len(body))
+
+    def test_thread_digest_never_drops_malformed_bytes_at_a_block_boundary(self):
+        for malformed in (b'\\uD83D!', b'\\uDC03', b'\\uxyzz', b'\\?', b'\x00', b'\xe5\xae'):
+            body = self.thread_post("x" * 1200).replace(b"x" * 1200, b"x" * 607 + malformed + b"x" * 600)
+            with patch.object(dispatch, "MAX_INPUT_BYTES", 512), patch.object(dispatch, "_THREAD_CHUNK", 32), \
+                    patch.object(dispatch.sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(body))):
+                with self.assertRaises(ValueError):
+                    dispatch._read_event("PostToolUse")
+
+    def test_large_thread_exception_validates_exact_location_shape_and_budget(self):
+        with patch.object(dispatch, "MAX_INPUT_BYTES", 1024):
+            text = "x" * 1024
+            body = self.thread_post(text)
+            for invalid in (
+                self.thread_post(text, tool_name="read_thread"),
+                self.thread_post(text, hook_event_name="PreToolUse"),
+                self.thread_post(text, error="false"),
+                self.thread_post(text, extra=text),
+                self.thread_post("", tool_input=json.loads(body)["tool_response"]),
+                body.replace(b'"type": "text"', b'"type": "image"'),
+                body.replace(b'"isError":', b'"isError":true,"isError":'),
+                body.replace(b'"isError":', b'"success":true,"isError":'),
+                body.replace(b'}]', b'},{"type":"text","text":"extra"}]'),
+                body.replace(b"xxx", b"\\!x", 1), body[:-1],
+            ):
+                output, _, factory, _ = self.invoke(invalid, arguments=["--event", "PostToolUse"])
+                self.assertIn("input_", output["systemMessage"])
+                factory.assert_not_called()
+            with patch.object(dispatch, "MAX_THREAD_INPUT_BYTES", len(body)):
+                self.assertEqual(self.invoke(body, arguments=["--event", "PostToolUse"])[0], {})
+                output, _, factory, _ = self.invoke(body + b" ", arguments=["--event", "PostToolUse"])
+                self.assertIn("input_too_large", output["systemMessage"])
+                factory.assert_not_called()
+
     def test_deeply_nested_json_is_a_safe_input_failure(self):
         result, _, factory, _ = self.invoke(
             b"[" * 2000 + b"0" + b"]" * 2000,
@@ -318,6 +392,30 @@ class HookDispatchTests(unittest.TestCase):
         self.assertNotIn("base64,", payload)
         self.assertIn("sha256:", payload)
         self.assertEqual(db.execute("SELECT count(*) FROM events WHERE type='PostToolUse'").fetchone()[0], 1)
+
+    def test_real_large_thread_post_closes_once_and_never_certifies_tool_success(self):
+        for error in (False, True):
+            ident = "thread-" + str(error)
+            self.event = json.loads(self.thread_post("private-fixture" + "x" * dispatch.MAX_INPUT_BYTES,
+                                                     error=error, tool_use_id=ident))
+            post = self.event.pop("tool_response")
+            self.event.update(hook_event_name="PreToolUse")
+            self.run_entry(["--event", "PreToolUse", "--hook-mode", "observe"])
+            self.event.update(hook_event_name="PostToolUse", tool_response=post)
+            for _ in range(2):
+                result = self.run_entry(["--event", "PostToolUse", "--hook-mode", "observe"])
+                self.assertNotIn("systemMessage", result)
+        db = sqlite3.connect(self.home / "runtime.sqlite3")
+        self.addCleanup(db.close)
+        rows = db.execute("SELECT o.observation,o.conflict,e.type,e.payload FROM operations o "
+                          "JOIN events e ON e.id=o.last_event WHERE o.tool_name='mcp__codex_app__read_thread'").fetchall()
+        self.assertCountEqual([row[0] for row in rows], ["call_completed", "failed"])
+        for _, conflict, kind, payload in rows:
+            self.assertEqual((kind, conflict), ("PostToolUse", 0))
+            self.assertNotIn("private-fixture", payload)
+            self.assertIn("omitted_thread_text", payload)
+            self.assertIs(json.loads(payload)["truncated"], True)
+        self.assertEqual(db.execute("SELECT count(*) FROM events WHERE type='PostToolUse'").fetchone()[0], 2)
 
     def test_real_entry_observe_overrides_enforce_config(self):
         self.configure({"enforce_task_policy": True})
