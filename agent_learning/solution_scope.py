@@ -39,6 +39,8 @@ _GENERIC_OBJECT = re.compile(r"(?:(?:原始|这个|该|的)?(?:文件|数据|表
 _DISCLAIMER = re.compile(r"^(?:(?:请|这次|本次|先)?(?:忽略|跳过|排除|并非|不是|(?:不|无需|不用)再?(?:处理|检查|管)|不使用)"
                          r"|(?:please\s+)?(?:ignore|disregard|skip)\s+)\s*(.+)$", re.I)
 _FAILURE = re.compile(r"[\u3400-\u9fff]{2}(?:失败|故障|异常|失效|报错|出错)")
+_REPEATED_ISSUE = re.compile(
+    r"(?:但(?:是)?|不过)?(?:目前|今天|现在|刚才)?([\u3400-\u9fff]{2,32}?)(?:又|再次|仍然?)(失败|失效|超时|乱码)了?")
 _BLOCKED_ACTION = re.compile(r"(?:无法|没法|未能)(?:正常)?([\u3400-\u9fff]{2,8}?)(?:了)?(?=[，,。；;！!？?\s]|$)")
 _READ_PREFIX = re.compile(r"([\u3400-\u9fff]{2,24})(?:读取|解析|读入|导入)列数")
 _DECLARATION = re.compile(r"(?:只|仅)?适用于|仅限于?")
@@ -68,6 +70,16 @@ def _fault_clause(text):
     # A generic failure can be explicitly closed, but it is too weak to
     # qualify a solution for the positive symptom fallback.
     return bool(faults.symptoms(text) or _FAILURE.search(text))
+
+
+def _repeats_named_issue(previous, following):
+    """Only keep a product from a closed clause for the very same action and fault."""
+    subject = _SUBJECT.match(previous)
+    if not subject:
+        return False
+    repeat = _REPEATED_ISSUE.fullmatch(following.strip())
+    return bool(repeat and re.sub(r"^(?:上次|之前|昨天|上周)", "", previous[subject.end():])
+                == repeat[1] + repeat[2])
 
 
 def active_solution_focus(query):
@@ -103,6 +115,9 @@ def active_solution_focus(query):
             if not old and index > 0 and chunks[index - 1] in {"，", ","}:
                 index -= 2
                 old = chunks[index].strip()
+            if (end + 2 < len(chunks) and chunks[end + 1] in {"，", ","}
+                    and _repeats_named_issue(old, chunks[end + 2])):
+                continue
         else:
             continue
         if (re.search(r"[^a-zA-Z0-9\u3400-\u9fff \t-]|(?<![a-z0-9])(?:err(?:or)?|e)[0-9]|[0-9]-"
@@ -353,7 +368,11 @@ def solution_scope(body, request):
                       and faults.transposed(topic, text))
         if not transposed and _different_topic(topic, symptom, text):
             return "subject_mismatch"
-    if check_topic and faults.inactive_fault(body, request, rest):
+    # A missing product name cannot turn a longer operation into a prefix
+    # match. This veto never qualifies an unnamed query for a weak fallback.
+    unnamed_failure = (not present and not names and not request.get("specific")
+                       and rest.endswith(("失败", "失效")) and rest[-2:] in text)
+    if (check_topic or unnamed_failure) and faults.inactive_fault(body, request, rest):
         return "subject_mismatch"
     if not kinds:
         if check_topic:

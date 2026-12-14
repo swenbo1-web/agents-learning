@@ -481,6 +481,26 @@ class SolutionDeliveryTests(unittest.TestCase):
             with self.subTest(q=q):
                 self.assertEqual(self.shown("flint " + q), [])
 
+    def test_same_action_recurrence_preserves_product_without_reviving_a_closed_topic(self):
+        parent = self.solution("flint 上传凭证失败", "flint 管理台")
+        child = self.solution("flint 上传凭证封面失败", "flint 管理台")
+        other = self.solution("bela 上传凭证失败", "bela 终端")
+        for q in ("flint 上次上传凭证失败已修好，但现在上传凭证又失败了",
+                  "flint 上传凭证失败，已经修复了，今天上传凭证再次失败"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown(q), [parent])
+        self.assertEqual(self.shown("flint 上传凭证失败已修复，bela 上传凭证又失败了"), [other])
+        self.assertEqual(self.shown("flint 上传凭证失败已修好，flint 上传凭证封面失败"), [child])
+        self.assertEqual(self.shown("flint 上次上传凭证失败已修好，今天只改首页"), [])
+        self.assertEqual(self.shown("flint 只要一个上传凭证失败的图标"), [])
+
+    def test_missing_product_still_requires_the_actual_failed_operation(self):
+        parent = self.solution("umber 上传合同失败", "umber 系统")
+        child = self.solution("umber 上传合同扫描件失败", "umber 系统")
+        for q, key in (("上传合同失败", parent), ("上传合同扫描件失败", child)):
+            with self.subTest(query=q):
+                self.assertEqual(self.shown(q), [key])
+
     def test_operation_numbers_are_not_prefixes_even_when_only_one_solution_exists(self):
         item = self.solution("pico 同步通道1超时", "pico 服务")
         self.assertEqual(self.shown("pico 同步通道1超时，如何排查？"), [item])
