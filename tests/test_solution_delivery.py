@@ -528,6 +528,47 @@ class SolutionDeliveryTests(unittest.TestCase):
         self.assertEqual(self.shown("reed 收据一打印只出白纸"), [key])
         self.assertEqual(self.shown("把登录页改成英文。reed 打印收据空白页，怎么排查？"), [key])
 
+    def test_later_action_owns_the_fault_even_within_the_same_product(self):
+        first = self.solution("cobalt 撤回申请失败", "cobalt 审批")
+        sign = self.solution("cobalt 签名失败", "cobalt 审批")
+        for q in ("撤回申请之后签名失败", "撤回申请成功后签名失败", "撤回申请再签名失败",
+                  "撤回申请后签名，失败了", "撤回申请没问题，签名失败"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown("cobalt " + q), [sign])
+        for q in ("撤回申请之后就提示失败", "撤回申请时一直失败", "撤回申请，失败了"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown("cobalt " + q), [first])
+        self.solution("willow 上传凭证失败", "willow 报销")
+        for q in ("上传凭证后校验失败", "凭证上传之后校验失败", "凭证上传后同步，失败了",
+                  "取消凭证上传失败", "别再检查凭证上传失败"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown("willow " + q), [])
+
+    def test_copy_requests_timeout_parameters_and_explicit_dismissal_are_not_live_faults(self):
+        live = self.solution("comet 下载文档超时", "comet 文库")
+        self.solution("comet 支付后返利翻倍", "comet 商城")
+        self.solution("comet 导出目录顺序错误", "comet 文库")
+        for q in ("请把导出目录顺序错误这句话放进示例里", "支付后返利翻倍是需求，请帮忙实现",
+                  "下载文档超时时间默认多少", "我想调整下载文档超时的时间", "下载文档超时阈值怎么改",
+                  "不要分析下载文档超时，先查网络", "先不排查下载文档超时", "别再检查下载文档超时"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown("comet " + q), [])
+        for q in ("下载文档超时，调大等待时间也不行", "下载文档超时了，默认时间是多少",
+                  "先不分析支付后返利翻倍，下载文档超时", "下载文档超时时间改完还是下载文档超时"):
+            with self.subTest(q=q):
+                self.assertEqual(self.shown("comet " + q), [live])
+        self.assertTrue(self.r.search(self.p, "comet 下载文档超时时间默认多少")["items"])
+
+    def test_reordered_action_without_particle_requires_exact_object_and_operation(self):
+        read = self.solution("lunar 导入清册顺序错误", "lunar 系统")
+        write = self.solution("lunar 导出清册顺序错误", "lunar 系统")
+        remove = self.solution("lunar 删除清册失败", "lunar 系统")
+        for prompt, expected in (("清册导入后顺序是乱的", [read]), ("清册导出来之后顺序不对", [write]),
+                                 ("删除清册点了很多次都没能删掉", [remove]), ("删除清单点了很多次都没能删掉", []),
+                                 ("清册中的备注导入后顺序是乱的", []), ("清册导入后清单顺序是乱的", [])):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.shown("lunar " + prompt), expected)
+
     def test_result_paraphrase_needs_current_evidence_and_respects_repeat_budget(self):
         q = "sail 清册导入完之后的顺序总是不对"
         title, scope = "sail 导入清册顺序错误", "sail 档案"

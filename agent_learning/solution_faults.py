@@ -9,7 +9,9 @@ from .knowledge_topics import topic_text
 
 
 _INVERSE_ACTION = re.compile(r"(?:取消|解除|撤销|撤回|退出)\s*$")
-_DISCARD_ACTION = re.compile(r"(?:(?<!不要)忽略|跳过|不管|不用管|别管|不处理|不要看|不是|并非)\s*$")
+_DISCARD_ACTION = re.compile(
+    r"(?:(?<!不要)忽略|跳过|不管|不处理|不是|并非|"
+    r"(?:不要|不用|不必|无需|别|先不|暂不)再?(?:管|看|分析|排查|处理|检查|关注))\s*$")
 _DONE = r"(?:(?:已经?|早就|刚刚?)(?:解决|修复|修好|恢复|处理完(?:成)?)|不用再管)了?"
 CLOSED = re.compile(_DONE + r"$|\s(?:is|was|has been) (?:fixed|resolved)\.?$", re.I)
 _REOPENED = re.compile(r"(" + _DONE + r")[，,]\s*(?:但是?|不过)?(?=(?:现在|刚才|今天)?(?:又|再[次度]?|仍然)?复现)")
@@ -51,6 +53,7 @@ _ORDINAL = re.compile(r"第[一二三四五六七八九十百0-9]{1,6}[\u3400-\u
 ARTEFACT = re.compile(
     r"翻译|(?:翻|转|改写?|译)[成为](?:简体|繁体)?[中英日俄德法韩西][文语]|演练脚本|调研问卷"
     r"|(?:单测|测试|工单|用例)(?:名称|标题)|(?:名叫|名为).{1,48}演示"
+    r"|这(?:句话|段话|段文字)(?:放|添|加|写|插)[到进入](?:示例|样例|文档|测试|用例)"
     r"|(?:文案|提示(?:文字|窗口)|图标|统计).{0,10}(?:改|调整|调大|缩短|放大|设计)"
     r"|(?:写|改|设计|增加|新增|添加|生成|调大|缩小).{0,48}(?:文案|图标|统计|提示文字|提示窗口)"
     r"|(?:做|画)一?个[^，,。；;！？\n]{1,48}的(?:图标|提示窗口)"
@@ -64,6 +67,10 @@ _HEALTHY = re.compile(r"(?<![不未没])(?<!没有)(?:正常|成功|正确)|没(
 _ADVERBS = re.compile(r"(?:却|还|也)?(?:一直|始终|仍然?|经常|总是|偶尔|有时|还是|依然)?")
 _OTHER_OPERATION = re.compile(r"(?:删除|关闭|编辑|打印)\s*$")
 _NEGATED_RESULT = re.compile(r"^(?:并没有复现|没有再复现|并?不是(?:报错|异常|故障|问题))了?$")
+_TIMEOUT_SETTING = re.compile(r"^的?(?:时间|时长|参数|配置|阈值|上限|默认值)")
+_DESIRED_RESULT = re.compile(r"^(?:是|属于)(?:新|业务|产品|正常|预期的?)?(?:需求|功能|行为|效果|结果)")
+_NEXT_STEP = re.compile(r"^(?:成功|完成|结束|完)?(?:[以之]?后|再|接着|随后|然后)|^(?:成功|完成|结束|完)")
+_SAME_RESULT = re.compile(r"了?(?:才|就|却|又|也|还是|仍然?|一直|总是|经常|偶尔)?(?:报|提示|显示|返回)?了?")
 _TIMEOUT_LINK = re.compile(r"(?:时|后|的时候|的?请求|操作|接口|过程中?)?(?:就|又|一直|总是|偶尔|经常|仍然?|"
                            r"没有|是不是|有没有|是否|会不会|为什么|怎么会)?"
                            r"(?:报|提示|出现|显示|发生|返回|等待|报错)?了?(?:请求|响应|连接)?")
@@ -86,8 +93,8 @@ _TERMINAL_FAULTS = {**SYMPTOMS, **FAULT_TITLES}
 # what to which object. Only remove the inflection inside a recognized form.
 _HELP = re.compile(r"[，,]\s*(?:请问)?(?:怎么(?:办|处理|解决)|如何排查|为什么)$")
 _CLICK = re.compile(r"((?:删除|关闭|撤销|撤回)[\u3400-\u9fff]{2,12}?)(?:按钮)?"
-                    r"(?:怎么点|点了(?:好?几|多|两|三|四|五)次)(?:还是|也|都)?(?:没能|未能)([删关撤])掉")
-_ORDER = re.compile(r"([\u3400-\u9fff]{2,12}?)(导[入出])(?:来|去|完)?(?:[以之]?后)?的顺序"
+                    r"(?:怎么点|点了(?:好?几|很?多|两|三|四|五)次)(?:还是|也|都)?(?:没能|未能)([删关撤])掉")
+_ORDER = re.compile(r"([\u3400-\u9fff]{2,12}?)(导[入出])(?:来|去|完)?(?:[以之]?后)?的?顺序"
                     r"(?:经常|常常|总是|有时)?(?:不对|错了|是?[错乱]的|乱了)")
 _PRINT = re.compile(r"([\u3400-\u9fff]{2,12}?)(?:(?:能预览|预览正常)[，,]\s*)?"
                     r"一?打印(?:出来)?(?:一片白|只出(?:了)?(?:一张)?白纸)")
@@ -220,6 +227,13 @@ def _step_requested(body, title, text):
                for m in re.finditer(r"(?=([\u3400-\u9fff]{4}))", text))
 
 
+def _same_action(suffix):
+    # “撤回之后提示失败” reports the result of the withdrawal.
+    # “撤回之后签名失败” assigns the fault to a subsequent operation.
+    boundary = _NEXT_STEP.match(suffix)
+    return not boundary or bool(_SAME_RESULT.fullmatch(suffix, boundary.end()))
+
+
 def _live_mention(text, hit, topic, kind):
     # Bound each local check independently, even for many repetitions in a
     # single long prompt. A subject before the last contrast is not enough.
@@ -241,10 +255,10 @@ def _live_mention(text, hit, topic, kind):
     # A shared suffix in 入职申请 / 离职申请 cannot establish the action.
     # The same transfer in reverse word order is still explicit.
     if kind == "effect" and (hit[0] in ("失败", "失效") or hit.lastgroup == "unsuccessful"):
-        if found and _OTHER_OPERATION.search(prefix):
+        if found and (_OTHER_OPERATION.search(prefix) or not _same_action(suffix.strip())):
             return False
         if not found:
-            return transposed(topic, before) and not hit.lastgroup
+            return not hit.lastgroup and transposed(topic, before, fault=kind)
     if kind == "double" and "后" in topic and not found:
         return False
     if kind == "column_count":
@@ -263,7 +277,7 @@ def _live_mention(text, hit, topic, kind):
         # Keep a later action from lending its timeout to an earlier one.
         if found:
             return has_topic(before, topic) and bool(_TIMEOUT_LINK.fullmatch(suffix.strip()))
-        return transposed(topic, before, timeout=True)
+        return transposed(topic, before, fault=kind)
     if kind in ("encoding", "timeout"):
         return (has_topic(before, topic) and not inverse_only(before, topic)) or transposed(topic, before)
     if kind == "blank" and topic.startswith("打印") and len(topic) >= 4:
@@ -275,15 +289,25 @@ def _live_mention(text, hit, topic, kind):
     return has_topic(before, target) or after.startswith((target, "任何" + target, "正常" + target))
 
 
-def transposed(topic, text, *, timeout=False):
+def transposed(topic, text, *, fault=None):
     """Only the same transfer and the same concrete object, in one clause."""
     if not (4 <= len(topic) <= 12 and _TRANSFER.match(topic)):
         return False
     action, obj = topic[:2], topic[2:]
     if not re.fullmatch(r"[\u3400-\u9fff]+", obj):
         return False
-    return any(not timeout or _TIMEOUT_LINK.fullmatch(text[m.end():].strip())
-               for m in re.finditer(re.escape(obj) + r"(?:一|再|的)?" + action, text))
+    for m in re.finditer(re.escape(obj) + r"(?:一|再|的)?" + action, text):
+        prefix = text[max(0, m.start() - 32):m.start()]
+        if _DISCARD_ACTION.search(prefix) or _INVERSE_ACTION.search(prefix):
+            continue
+        if fault is None:
+            return True
+        suffix = text[m.end():].strip()
+        if fault == "timeout" and _TIMEOUT_LINK.fullmatch(suffix):
+            return True
+        if fault == "effect" and _same_action(suffix):
+            return True
+    return False
 
 
 def _continues_action(previous, hit, topic, kind):
@@ -294,13 +318,13 @@ def _continues_action(previous, hit, topic, kind):
         return False
     if not has_topic(previous, topic):
         return False
+    prefix, _, suffix = previous.rpartition(topic)
     if kind == "timeout":
-        prefix, _, suffix = previous.rpartition(topic)
         if not _WAIT_SUFFIX.fullmatch(suffix) or _INVERSE_ACTION.search(prefix):
             return False
-    elif inverse_only(previous, topic):
+    elif inverse_only(previous, topic) or (kind == "effect" and not _same_action(suffix.strip())):
         return False
-    return (not _DISCARD_ACTION.search(previous.rpartition(topic)[0])
+    return (not _DISCARD_ACTION.search(prefix)
             and not _HEALTHY.search(previous) and not CLOSED.search(previous))
 
 
@@ -337,6 +361,12 @@ def inactive_fault(body, request, title):
                                for m in re.finditer(r"(?=([\u3400-\u9fff]{2}))", topic)):
                 continue
             for hit in rx.finditer(part):
+                # Exclude the parameter or explicit feature request locally.
+                # A later occurrence can still describe a real incident.
+                tail = part[hit.end():hit.end() + 24].lstrip()
+                if ((kind == "timeout" and hit[0] == "超时" and _TIMEOUT_SETTING.match(tail))
+                        or (kind == "double" and _DESIRED_RESULT.match(tail))):
+                    continue
                 if _live_mention(part, hit, topic, kind):
                     return False
                 # "清算时卡住，等不到回执" supplies no second subject.
