@@ -430,8 +430,15 @@ class AdminRoutingMixin:
             ready = availability["cli_available"] and availability.get("capability_ready") is not False
             reason = availability["reason"] or (availability.get("capability_reason")
                                                if availability.get("capability_ready") is False else None)
+            from .admin_queue import executor_backoff, executor_wait_reason
+            # Status just resolved this plan. Reuse the launcher's fingerprint
+            # here only; execution still rechecks the actual command.
+            backoff = executor_backoff(self, project, executor, resolved_signature=executor.get("launcher_signature"))
+            if ready and backoff:
+                ready = False
+                reason = executor_wait_reason(backoff)
             return {"policy": policy, "executor": executor, "routing_ready": True,
-                    "ready": ready, "availability": availability,
+                    "ready": ready, "availability": availability, "backoff": backoff,
                     "reason": reason, "recent_calls": recent,
                     "first_binding": binding, "observed_models": observed_models}
         except ValueError as exc:

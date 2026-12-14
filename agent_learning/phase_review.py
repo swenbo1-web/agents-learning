@@ -527,7 +527,7 @@ def _batch_sources_invalidated(runtime, project, batch, frozen):
     return invalidated_refs(runtime, project, sorted(refs))
 
 
-def _scan_progress(runtime, project, phase, cfg):
+def _scan_progress(runtime, project, phase, cfg, *, settings=None):
     from .runtime import digest, encode
     from .review_packet import PACKET_FORMAT
     from .admin_usage import RESERVATION_ESTIMATE_VERSION
@@ -538,9 +538,9 @@ def _scan_progress(runtime, project, phase, cfg):
         "COALESCE(SUM((SELECT revision FROM admin_case_epochs c WHERE c.project=p.project AND c.problem=p.id)),0)" + sql, args).fetchone()
     knowledge = runtime.db.execute("SELECT generation,source_epoch FROM projects WHERE id=?", (project,)).fetchone()
     candidates = runtime.db.execute("SELECT candidates FROM admin_queue_epochs WHERE project=?", (project,)).fetchone()
-    signature = {"source": digest([list(facts), cfg["version"],
-        runtime.admin_effective_config(project)["max_input_chars"], runtime.admin_policy(project)["policy_version"],
-        PACKET_FORMAT, RESERVATION_ESTIMATE_VERSION]),
+    if settings is None:
+        settings = (runtime.admin_effective_config(project)["max_input_chars"], runtime.admin_policy(project)["policy_version"])
+    signature = {"source": digest([list(facts), cfg["version"], *settings, PACKET_FORMAT, RESERVATION_ESTIMATE_VERSION]),
         "comparison": digest([list(knowledge) if knowledge else None, candidates[0] if candidates else 0])}
     row = runtime.db.execute("SELECT * FROM phase_scan_progress WHERE phase_id=?", (phase["id"],)).fetchone()
     try:
@@ -619,7 +619,7 @@ def prepare(runtime, project, *, force=False, _page_budget=3):
     recover_seals(runtime, project, limit=8, force=force)
     prepare_source_changes(runtime, project)
     from .admin_providers import executor_availability
-    from .admin_queue import executor_backoff
+    from .admin_queue import executor_backoff, shared_model_wait
     def executor_ready(conversation):
         plan = runtime.resolve_admin_executor(project, conversation)
         return executor_availability(plan)["cli_available"] and not executor_backoff(runtime, project, plan)
@@ -693,12 +693,19 @@ def prepare(runtime, project, *, force=False, _page_budget=3):
         "AND p.session_epoch=? AND p.governance_epoch=? "
         "ORDER BY COALESCE(scan.last_checked,0),(p.state='sealed') DESC,p.created,p.id LIMIT 100",
         (project, runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch())).fetchall()
+    if not phases:
+        return
+    # The input budget and policy are shared within this preparation pass.
+    # Keep validating source changes while the common model is unavailable.
+    admin_config = runtime.admin_effective_config(project)
+    settings = (admin_config["max_input_chars"], runtime.admin_policy(project)["policy_version"])
+    model_wait = shared_model_wait(runtime, project, admin_config)
     groups, progress, routine_ids = {}, {}, set()
     for phase in phases:
         if not phase["terminal_available"]:
             runtime.db.execute("UPDATE review_phases SET state='invalidated' WHERE id=?", (phase["id"],))
             continue
-        scan, dirty = _scan_progress(runtime, project, phase, cfg)
+        scan, dirty = _scan_progress(runtime, project, phase, cfg, settings=settings)
         progress[phase["id"]] = scan
         if not force and is_routine(runtime, project, phase):
             routine_ids.add(phase["id"])
@@ -710,7 +717,7 @@ def prepare(runtime, project, *, force=False, _page_budget=3):
             # it did not change the old case-scan signature. Never reuse a model
             # verdict here: this stage has only been held locally.
             runtime.db.execute("DELETE FROM phase_scan_progress WHERE phase_id=?", (phase["id"],))
-            scan, _ = _scan_progress(runtime, project, phase, cfg)
+            scan, _ = _scan_progress(runtime, project, phase, cfg, settings=settings)
             progress[phase["id"]] = scan
             runtime.db.execute("UPDATE review_phases SET state='sealed' WHERE id=?", (phase["id"],))
             phase = dict(phase, state="sealed")
@@ -722,6 +729,8 @@ def prepare(runtime, project, *, force=False, _page_budget=3):
             if dirty and phase["state"] == "partial":
                 runtime.db.execute("UPDATE review_phases SET state='continuing' WHERE id=?", (phase["id"],))
                 phase = dict(phase, state="continuing")
+        if model_wait:
+            continue
         try:
             plan = runtime.resolve_admin_executor(project, phase["conversation"])
             if not executor_availability(plan)["cli_available"] or executor_backoff(runtime, project, plan):
@@ -765,11 +774,10 @@ def prepare(runtime, project, *, force=False, _page_budget=3):
     duplicates, reused_ready, scanned_remainder, prior_deferred = [], set(), 0, 0
     scan_updates = {}
     try:
-        review_cfg = _review_configuration(runtime.admin_effective_config(project),
-                                            runtime.resolve_admin_executor(project, executor_conversation))
+        review_cfg = _review_configuration(admin_config, runtime.resolve_admin_executor(project, executor_conversation))
     except ValueError:
         review_cfg = None
-    maximum = runtime.admin_effective_config(project)["max_input_chars"]
+    maximum = admin_config["max_input_chars"]
     empty_batch = batch_packet(parent, ids, [], executor_conversation, maximum)
     char_limit = item_char_budget(maximum, empty_batch)
     for phase in phases:

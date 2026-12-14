@@ -191,9 +191,15 @@ class PanelControl:
         capture = ({"host_capture": capture_status(self.runtime, self.project)}
                    if self.runtime.host == "antigravity" else {})
         availability = routing.get("availability") or {}
+        # A protected call and a paused executor are independent conditions.
+        # Keep the queue reason and add only recognized, shared model waits.
+        wait = routing.get("reason")
+        model_wait = (wait if state["enabled"] and policy["model_mode"] != "current"
+                      and wait in ("model_change_required", "model_backoff") else None)
         return {"project_id": self.project, "project_name": Path(root).name, "workspace": self.checkout_workspace,
                 **capture,
                 "administrator_readiness": {
+                    **({"model_wait": model_wait} if model_wait else {}),
                     "provider": executor.get("provider") if executor.get("provider") in {"codex", "antigravity", "dsh"} else None,
                     "launcher_available": availability.get("cli_available"),
                     "capability_checked": availability.get("capability_checked", False),

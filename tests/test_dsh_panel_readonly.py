@@ -225,6 +225,15 @@ class DshPanelReadonlyTests(unittest.TestCase):
                 self.assertEqual(result["reason"], reason)
                 self.assertNotIn("PRIVATE", result["error"])
 
+    def test_resolved_executor_can_still_be_paused_in_native_summary(self):
+        state = control_summary(self.runtime, self.project)
+        state["routing"].update(routing_ready=True, ready=False, reason="model_change_required")
+        with patch("agent_learning.dsh_panel.control_summary", return_value=state):
+            administrator = status_payload(self.runtime, self.project)["administrator"]
+        self.assertTrue(administrator["routing_ready"])
+        self.assertFalse(administrator["executor_ready"])
+        self.assertEqual(administrator["routing_reason"], "model_change_required")
+
     def test_administrator_projection_distinguishes_policy_pause_and_unready_route_without_writes(self):
         state = control_summary(self.runtime, self.project)
         state["policy"] = {**state["policy"], "enabled": True}

@@ -128,6 +128,13 @@ def control_summary(runtime, project, *, include_health=True):
                                     _phase_backlog=phase.get("protected_backlog"))
     running = diagnostic["phase"] in {"worker_claimed", "model_reserved", "model_launching", "model_started"}
     enabled = bool(policy["enabled"] and state["enabled"])
+    backoff = routing.get("backoff")
+    # A light panel read skips queue scans, not the known executor state.
+    # A source-specific executor never speaks for every pending conversation.
+    if (enabled and backoff and routing.get("reason") and policy["model_mode"] != "current"
+            and diagnostic["reason"] in {"queue_not_checked", "no_increment"}):
+        diagnostic = dict(diagnostic, reason=routing["reason"], next_due=backoff["next_try"],
+                          failure_reason=backoff["reason"])
     admission = admin_admission_status(runtime, project)
     project_usage, global_usage = admission["project_usage"], admission["global_usage"]
     result = {"project_id": project, "host_scope": runtime._session_scope(), "session_epoch": runtime.session_epoch(),

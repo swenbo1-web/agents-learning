@@ -201,6 +201,8 @@ class SchedulerMixin:
             if not eligible:
                 from .admin_queue import review_protection_status
                 protection = review_protection_status(self, project, scan, preflight_signature=preflight)
+                if protection.get("reason") in {"model_backoff", "model_change_required"}:
+                    return signature, "waiting", protection["next_due"], protection["reason"]
                 call_blocked = protection["queue_blocked_by_protected_calls"]
                 evidence_wait = protection.get("awaiting_evidence", False)
                 tool_wait = protection.get("awaiting_tool_completion", False)

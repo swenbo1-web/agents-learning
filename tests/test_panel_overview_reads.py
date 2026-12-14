@@ -48,6 +48,23 @@ class PanelOverviewReadTests(unittest.TestCase):
         self.assertEqual(result["diagnostics"]["project"]["index_version"], INDEX_VERSION)
         self.assertFalse(result["summary"]["administrator_readiness"]["authentication_checked"])
 
+    def test_queue_protection_does_not_hide_a_fixed_model_pause(self):
+        self.bootstrap()
+        state = admin_control.control_summary(self.runtime, self.project)
+        state["enabled"] = True
+        state["policy"]["model_mode"] = "fixed"
+        state["diagnostic"]["reason"] = "protected_history_only"
+        state["routing"]["reason"] = "model_change_required"
+        summary = self.panel._summary(state)
+        self.assertEqual(summary["reason"], "protected_history_only")
+        self.assertEqual(summary["administrator_readiness"]["model_wait"], "model_change_required")
+        for enabled, mode, reason in ((False, "fixed", "model_backoff"), (True, "current", "model_change_required"),
+                                      (True, "fixed", "private launcher message")):
+            state["enabled"] = enabled
+            state["policy"]["model_mode"] = mode
+            state["routing"]["reason"] = reason
+            self.assertNotIn("model_wait", self.panel._summary(state)["administrator_readiness"])
+
     def test_common_versions_and_counts_share_one_read_snapshot(self):
         self.runtime.feedback(self.project, "panel-source", "An isolated pending observation")
         opened = self.bootstrap()

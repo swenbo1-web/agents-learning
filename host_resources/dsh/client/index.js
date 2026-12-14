@@ -139,6 +139,8 @@ window.__ModuleLoader__.load({
     Object.assign(TEXT.zh, {dispatch_protected_history_only:"现有调用保护仍保留，当前没有可直接送审的新工作；待处置阶段另列，旧调用不会自动重试。"});
     Object.assign(TEXT.en, {dispatch_protected_history_only:"Existing call protections remain; no new work is directly reviewable. Stages awaiting action are listed separately; old calls will not retry automatically."});
 
+    Object.assign(TEXT.zh, {dispatch_model_backoff:"审核模型不可用，已暂缓派发。",dispatch_model_change_required:"模型多次被拒，已暂停这条审核路线。请选择可用的审核模型，或切换账号上下文。",dispatch_executor_backoff:"审核执行失败，暂缓派发。",dispatch_executor_circuit_open:"审核连续失败，请检查执行器。",dispatch_configuration_change_required:"模型参数不兼容，请检查审核配置。"});
+    Object.assign(TEXT.en, {dispatch_model_backoff:"Review model unavailable. Dispatch is cooling down.",dispatch_model_change_required:"Repeated model rejections paused this route. Choose an available review model or switch account context.",dispatch_executor_backoff:"Review failed. Dispatch is cooling down.",dispatch_executor_circuit_open:"Repeated review failures. Check the executor.",dispatch_configuration_change_required:"Incompatible model parameters. Check the reviewer settings."});
     Object.assign(TEXT.zh, {dispatch_configured_launcher_missing:"已配置的管理员启动器文件不存在。请通过 admin-configure 明确更新启动命令；仅切换模型或开启审核仍保留旧命令，插件不会自动替换。",dispatch_cli_permission_denied:"管理员启动器访问被拒绝，请检查文件权限；插件没有替换启动器。"});
     Object.assign(TEXT.en, {dispatch_configured_launcher_missing:"The configured administrator launcher no longer exists. Explicitly update its command with admin-configure; changing the model or enabling review keeps the old command. No launcher was substituted.",dispatch_cli_permission_denied:"Access to the administrator launcher was denied. Check its permissions; the launcher was not replaced."});
 
@@ -350,7 +352,7 @@ window.__ModuleLoader__.load({
       var mode = a.review_mode || summary?.phase_review?.policy?.mode || summary?.panel_snapshot?.phase_review?.policy?.mode;
       var rows = [
         [t.policy, binary(a.policy_enabled, t.adminOn, t.adminOff)],
-        [t.route, binary(a.routing_ready, t.ready, t.notReady)],
+        [t.route, binary(a.routing_ready === false ? false : (a.executor_ready ?? a.routing_ready), t.ready, t.notReady)],
         [t.budget, budget === 'available' ? t.available : budget ? t.unavailable : t.unknown],
         [t.reviewMode, mode === 'phase' ? t.phaseMode : mode === 'legacy' ? t.legacyMode : t.unknown],
         [t.execution, t[a.phase] || (a.phase ? a.phase : t.unknown)]

@@ -453,7 +453,7 @@ def _select_review(runtime, project, problem_id, scan_limit, timeout, expected_e
     from .admin_lifecycle import claim_call, recover_calls
     from .admin_queue import (eligible_query, executor_query, remember_check, scan_signatures,
                               executor_backoff, executor_wait_reason, routing_signature, executor_review_order,
-                              remember_executor_check, routing_scan_pending)
+                              remember_executor_check, routing_scan_pending, shared_model_refusal, phase_model_wait)
     from .admin_providers import executor_availability
     cfg = runtime.admin_effective_config(project)
     if history_job_id is None and not cfg["enabled"]:
@@ -492,6 +492,10 @@ def _select_review(runtime, project, problem_id, scan_limit, timeout, expected_e
                                      "f.project=p.project AND f.problem=p.id AND f.revision=p.revision "
                                      "AND f.signature=? AND f.task_updated IS t.updated) ORDER BY p.created,p.id LIMIT 10",
                                      (project, *args, preflight_signature)).fetchall() if problem_id is None else []
+        if not blocked and problem_id is None and history_job_id is None:
+            wait = phase_model_wait(runtime, project, cfg)
+            if wait:
+                return {"status": "executor_not_ready", "reason": executor_wait_reason(wait), "scanned_count": 0}
         return {"status": "needs_evidence" if blocked else "idle", "scanned_count": 0,
                 **({"problem_id": blocked[0]["id"], "skipped_problem_ids": [r["id"] for r in blocked],
                     "reason": "material needs a complete packet or a larger input budget; no invocation reserved"} if blocked else {})}
@@ -521,6 +525,8 @@ def _select_review(runtime, project, problem_id, scan_limit, timeout, expected_e
         backoff = executor_backoff(runtime, project, provider_plan)
         if backoff:
             routing_skipped.append({"problem_id": selected["id"], "reason": executor_wait_reason(backoff)})
+            if shared_model_refusal(provider_plan, backoff):
+                break
             remember_executor_check(runtime, project, selected, route_signature)
             continue
         review_cfg = _review_configuration(cfg, provider_plan)

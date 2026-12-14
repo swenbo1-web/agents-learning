@@ -55,7 +55,8 @@ def status_payload(runtime, project):
     routing, phase = state["routing"], state["phase_review"]["policy"]
     executor = routing.get("executor") or {}
     administrator = {"policy_enabled": state["policy"]["enabled"], "admission_enabled": state["enabled"],
-                     "routing_ready": routing.get("routing_ready"), "routing_reason": routing.get("reason"),
+                     "routing_ready": routing.get("routing_ready"), "executor_ready": routing.get("ready"),
+                     "routing_reason": routing.get("reason"),
                      "model_mode": state["policy"]["model_mode"], "model": executor.get("model"),
                      "review_mode": phase["mode"], "review_configured": phase.get("configured"),
                      "phase": state["diagnostic"]["phase"]}

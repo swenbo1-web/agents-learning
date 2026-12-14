@@ -117,7 +117,10 @@ class ProtectedStatusUITests(unittest.TestCase):
 
     def exercise_control(self, method):
         case = panel_fixtures.PanelRecoveryReasonUITests(method)
-        with patch.object(panel_fixtures, "LABELS", copy.deepcopy(self.LABELS)):
+        labels = copy.deepcopy(self.LABELS)
+        for language, values in labels.items():
+            values["model_change_required"] = panel_fixtures.LABELS[language]["model_change_required"]
+        with patch.object(panel_fixtures, "LABELS", labels):
             getattr(case, method)()
 
     def test_codex_card_labels_old_protection_without_retrying(self):
@@ -225,6 +228,11 @@ for(const language of ['en','zh-CN']){
  run('state.language='+JSON.stringify(language));
  const label=run("adminReason('protected_history_only')");
  assert(label.includes(language==='en'?'will not retry automatically':'不会自动重试'));
+ const paused={...historical,routing:{ready:false,reason:'model_change_required'}};
+ run('state.adminData='+JSON.stringify(paused)+';renderAdminState()');
+ const shown=get('admin-readiness').children.map(child=>child.textContent).join(' ');
+ assert(shown.includes(label));
+ assert(shown.includes(language==='en'?'Repeated model rejections':'模型多次被拒'));
 }
 assert(!calls.some(item=>item.options.method==='POST'));
 console.log('ok');

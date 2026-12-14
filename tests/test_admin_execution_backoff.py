@@ -11,8 +11,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agent_learning.admin import admin_once, ReviewStateChanged
+from agent_learning.admin_control import control_summary
 from agent_learning.admin_queue import (claim_dispatch, dispatch_diagnostic, executor_backoff,
-                                       record_executor_failure, executor_signature)
+                                       record_executor_failure, executor_signature, executor_wait_reason,
+                                       routing_signature)
 from agent_learning.runtime import ContractError, Runtime
 from agent_learning.scheduler import SCHEDULER_DEFAULTS
 
@@ -34,10 +36,95 @@ class AdminExecutionBackoffTests(unittest.TestCase):
     def test_unavailable_model_cools_across_cases_but_not_models(self):
         plan = dict(self.r.resolve_admin_executor(self.p, "chat"), model="unavailable")
         with patch("agent_learning.admin_queue.time.time", return_value=1000):
-            for delay in (900, 3600, 21600, 21600):
+            for delay in (900, 3600):
                 record_executor_failure(self.r, self.p, plan, "model_unavailable")
                 self.assertEqual(executor_backoff(self.r, self.p, plan)["next_try"], 1000 + delay)
+            record_executor_failure(self.r, self.p, plan, "model_unavailable")
+            self.assertIsNone(executor_backoff(self.r, self.p, plan)["next_try"])
             self.assertIsNone(executor_backoff(self.r, self.p, dict(plan, model="available")))
+            self.assertIsNone(executor_backoff(self.r, self.p, dict(plan, session_epoch=24)))
+        self.assertEqual(executor_wait_reason(executor_backoff(self.r, self.p, plan)), "model_change_required")
+
+    def test_old_expired_model_failures_stop_queue_and_are_visible_without_spending_calls(self):
+        plan = self.r.resolve_admin_executor(self.p, "chat")
+        baseline = routing_signature(self.r, self.p)
+        self.r.db.execute("INSERT INTO admin_executor_failures VALUES(?,?,?,?,?,?,?)",
+                          (self.p, self.r._session_scope(), executor_signature(plan), 7, 900, "model_unavailable", 0))
+        self.assertNotEqual(routing_signature(self.r, self.p), baseline)
+        with patch("agent_learning.admin_providers.executor_capability", return_value={"ready": True}), \
+                patch("agent_learning.admin.subprocess.Popen") as launch:
+            status = self.r.admin_routing_status(self.p)
+            self.assertTrue(status["routing_ready"])
+            self.assertTrue(status["availability"]["cli_available"])
+            self.assertFalse(status["ready"])
+            self.assertEqual(status["reason"], "model_change_required")
+            self.assertIsNone(status["backoff"]["next_try"])
+            summary = control_summary(self.r, self.p, include_health=False)
+            self.assertEqual(summary["diagnostic"]["reason"], "model_change_required")
+            self.assertFalse(summary["diagnostic"]["queue_checked"])
+            self.assertIsNone(summary["runner"]["next_due"])
+            self.assertEqual(admin_once(self.r, self.p)["reason"], "model_change_required")
+            self.assertIsNone(claim_dispatch(self.r, self.p))
+            launch.assert_not_called()
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
+        other = self.root / "other"
+        other.mkdir()
+        self.assertIsNone(executor_backoff(self.r, self.r.project(other), plan))
+
+    def test_shared_unavailable_model_does_not_walk_or_write_the_backlog(self):
+        for number in range(42):
+            self.r.feedback(self.p, "elsewhere", f"Separate observation {number}")
+        plan = self.r.resolve_admin_executor(self.p, "chat")
+        record_executor_failure(self.r, self.p, plan, "model_unavailable")
+        self.r.config["scheduler"] = {**SCHEDULER_DEFAULTS, "enabled": True}
+        with patch.object(self.r, "resolve_admin_executor", wraps=self.r.resolve_admin_executor) as resolve, \
+                patch("agent_learning.admin.subprocess.Popen") as launch:
+            self.assertIsNone(claim_dispatch(self.r, self.p))
+            self.assertLess(resolve.call_count, 10)
+            resolve.reset_mock()
+            self.assertEqual(dispatch_diagnostic(self.r, self.p)["reason"], "model_backoff")
+            self.assertLess(resolve.call_count, 10)
+            for _ in range(2):
+                with self.r.transaction():
+                    state = self.r._scheduler_admin_state(self.p, self.r._scheduler_config())
+                self.assertEqual((state[1], state[3]), ("waiting", "model_backoff"))
+                self.assertGreater(state[2], time.time())
+            self.assertEqual(admin_once(self.r, self.p)["scanned_count"], 1)
+            launch.assert_not_called()
+        self.assertFalse(self.r.db.execute("SELECT 1 FROM admin_review_checks WHERE blocked_call='executor_scan'").fetchone())
+        self.expire()
+        self.assertEqual(dispatch_diagnostic(self.r, self.p)["reason"], "ready")
+
+    def test_rejected_current_source_does_not_pause_other_models(self):
+        self.r.admin_configure(self.p, True, model_mode="current", expected_policy_version=0)
+        self.r.admin_observe_model(self.p, "chat", "unavailable")
+        self.r.admin_observe_model(self.p, "other", "supported")
+        self.r.feedback(self.p, "other", "Another source")
+        plan = self.r.resolve_admin_executor(self.p, "chat")
+        for _ in range(3):
+            record_executor_failure(self.r, self.p, plan, "model_unavailable")
+        self.assertEqual(dispatch_diagnostic(self.r, self.p)["reason"], "ready")
+        self.assertIsNotNone(claim_dispatch(self.r, self.p))
+
+    def test_transient_errors_do_not_count_as_model_rejections(self):
+        plan = self.r.resolve_admin_executor(self.p, "chat")
+        for reason in ("executor_nonzero_exit", "executor_nonzero_exit", "model_unavailable",
+                       "model_request_failed", "model_unavailable"):
+            record_executor_failure(self.r, self.p, plan, reason)
+        status = self.r.admin_routing_status(self.p)
+        self.assertEqual(status["backoff"]["failures"], 1)
+        self.assertEqual(status["backoff"]["reason"], "model_unavailable")
+        self.assertGreater(status["backoff"]["next_try"], time.time() + 890)
+        with patch("agent_learning.admin_providers.executor_capability", return_value={"ready": True}):
+            summary = control_summary(self.r, self.p, include_health=False)
+            self.assertEqual(summary["diagnostic"]["reason"], "model_backoff")
+            self.assertEqual(summary["runner"]["next_due"], status["backoff"]["next_try"])
+            for reason in ("model_started", "disabled", "failed_call_requires_review"):
+                diagnostic = {"phase": "idle", "reason": reason, "next_due": None}
+                with patch("agent_learning.admin_queue.dispatch_diagnostic", return_value=diagnostic):
+                    self.assertEqual(control_summary(self.r, self.p)["diagnostic"]["reason"], reason)
+        self.expire()
+        self.assertIsNone(executor_backoff(self.r, self.p, plan))
 
     def process(self, code=7):
         process = Mock(pid=4242, returncode=code, stdin=io.BytesIO(), stdout=io.BytesIO())

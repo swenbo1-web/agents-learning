@@ -214,7 +214,18 @@ def review_protection_status(runtime, project, signature, preflight_signature=No
                         else "protected_history_only" if historical else None}
     if blocking:
         result["blocked_review_scope"] = "host" if current["total"] else "project_unattributed"
+    elif not tools and not evidence:
+        wait = phase_model_wait(runtime, project)
+        if wait:
+            result.update(reason=executor_wait_reason(wait), next_due=wait["next_try"], failure_reason=wait["reason"])
     return result
+
+
+# Old databases also have timed rows for repeatedly rejected models. Use the
+# same predicate for dispatch, scan invalidation and the read-only status view.
+_MODEL_REFUSAL_LIMIT = 3
+_EXECUTOR_BLOCKED = ("(next_try>? OR reason='configuration_change_required' OR "
+                     f"(reason='model_unavailable' AND failures>={_MODEL_REFUSAL_LIMIT}))")
 
 
 def routing_signature(runtime, project):
@@ -237,8 +248,8 @@ def routing_signature(runtime, project):
         except ValueError:
             pass
     failures = [list(row) for row in runtime.db.execute(
-        "SELECT signature,reason,next_try,updated FROM admin_executor_failures WHERE project=? AND host_scope=? "
-        "AND (next_try>? OR reason='configuration_change_required') ORDER BY signature",
+        "SELECT signature,reason,next_try,updated,failures FROM admin_executor_failures WHERE project=? AND host_scope=? "
+        f"AND {_EXECUTOR_BLOCKED} ORDER BY signature",
         (project, runtime._session_scope(), time.time()))]
     return digest([runtime._session_scope(), runtime.host_epoch(), runtime.admin_policy(project),
                    executor_signature(plan), cfg.get("dsh_profile"), failures])
@@ -282,6 +293,8 @@ def executor_review_order(runtime, project, signature):
 
 
 def routing_scan_pending(runtime, project, query, args):
+    if shared_model_wait(runtime, project):
+        return False  # Rotating cases cannot change a shared, rejected model.
     query, args = executor_query(runtime, project, query, args)
     signature = routing_signature(runtime, project)
     expression, check_args = _route_check(runtime, project, signature)
@@ -343,7 +356,10 @@ def ready_executor(runtime, project, query, args, *, advance=False):
                 available = executor_availability(plan)["cli_available"]
             except ValueError:
                 available, plan = False, None
-            if available and not executor_backoff(runtime, project, plan):
+            wait = executor_backoff(runtime, project, plan) if available else None
+            if shared_model_refusal(plan, wait):
+                return False
+            if available and not wait:
                 from .admin_usage import admin_admission_status
                 required = phase_reservation(runtime, project, item["id"])
                 # Shared concurrency/call limits are reported by the caller's
@@ -542,36 +558,77 @@ def executor_signature(plan):
     return digest(identity)
 
 
-def executor_backoff(runtime, project, plan):
+def executor_backoff(runtime, project, plan, *, resolved_signature=None):
     if not runtime.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='admin_executor_failures'").fetchone():
         return None
     row = runtime.db.execute("SELECT failures,next_try,reason FROM admin_executor_failures "
-        "WHERE project=? AND host_scope=? AND signature=? AND (next_try>? OR reason='configuration_change_required')",
-        (project, runtime._session_scope(), executor_signature(plan), time.time())).fetchone()
+        f"WHERE project=? AND host_scope=? AND signature=? AND {_EXECUTOR_BLOCKED}",
+        (project, runtime._session_scope(), resolved_signature or executor_signature(plan), time.time())).fetchone()
     if not row:
         return None
     result = dict(row)
-    if result["reason"] == "configuration_change_required":
+    if _requires_change(result["reason"], result["failures"]):
         result["next_try"] = None
     return result
 
 
+def shared_model_refusal(plan, wait):
+    """Only current mode can choose a different model for another source."""
+    return bool(wait and wait["reason"] == "model_unavailable"
+                and plan.get("model_mode") in {"default", "first", "fixed"})
+
+
+def shared_model_wait(runtime, project, config=None):
+    cfg = config if config is not None else runtime.admin_effective_config(project)
+    plan = cfg.get("executor")
+    if not plan or cfg["model_mode"] == "current":
+        return None
+    wait = executor_backoff(runtime, project, plan, resolved_signature=plan.get("launcher_signature"))
+    return wait if shared_model_refusal(plan, wait) else None
+
+
+def phase_model_wait(runtime, project, config=None):
+    """Waiting batches and unbatched stages are invisible to the pending-case query."""
+    if phase_scope(runtime, project) is None:
+        return None
+    wait = shared_model_wait(runtime, project, config)
+    if not wait:
+        return None
+    scope = (project, runtime._session_scope(), runtime.session_epoch(), runtime.host_epoch())
+    if runtime.db.execute("SELECT 1 FROM phase_review_batches WHERE project=? AND host_scope=? "
+            "AND session_epoch=? AND governance_epoch=? AND state='executor_waiting' UNION ALL "
+            "SELECT 1 FROM review_phases WHERE project=? AND host_scope=? "
+            "AND session_epoch=? AND governance_epoch=? AND state IN ('sealed','continuing') LIMIT 1",
+            (*scope, *scope)).fetchone():
+        return wait
+    return None
+
+
+def _requires_change(reason, failures):
+    return (reason == "configuration_change_required" or
+            (reason == "model_unavailable" and failures >= _MODEL_REFUSAL_LIMIT))
+
+
 def executor_wait_reason(backoff):
-    return ("configuration_change_required" if backoff["reason"] == "configuration_change_required" else
-            "executor_circuit_open" if backoff["failures"] >= 3 else "executor_backoff")
+    if _requires_change(backoff["reason"], backoff["failures"]):
+        return "model_change_required" if backoff["reason"] == "model_unavailable" else backoff["reason"]
+    if backoff["reason"] == "model_unavailable":
+        return "model_backoff"
+    return "executor_circuit_open" if backoff["failures"] >= 3 else "executor_backoff"
 
 
 def record_executor_failure(runtime, project, plan, reason, details=None):
     key, now = executor_signature(plan), time.time()
-    row = runtime.db.execute("SELECT failures FROM admin_executor_failures WHERE project=? AND host_scope=? AND signature=?",
+    row = runtime.db.execute("SELECT failures,reason FROM admin_executor_failures WHERE project=? AND host_scope=? AND signature=?",
                             (project, runtime._session_scope(), key)).fetchone()
-    failures = min(30, (row[0] if row else 0) + 1)
+    same_class = row and (row["reason"] == "model_unavailable") == (reason == "model_unavailable")
+    failures = min(30, (row["failures"] if same_class else 0) + 1)
     delay = 30 if failures == 1 else 120 if failures == 2 else 900
     # Share the cooldown across cases using this exact executor. A different
     # model or account can proceed without unlocking the failed call.
     if reason == "model_unavailable":
-        delay = (900, 3600, 21600)[min(failures, 3) - 1]
-    next_try = 0 if reason == "configuration_change_required" else now + delay
+        delay = 900 if failures == 1 else 3600
+    next_try = 0 if _requires_change(reason, failures) else now + delay
     runtime.db.execute("INSERT INTO admin_executor_failures VALUES(?,?,?,?,?,?,?) ON CONFLICT(project,host_scope,signature) "
                        "DO UPDATE SET failures=excluded.failures,next_try=excluded.next_try,reason=excluded.reason,updated=excluded.updated",
                        (project, runtime._session_scope(), key, failures, next_try, reason, now))
@@ -669,6 +726,8 @@ def _dispatch_diagnostic(runtime, project, *, check_queue=True):
         if backoff:
             last = dict(detail, reason=executor_wait_reason(backoff),
                         next_due=backoff["next_try"], failure_reason=backoff["reason"])
+            if shared_model_refusal(plan, backoff):
+                return last
             continue
         required = phase_reservation(runtime, project, row["id"])
         if required is not None:

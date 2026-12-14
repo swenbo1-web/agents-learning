@@ -62,6 +62,31 @@ class PhaseReviewTests(unittest.TestCase):
             seal(self.r, self.p, conversation, event["id"])
         return event
 
+    def test_phase_model_pause_keeps_unbilled_work_and_a_real_wakeup(self):
+        from agent_learning.admin_queue import claim_dispatch, dispatch_diagnostic, record_executor_failure
+        from agent_learning.scheduler import SCHEDULER_DEFAULTS
+        self.r.config["scheduler"] = {**SCHEDULER_DEFAULTS, "enabled": True}
+        for n in range(12):
+            self.phase(f"source{n}", f"Observed build fact {n}")
+        plan = self.r.resolve_admin_executor(self.p, "source0")
+        with patch("agent_learning.admin.subprocess.Popen") as launch:
+            for failure in range(3):
+                record_executor_failure(self.r, self.p, plan, "model_unavailable")
+                reason = "model_change_required" if failure == 2 else "model_backoff"
+                with patch.object(self.r, "resolve_admin_executor", wraps=self.r.resolve_admin_executor) as resolve:
+                    self.assertIsNone(claim_dispatch(self.r, self.p))
+                    self.assertLess(resolve.call_count, 12)
+                self.assertEqual(dispatch_diagnostic(self.r, self.p)["reason"], reason)
+                with self.r.transaction():
+                    state = self.r._scheduler_admin_state(self.p, self.r._scheduler_config())
+                self.assertEqual((state[1], state[3]), ("waiting", reason))
+                self.assertEqual(state[2] is None, failure == 2)
+                self.assertEqual(admin_once(self.r, self.p)["reason"], reason)
+            self.assertFalse(self.r.db.execute("SELECT 1 FROM admin_calls").fetchone())
+            self.r.admin_configure(self.p, True, model_mode="fixed", model="other", expected_policy_version=0)
+            self.assertIsNotNone(claim_dispatch(self.r, self.p))
+            launch.assert_not_called()
+
     def test_two_completed_phases_one_call_multiple_independent_candidates(self):
         self.phase("first")
         with patch("agent_learning.admin.subprocess.Popen") as launch:

@@ -13,11 +13,15 @@ from tests.test_panel_ui import HARNESS
 ROOT = Path(__file__).resolve().parents[1]
 LABELS = {
     "zh-CN": {
+        "model_backoff": "审核模型不可用，已暂缓派发。",
+        "model_change_required": "模型多次被拒",
         "failed_call_requires_review": "旧失败调用待确认，可在审批与设置中选择恢复操作。",
         "unknown_call_requires_review": "上次调用结果待确认，请先核对后再决定是否重试。",
         "future_reason_code": "future_reason_code",
     },
     "en": {
+        "model_backoff": "Review model unavailable. Dispatch is cooling down.",
+        "model_change_required": "Repeated model rejections",
         "failed_call_requires_review": "A previous call failed. Review recovery options in Approval & settings.",
         "unknown_call_requires_review": "A previous call outcome is unknown. Verify it before deciding whether to retry.",
         "future_reason_code": "future_reason_code",
@@ -43,10 +47,11 @@ if(scenario==='dispatch_reason'){
  for(const [locale,values] of Object.entries(labels)){
   element('language').value=locale;element('language').onchange({target:element('language')});
   for(const [reason,expected] of Object.entries(values)){
-   const s={...snapshot,reason};
+   const s={...snapshot,reason,administrator_readiness:{model_wait:'model_change_required'}};
    let promise=element('refresh').onclick(),request=sent.filter(m=>m.method==='tools/call').at(-1);
    respond(request,result(false,s));await promise;await flush();
    assert(element('admin').textContent.includes(expected));
+   assert.equal(element('admin').textContent.split(values.model_change_required).length,2);
    promise=element('debug').onclick();request=sent.filter(m=>m.method==='tools/call').at(-1);
    const response=result(false,s);
    response._meta.agentLearningPanel.diagnostics={version:1,project:{id:'p1'},administrator:{phase:'idle',reason}};
@@ -92,8 +97,10 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
  for(const [locale,values] of Object.entries(input.labels)){
   elements.language.value=locale;elements.language.events.change();
   for(const [reason,expected] of Object.entries(values)){
-   summary={...summary,reason};await elements.refresh.events.click();await flush();
+   summary={...summary,reason,administrator_readiness:{model_wait:'model_change_required'}};
+   await elements.refresh.events.click();await flush();
    assert(elements.admin.textContent.includes(expected));
+   assert.equal(elements.admin.textContent.split(values.model_change_required).length,2);
    await elements.debug.events.click();await flush();
    assert.equal(elements.debugPanel.hidden,false);
    assert(elements.debugOutput.textContent.includes(expected));

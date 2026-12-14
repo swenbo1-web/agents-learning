@@ -92,6 +92,8 @@
     if(capture.delivery_recovery_reason==="stop_public_output_recovered"&&(capture.state!=="observed"||capture.public_delivery!=="complete"||capture.scan_limited===true))return t("captureRecoveryUnknown");
     return Object.prototype.hasOwnProperty.call(strings[language],key)?t(key):t("captureRecoveryUnknown");
   }
+  Object.assign(strings["zh-CN"], {dispatch_model_backoff:"审核模型不可用，已暂缓派发。",dispatch_model_change_required:"模型多次被拒，已暂停这条审核路线。请选择可用的审核模型，或切换账号上下文。",dispatch_executor_backoff:"审核执行失败，暂缓派发。",dispatch_executor_circuit_open:"审核连续失败，请检查执行器。",dispatch_configuration_change_required:"模型参数不兼容，请检查审核配置。"});
+  Object.assign(strings["en"], {dispatch_model_backoff:"Review model unavailable. Dispatch is cooling down.",dispatch_model_change_required:"Repeated model rejections paused this route. Choose an available review model or switch account context.",dispatch_executor_backoff:"Review failed. Dispatch is cooling down.",dispatch_executor_circuit_open:"Repeated review failures. Check the executor.",dispatch_configuration_change_required:"Incompatible model parameters. Check the reviewer settings."});
   Object.assign(strings["zh-CN"], {dispatch_configured_launcher_missing:"已配置的管理员启动器文件不存在。请通过 admin-configure 明确更新启动命令；仅切换模型或开启审核仍保留旧命令，插件不会自动替换。",dispatch_cli_permission_denied:"管理员启动器访问被拒绝，请检查文件权限；插件没有替换启动器。"});
   Object.assign(strings.en, {dispatch_configured_launcher_missing:"The configured administrator launcher no longer exists. Explicitly update its command with admin-configure; changing the model or enabling review keeps the old command. No launcher was substituted.",dispatch_cli_permission_denied:"Access to the administrator launcher was denied. Check its permissions; the launcher was not replaced."});
   function reasonText(value) { return typeof value === "string" && Object.prototype.hasOwnProperty.call(strings[language], "dispatch_" + value) ? t("dispatch_" + value) : value; }
@@ -155,7 +157,9 @@
     lines.push(`${t("globalCalls")}: ${count(g.counted_attempts ?? g.used_calls)} · ${t("globalLeft")}: ${count(g.remaining_calls)}`);
     if (p?.next_reset_at) lines.push(`${t("reset")}: ${new Date(p.next_reset_at * 1000).toLocaleString(language)}`);
     if (summary.admission?.blocking_scope) lines.push(`${t("blocking")}: ${summary.admission.blocking_scope}`);
-    if (summary.reason) lines.push(`${t("reason")}: ${reasonText(summary.reason)}`);
+    for (const reason of new Set([summary.reason, readiness?.model_wait])) {
+      if (reason) lines.push(`${t("reason")}: ${reasonText(reason)}`);
+    }
     if (summary.admin_phase) lines.push(`${t("phase")}: ${summary.admin_phase}`);
     if (staged) {
       const phases = staged.phases || {}, latest = staged.recent_batches?.[0];
