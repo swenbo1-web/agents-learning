@@ -565,6 +565,13 @@ class AntigravityAdapter:
                 if not native_prompt and not prior_user:
                     native_user_digest = None
                 user_at_start = _native_user_position(records, user, initial)
+                # A contract update can invalidate the old public transcript
+                # window. Compare this exact step only for deferred retrieval,
+                # never to bind an input, response, fault or delivery.
+                step_identity = digest([snapshot.get("path_digest"), snapshot.get("file_identity"),
+                    snapshot.get("branch_identity"), user["step_index"], user_digest, prior_stop_id])
+                if complete_native and snapshot.get("branch_identity"):
+                    observed["_recall_step"] = step_identity
                 if native_user_digest or snapshot.get("prefix_conflict_discarded"):
                     # After an ambiguous prefix, the first window must still
                     # align to the verified native start. Later callbacks can
@@ -631,8 +638,7 @@ class AntigravityAdapter:
                 self.runtime._event(project, conversation, "AntigravityPublicWindow", window,
                     event_id=["antigravity-public-window", conversation, pre_key])
                 observed["_prompt_archive_stop"] = window["prompt_stop_event"]
-                observed["_history_boundary"] = digest([window.get("path_digest"), window.get("file_identity"),
-                    window.get("branch_identity"), window["user_step"], window["user_digest"], prior_stop_id])
+                observed["_history_boundary"] = step_identity
                 if verified_user:
                     observed["_verified_user_boundary"] = observed["_history_boundary"]
                     observed["_verified_user_repeated"] = prior_kind == "same_branch"
@@ -1358,7 +1364,8 @@ class AntigravityAdapter:
                               expected_epoch=epoch, delivery="ephemeral", _phase_guard=phase_guard, _outcome=outcome,
                               workspace=str(self.workspace), raw=raw, _query_available=bool(query.strip()),
                               _source_event_id=source_event_id, _work_refresh=work_refresh,
-                              _native_user_started=fault_since)
+                              _native_user_started=fault_since,
+                              _recall_step=observed.get("_recall_step") if work_refresh else None)
             if fault:
                 with r.transaction():
                     phase_guard()

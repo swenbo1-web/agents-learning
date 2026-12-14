@@ -31,6 +31,7 @@ class FileNoticeTransitionTests(unittest.TestCase):
             "WHERE project=? AND conversation=? ORDER BY rowid DESC LIMIT 1", (self.p, self.conversation)).fetchone()[0])
         self.assertEqual((observed["kind"], observed["member_count"]), ("file_update", 4))
         self.assertNotIn("file_state_digest", observed)
+        self.assertEqual(observed["file_warning"], "unverified")
         self.assertEqual({first["memory_id"], *(m["memory_id"] for m in first["related_memories"])},
                          {s["memory_id"] for s in sources})
         shown = {item["path"] for item in first["files"]}

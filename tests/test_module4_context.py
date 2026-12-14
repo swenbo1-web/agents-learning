@@ -41,6 +41,115 @@ class Module4ContextTests(unittest.TestCase):
     def text(self, result):
         return result.get("hookSpecificOutput", {}).get("additionalContext", "")
 
+    def test_coordination_waits_for_real_goal_and_searches_once_on_tool(self):
+        old = self.publish("对话完成后的报告归档")["knowledge_id"]
+        fresh = self.publish("shadercache")["knowledge_id"]
+        prompt = "下一轮先在当前对话完成独立优化，突破瓶颈"
+        with patch.object(self.r, "search", wraps=self.r.search) as lookup, \
+                patch("agent_learning.candidate_references.search", return_value=[]) as candidates, \
+                patch.object(self.r, "work_context_items", wraps=self.r.work_context_items) as work:
+            reply = self.text(self.hook("UserPromptSubmit", prompt=prompt, turn_id="prepare"))
+            self.assertNotIn(old, reply)
+            self.assertIn("context_handle", reply)
+            candidates.assert_not_called()
+            work.assert_not_called()
+            self.hook("PreToolUse", tool_use_id="before", tool_name="Read")
+            lookup.assert_not_called()
+            self.r.task_update(self.p, "chat", "shadercache", new_task=True)
+            first = self.text(self.hook("PreToolUse", tool_use_id="first", tool_name="Read"))
+            self.assertIn(fresh, first)
+            self.assertNotIn(old, first)
+            self.assertNotIn("context_handle", first)
+            self.assertEqual(work.call_args.kwargs["query"], "shadercache")
+            again = self.text(self.hook("PreToolUse", tool_use_id="again", tool_name="Read"))
+            self.assertNotIn(fresh, again)
+            self.assertEqual([call.args[1] for call in lookup.call_args_list], ["shadercache"])
+            candidates.assert_not_called()
+        self.assertIn(fresh, self.text(self.hook("SessionStart", source="compact")))
+
+    def test_coordination_clause_cannot_match_a_history_title_by_itself(self):
+        first = self.publish("对话完成后的报告归档")["knowledge_id"]
+        second = self.publish("完成独立部署的步骤")["knowledge_id"]
+        actual = self.publish("渲染卡顿的复现方法")["knowledge_id"]
+        query = "在此对话完成独立优化，检查画质和渲染卡顿"
+        reply = self.text(self.hook("UserPromptSubmit", prompt=query, turn_id="mixed"))
+        self.assertIn(actual, reply)
+        self.assertNotIn(first, reply)
+        self.assertNotIn(second, reply)
+        for i, followup in enumerate(("继续推进优化", "推进优化")):
+            self.hook("UserPromptSubmit", prompt=followup, turn_id=f"next-{i}")
+            saved = self.r.db.execute("SELECT last_query FROM contexts WHERE conversation='chat'").fetchone()
+            self.assertEqual(saved[0], "检查画质和渲染卡顿")
+        previous = self.text(self.hook("UserPromptSubmit", prompt="上次对话完成后的报告归档", turn_id="history"))
+        self.assertIn(first, previous)
+
+    def test_topic_change_cancels_goal_refresh_and_manual_search_still_works(self):
+        old = self.publish("完成独立部署的步骤")["knowledge_id"]
+        prompt = "请在本对话完成独立优化"
+        self.assertIn(old, [item["knowledge_id"] for item in self.r.search(self.p, prompt)["items"]])
+        self.hook("UserPromptSubmit", prompt=prompt, turn_id="prepare")
+        self.r.task_update(self.p, "chat", "shadercache", new_task=True)
+        with patch.object(self.r, "search", wraps=self.r.search) as lookup:
+            self.hook("UserPromptSubmit", prompt="diskcache", turn_id="switch")
+            self.hook("PreToolUse", tool_name="Read", tool_use_id="second")
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], ["diskcache"])
+
+    def test_ambiguous_goal_does_not_repeat_or_override_a_concrete_prompt(self):
+        prompt = "请在此对话独立优化"
+        self.hook("UserPromptSubmit", prompt=prompt, turn_id="ambiguous")
+        self.r.task_update(self.p, "chat", "独立优化", new_task=True)
+        with patch.object(self.r, "search", wraps=self.r.search) as lookup:
+            self.hook("PreToolUse", tool_name="Read", tool_use_id="first")
+            self.hook("PreToolUse", tool_name="Read", tool_use_id="second")
+            self.hook("UserPromptSubmit", prompt="继续", turn_id="again")
+            lookup.assert_not_called()
+            specific = "下一轮在此对话独立优化 shadercache"
+            self.hook("UserPromptSubmit", prompt=specific, turn_id="specific")
+            self.assertEqual(lookup.call_args.args[1], specific)
+
+    def test_two_first_tools_racing_for_one_goal_deliver_one_card_without_hook_failure(self):
+        fresh = self.publish("shadercache")["knowledge_id"]
+        self.hook("UserPromptSubmit", prompt="请在本对话独立优化", turn_id="coord")
+        self.r.task_update(self.p, "chat", "shadercache", new_task=True)
+        writer = Runtime(self.home)
+        self.addCleanup(writer.close)
+        original = self.r.search
+        winners = []
+        def interleave(*args, **kwargs):
+            self.assertFalse(self.r.db.in_transaction)
+            matches = original(*args, **kwargs)
+            winners.append(writer._context(self.p, "chat", workspace=self.workspace, tool_only=True))
+            return matches
+        with patch.object(self.r, "search", side_effect=interleave):
+            later = self.text(self.hook("PreToolUse", tool_use_id="parallel", tool_name="Read"))
+        self.assertEqual(len(winners), 1)
+        self.assertIn(fresh, winners[0])
+        self.assertNotIn(fresh, later)
+
+    def test_real_fault_has_priority_over_pending_goal_without_losing_it(self):
+        fresh = self.publish("shadercache")["knowledge_id"]
+        self.hook("UserPromptSubmit", prompt="在本对话独立优化", turn_id="prep")
+        self.r.task_update(self.p, "chat", "shadercache", new_task=True)
+        self.r.handle_hook({"hook_event_name": "PreToolUse", "session_id": "chat", "cwd": str(self.workspace),
+                            "tool_use_id": "bad", "tool_name": "Bash"}, context_delivery=False)
+        self.hook("PostToolUse", tool_use_id="bad", tool_name="Bash",
+                  tool_response={"exit_code": 1, "stderr": "E_IMPORT"})
+        self.assertEqual(self.r.db.execute("SELECT state FROM context_faults").fetchone()[0], "pending")
+        with patch.object(self.r, "search", wraps=self.r.search) as search:
+            first = self.text(self.hook("PreToolUse", tool_use_id="one", tool_name="Read"))
+            later = self.text(self.hook("PreToolUse", tool_use_id="two", tool_name="Read"))
+        self.assertNotIn(fresh, first)
+        self.assertIn(fresh, later)
+        self.assertEqual(search.call_count, 2)
+        self.assertIn("E_IMPORT", search.call_args_list[0].args[1])
+        self.assertEqual(search.call_args_list[1].args[1], "shadercache")
+
+    def test_empty_start_after_delivery_preserves_history_for_explicit_followup(self):
+        fresh = self.publish("shadercache")["knowledge_id"]
+        self.r.task_update(self.p, "chat", "shadercache", status="delivered")
+        self.assertNotIn(fresh, self.text(self.hook("SessionStart", source="startup")))
+        self.assertIn(fresh, self.text(self.hook("UserPromptSubmit", prompt="继续推进优化", turn_id="followup")))
+
     def test_revocation_waits_for_complete_notification_under_small_budget(self):
         knowledge = self.publish("compiler")
         self.hook("UserPromptSubmit", prompt="compiler", turn_id="inject")

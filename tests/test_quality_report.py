@@ -212,11 +212,23 @@ class ProjectQualityTests(unittest.TestCase):
         self.assertEqual(result["repeats_by_kind"], {"file_update": 1})
         self.assertEqual(result["repeat_chars_by_kind"], {"file_update": 110})
         self.assertEqual(result["file_update_repeats_by_state"], {"unknown": 1})
+        self.assertEqual(result["file_updates_by_evidence"], {"unknown": 4})
         self.assertEqual(result["file_update_repeat_chars_by_state"], {"unknown": 110})
         with patch.object(quality_report, "OUTPUT_LIMIT", 3):
             result = self.inspect()["context"]
             self.assertEqual(result["outputs"], 3)
             self.assertTrue(result["truncated"])
+
+    def test_file_evidence_aggregates_only_allowlisted_observations(self):
+        for number, tags in enumerate(({"file_warning": "identity_missing"}, {"file_warning": "unverified"},
+                {"file_state_digest": "a" * 64}, {"file_warning": "PRIVATE_TEXT"}, {"file_warning": []}, {})):
+            card = dict(kind="file_update", item_id="m", digest="same", chars=20, revision=1, **tags)
+            self.observation(number, "a", raw=json.dumps([card]))
+        result = self.inspect()["context"]
+        self.assertEqual(result["file_updates_by_evidence"],
+            {"identity_missing": 1, "unverified": 1, "verified_metadata": 1, "unknown": 3})
+        self.assertEqual(result["file_update_repeats_by_state"], {"unknown": 5})
+        self.assertNotIn("PRIVATE_TEXT", json.dumps(result))
 
     def test_identical_text_compares_only_adjacent_file_metadata_in_the_same_scope_and_revision(self):
         def add(n, state, *, text="same", revision=1, **options):

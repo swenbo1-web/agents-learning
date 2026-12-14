@@ -346,7 +346,7 @@ class FileNoticeGate:
         self._index_scope_computed, self._index_scope_value = False, None
         self._pathless_update_keys = None
         self._resolved_pathless_updates = []
-        self._resolved_summary_warnings = []
+        self._resolved_uncertainties = []
 
     def _index_scope(self):
         """File-index frequency is not proof of persistent model coverage."""
@@ -468,12 +468,20 @@ class FileNoticeGate:
             return "restored:" + digest([card, identities, restored])
         return digest([card, identities])
 
+    @staticmethod
+    def _observed_subset(item):
+        observation = item.get("file_observation") or {}
+        return (observation.get("reason") == "file_identity_unavailable"
+                and 0 < len(item.get("file_state") or {}) == observation.get("checked_count")
+                and not item.get("_unseen_file_paths"))
+
     @classmethod
     def _unverified_update_facts(cls, item, card, *, persistent_receipt=False):
         """Bind a recheck to every affected file, including mixed transitions."""
-        paths = item.get("_unverified_file_paths")
+        paths = item.get("_unverified_file_paths") or ()
+        partial = cls._observed_subset(item)
         stable_failure = persistent_receipt and cls._stable_summary_failure(item, card)
-        if (not paths or not card.get("source_files_unverified") or card.get("read_required") is not True
+        if ((not paths and not partial) or not card.get("source_files_unverified") or card.get("read_required") is not True
                 or item.get("source_changed") or (item.get("_source_risk_kind") in SOURCE_RISK_KINDS and not stable_failure)
                 or item.get("candidate_reference_risk") or item.get("published_knowledge_risk")
                 or item.get("pending_counterexample_count") or item.get("file_projection_incomplete")
@@ -482,15 +490,21 @@ class FileNoticeGate:
             return None
         states = item.get("file_state") or {}
         transitions = set(item.get("_changed_file_paths", ()))
-        if set(paths) != transitions:
+        if partial:
+            # Only cache the shortened warning, never an acknowledgement of
+            # the unidentified paths. The visible card may fit later.
+            if (not transitions or not str(item.get("_uncertainty_token")).startswith("identity:")
+                    or item.get("_pending_source_risk")):
+                return None
+        if partial or set(paths) != transitions:
             # Never shorten a mixed warning in ephemeral input. For a persistent
             # pathless card require the full set of verified and unavailable facts.
             observation = item.get("file_observation", {})
             verified = set(item.get("_metadata_changed_file_paths", ())) | set(item.get("_restored_file_paths", ()))
+            covered = (observation.get("reason") == "file_state_unverified"
+                       and (observation.get("total_count") == len(states) or observation.get("_observed_version")))
             if (not persistent_receipt or card.get("files") or item.get("_same_exposed_source") is not True
-                    or observation.get("reason") != "file_state_unverified"
-                    or (observation.get("total_count") != len(states) and not observation.get("_observed_version"))
-                    or verified.intersection(paths) or verified.union(paths) != transitions):
+                    or not (partial or covered) or verified.intersection(paths) or verified.union(paths) != transitions):
                 return None
         facts = {}
         for file in item.get("files", ()):
@@ -513,6 +527,8 @@ class FileNoticeGate:
         facts = cls._unverified_update_facts(item, card, persistent_receipt=True)
         if facts is None:
             return None
+        if cls._observed_subset(item):
+            facts = [item["_uncertainty_token"], facts]
         return "unverified:" + digest([card, item["revision"], item["source_version"], facts])
 
     def summary_uncertainty_token(self, item):
@@ -600,11 +616,14 @@ class FileNoticeGate:
         verified = observation.get("complete")
         at_baseline = not item.get("file_state_changed") and (
             verified or observation.get("reason") == "file_state_unverified")
+        if self._observed_subset(item) and not item.get("_changed_file_paths"):
+            at_baseline = True  # Re-arm changes to known paths even if a different identity is still missing.
         if not verified and not at_baseline:
             return
         memory_id = item["memory_id"]
-        if verified and str(prior).startswith("summary:"):
-            self._resolved_summary_warnings.append((self.project, self.conversation, self.agent, memory_id, prior))
+        # Full verification ends the gap, including tokens from older releases.
+        if verified and prior:
+            self._resolved_uncertainties.append((self.project, self.conversation, self.agent, memory_id, prior))
         from .runtime import digest
         try:
             scope = self._index_scope()
@@ -621,7 +640,7 @@ class FileNoticeGate:
             pass
 
     def record_resolved_updates(self):
-        if not self._resolved_pathless_updates and not self._resolved_summary_warnings:
+        if not self._resolved_pathless_updates and not self._resolved_uncertainties:
             return
         try:
             # Recall uses a read snapshot. Apply resolution in the checked
@@ -630,7 +649,7 @@ class FileNoticeGate:
                                   self._resolved_pathless_updates)
             self.r.db.executemany("UPDATE work_file_check_schedule SET uncertainty_token=NULL WHERE project=? "
                                   "AND conversation=? AND agent=? AND memory_id=? AND uncertainty_token=?",
-                                  self._resolved_summary_warnings)
+                                  self._resolved_uncertainties)
         except sqlite3.Error:
             pass
 
@@ -683,8 +702,6 @@ class FileNoticeGate:
     def _pending(self, item):
         if pending_source_risk(item):
             return item  # Ordinary file cooldowns cannot suppress a new validity warning.
-        if item.get("_uncertainty_delivered") and self.delivery == "persistent":
-            return None
         keys = self._keys(item)
         if not keys or self.delivery != "persistent":
             return item

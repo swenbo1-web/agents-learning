@@ -612,6 +612,65 @@ def _same_exposure_task(previous_key, task_state):
     return isinstance(previous, dict) and _exposure_task_key(previous) == _exposure_task_key(task_state)
 
 
+def _file_named(path, query):
+    name = path.rsplit("/", 1)[-1].casefold()
+    return bool(name and name in query and re.search(
+        r"(?<![a-z0-9_.-])" + re.escape(name) + r"(?![a-z0-9_-]|\.[a-z0-9])", query))
+
+
+def _shown_task_id(row):
+    shown = json.loads(row["shown_task"])
+    task_id = shown.get("id") if isinstance(shown, dict) else None
+    return task_id if isinstance(task_id, str) and task_id else None
+
+
+def _older_hook_gap(row, stored, unresolved, primary, task_id):
+    """A pre-upgrade token is only a relevance hint, never a delivery receipt."""
+    if (row["shown_method"] != "hook" or row["task_id"] == task_id
+            or stored.get("primary_checkout") != primary or not unresolved
+            or not re.fullmatch(r"[0-9a-f]{64}", stored["uncertainty_token"])):
+        return False
+    try:
+        prior_id = _shown_task_id(row)
+        if not prior_id or prior_id == task_id:
+            return False
+        saved = json.loads(stored.get("file_states"))
+    except (ValueError, TypeError):
+        return False
+    # Only the exact unresolved paths retained by the prior Hook qualify.
+    # A damaged schedule, new gap or changed fingerprint must still surface.
+    return (isinstance(saved, dict) and len(saved) <= WORK_EXPOSURE_FILE_CHECK_LIMIT
+            and all(saved.get("legacy:" + path) == {"status": "unknown", "fingerprint": version}
+                    for path, version in unresolved.items()))
+
+
+def _identity_reminder(item, row, stored, unresolved, scope, *, focus_id, focus_paths, query):
+    """Remember a warning, never treat an unresolved path as a verified file.
+
+    Preserve the first warning for each source/checkout. After a task change,
+    a passive reminder waits until that file is relevant. A basename match
+    can re-arm a warning but cannot grant a checkout identity.
+    """
+    from .runtime import digest
+    task, session, epoch, primary = scope
+    facts = digest([session, primary, item["memory_id"], item["revision"], item["source_version"], unresolved])
+    prefix = "identity:" + facts + ":"
+    task_prefix = prefix + digest(task) + ":"
+    token = task_prefix + str(epoch)
+    item["_uncertainty_token"] = token
+    prior = stored.get("uncertainty_token")
+    if prior == token:
+        return True
+    if not focus_id or not primary or not isinstance(prior, str) or prior.startswith(task_prefix):
+        return False  # A fresh context of the same task needs the warning again.
+    if not prior.startswith(prefix) and (item.get("_source_risk_kind")
+            or not _older_hook_gap(row, stored, unresolved, primary, focus_id)):
+        return False
+    names = {key.rsplit("/", 1)[-1].split(":")[-1].casefold() for key in focus_paths}
+    return not any(path.rsplit("/", 1)[-1].casefold() in names or _file_named(path, query)
+                   for path in unresolved)
+
+
 def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_summary=False):
     """Keep passive file changes pending for a task that actually uses the source."""
     from .work_notice_delivery import file_notice, SOURCE_RISK_KINDS
@@ -637,16 +696,13 @@ def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_
             or set(item["_changed_file_paths"]) != set(item["_metadata_changed_file_paths"])):
         return False
     try:
-        shown = json.loads(row["shown_task"])
+        prior_id = _shown_task_id(row)
     except (ValueError, TypeError):
         return False
-    prior_id = shown.get("id") if isinstance(shown, dict) else None
-    if not outside and (not isinstance(prior_id, str) or not prior_id or prior_id == task_id):
+    if not outside and (not prior_id or prior_id == task_id):
         return False
     for file in item["files"]:
-        name = file["relative_path"].rsplit("/", 1)[-1].casefold()
-        if (_file_focus_key(file) in focus_paths or name in query and re.search(
-                r"(?<![a-z0-9_.-])" + re.escape(name) + r"(?![a-z0-9_-]|\.[a-z0-9])", query)):
+        if _file_focus_key(file) in focus_paths or _file_named(file["relative_path"], query):
             return False
     return True
 
@@ -1598,7 +1654,7 @@ class WorkMemoryMixin:
         return {"recorded": count, "delivery": delivery, "model_read_confirmed": False}
 
     def work_exposure_updates(self, project, conversation, agent_id=None, limit=3, *, workspace=None,
-                              _notice_gate=None, _focus_paths=(), _focus_query=""):
+                              _notice_gate=None, _focus_paths=(), _focus_query="", context_epoch=None):
         from .work_notice_delivery import mark_file_transition, canonical_file_states, pending_source_risk
         result, risks, ordinary = [], [], []
         # Scheduling observations commit on direct calls. An outer context
@@ -1663,18 +1719,20 @@ class WorkMemoryMixin:
             checked_rows = 0
             rotation_failed, rotation_succeeded = rebase_failed, False
             rotation_rank = max([0, *(_file_check_rank(value.get("last_checked", 0)) for value in schedule.values())])
-            from .runtime import digest
             task = self.task(project, conversation)
             focus_id = (task.get("id") if task and not agent_id and _notice_gate is not None
                         and _notice_gate.delivery == "persistent" else None)
             focus_query = (_focus_query + "\n" + task.get("goal", "")).casefold() if focus_id else ""
-            if agent_id:
-                context = self.db.execute("SELECT epoch FROM subagent_contexts WHERE project=? AND conversation=? AND agent=?",
-                                          (project, conversation, agent_id)).fetchone()
-            else:
-                context = self.db.execute("SELECT epoch FROM contexts WHERE project=? AND conversation=?",
-                                          (project, conversation)).fetchone()
-            uncertainty_scope = [_task_key(task), self.session_epoch(), context[0] if context else 0, primary]
+            if context_epoch is None:
+                if agent_id:
+                    context = self.db.execute("SELECT epoch FROM subagent_contexts WHERE project=? AND conversation=? AND agent=?",
+                                              (project, conversation, agent_id)).fetchone()
+                else:
+                    context = self.db.execute("SELECT epoch FROM contexts WHERE project=? AND conversation=?",
+                                              (project, conversation)).fetchone()
+                context_epoch = context[0] if context else 0
+            uncertainty_scope = [(_exposure_task_key(task) if focus_id else _task_key(task)),
+                                 self.session_epoch(), context_epoch, primary]
             for row in rows:
                 if projections[row["id"]][0]["state"] == "invalidated":
                     continue
@@ -1736,18 +1794,18 @@ class WorkMemoryMixin:
                     covered = {key[65:] if stored.get("primary_checkout") and key.startswith(stored["primary_checkout"] + ":")
                                else key for key in states}
                     unresolved = {key: value for key, value in fallback.items() if key not in covered}
-                    item["_uncertainty_token"] = digest([uncertainty_scope, item["source_version"], unresolved,
-                                                        "file_identity_unavailable"])
-                    if stored.get("uncertainty_token") == item["_uncertainty_token"]:
-                        item["_uncertainty_delivered"] = True
+                    repeated = _identity_reminder(item, row, stored, unresolved, uncertainty_scope,
+                        focus_id=focus_id, focus_paths=_focus_paths, query=focus_query)
+                    # The warning covers only the missing identity. Another
+                    # known path on this receipt may have just changed.
+                    if repeated and not item["_changed_file_paths"] and item["source_version"] == row["shown_version"]:
+                        continue
                 file_changed = bool(item.get("file_state_changed"))
                 source_changed = item["source_version"] != row["shown_version"]
                 item["_pending_source_risk"] = source_risk and source_changed
                 if source_changed:
                     item["source_changed"] = True
                 if source_changed or file_changed:
-                    if item.get("_uncertainty_delivered") and not source_changed and not item.get("_changed_file_paths"):
-                        continue
                     if _notice_gate is not None and _notice_gate.deferred(item):
                         continue  # Deferred ordinary notices cannot occupy a risk update's slot.
                     repeated = (focus_id and str(prior).startswith("summary:")
@@ -1795,6 +1853,7 @@ class WorkMemoryMixin:
                      if workspace and not handoff_only else [])
             result = self.work_exposure_updates(project, conversation, agent_id, limit=limit, workspace=workspace,
                                                 _notice_gate=_notice_gate, _focus_query=applicability_query or query,
+                                                context_epoch=context_epoch,
                                                 _focus_paths={_file_focus_key(link) for link in links})
             if not handoff_only and not links and not query.strip() and workspace and not file_only:
                 # AG 下一次 invocation 无工具参数，仅使用本会话/agent近期明确目标。

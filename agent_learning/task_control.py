@@ -113,9 +113,16 @@ class TaskControlMixin:
                          "write_version": next_write_version, "execution_epoch": execution_epoch},
                         task_id=task_id, task_revision=next_revision)
             if changed_contract:
+                from .automatic_relevance import AWAITING_GOAL, GOAL_READY
+                # Defer exactly one root recall only when the preceding prompt
+                # lacked a subject. Ordinary task changes keep the empty cache.
                 self.db.execute("UPDATE contexts SET epoch=epoch+1,injected='[]',last_query='',"
-                                "retrieval_signature='',retrieval_refs='[]' WHERE project=? AND conversation=?",
-                                (project, conversation_id))
+                                "retrieval_signature=CASE WHEN ? AND (retrieval_signature IN (?,?) "
+                                "OR retrieval_signature GLOB ?) THEN replace(retrieval_signature,?,?) ELSE '' END,"
+                                "retrieval_refs='[]' WHERE project=? AND conversation=?",
+                                (effective_status == "active", AWAITING_GOAL, GOAL_READY,
+                                 AWAITING_GOAL + ':*', AWAITING_GOAL, GOAL_READY,
+                                 project, conversation_id))
                 # A dispatched child retrieves its immutable assignment snapshot,
                 # not this new parent contract. Keep its delivery coverage; real
                 # compaction, assignment/host changes and risk notices retain

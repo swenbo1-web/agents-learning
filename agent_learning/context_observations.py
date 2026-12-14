@@ -99,6 +99,13 @@ def describe(output, *, work_delivered=()):
                 "chars": len(line), "digest": digest(line),
                 "member_count": 1 + len(value.get("related_memories", []))}
         if kind == "file_update":
+            if value.get("source_files_unverified"):
+                observation = work_item.get("file_observation") if isinstance(work_item, dict) else None
+                # Only an allowlisted distinction, never a path, tool message
+                # or a fingerprint pretending that unknown metadata matched.
+                identity_missing = (isinstance(observation, dict) and
+                                    observation.get("reason") == "file_identity_unavailable")
+                card["file_warning"] = "identity_missing" if identity_missing else "unverified"
             try:
                 state = _file_state_digest(value, work_item)
             except (ValueError, TypeError, KeyError, AttributeError, RecursionError):

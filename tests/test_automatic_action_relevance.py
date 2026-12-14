@@ -121,6 +121,37 @@ class AutomaticActionRelevanceTests(unittest.TestCase):
                 guide = self.publish(title, content)
                 self.assertIn(guide, self.automatic_ids(query))
 
+    def test_generic_inspection_requires_related_evidence_but_preserves_specific_queries(self):
+        irrelevant = self.publish("插件的离线输出目录", "验证资源包，正式插件的输出目录位于本地。检查浏览器时请先清空缓存。")
+        relevant = self.publish("插件健康自检步骤", "打开面板后先检查插件的运行版本。")
+        for query in ("检查插件", "请帮我检查一下当前插件", "下一轮请在本对话完成独立优化，检查插件",
+                      "检查插件。在本对话完成独立优化。\n", "请你检查插件。", "检查插件？",
+                      "帮我检查下我们的插件", "麻烦你仔细检查一下当前的插件吧"):
+            with self.subTest(query=query):
+                matches = self.automatic_ids(query)
+                self.assertIn(relevant, matches)
+                self.assertNotIn(irrelevant, matches)
+        self.assertIn(irrelevant, self.automatic_ids("检查插件的离线输出目录"))
+        self.assertIn(irrelevant, [item["knowledge_id"] for item in self.r.search(self.p, "检查插件")["items"]])
+
+    def test_short_english_inspection_does_not_select_an_unrelated_action(self):
+        other = self.publish("Plugin output folder", "This plugin uses the local folder. Check the browser first.")
+        guide = self.publish("Plugin health checks", "Check that the plugin is running before testing.")
+        for question in ("check the plugin", "please check the plugin.", "check plugin?",
+                         "Can you check the plugin?", "analyze plugin", "Optimize independently in this chat. Check the plugin"):
+            with self.subTest(question=question):
+                matches = self.automatic_ids(question)
+                self.assertIn(guide, matches)
+                self.assertNotIn(other, matches)
+        self.assertIn(other, self.automatic_ids("Check the plugin output folder"))
+        self.assertIn(other, [x["knowledge_id"] for x in self.r.search(self.p, "check the plugin")["items"]])
+
+    def test_inspection_does_not_rewrite_limits_or_specific_targets(self):
+        from agent_learning.automatic_relevance import automatic_query_focus
+        for query in ("不要检查插件", "检查插件 1.4.80", "检查之前的插件", "检查插件 E_IMPORT",
+                      "check plugin.py", "check the old plugin", "check plugin v1.2", "do not check plugin"):
+            self.assertEqual(automatic_query_focus(query), query)
+
     def test_generic_method_queries_prefer_guidance_over_delivery_status(self):
         old = self.publish()
         guide = self.publish(self.GUIDE_TITLE, self.GUIDE_CONTENT)

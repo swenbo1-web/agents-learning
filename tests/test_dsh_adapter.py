@@ -54,6 +54,25 @@ class DshAdapterAndV1FeaturesTests(unittest.TestCase):
             self.assertEqual(search.call_count, 1)
             self.assertEqual(search.call_args.args[1], "database timeout")
 
+    def test_coordination_goal_survives_bridge_restart_and_consumes_one_lookup(self):
+        native = {"sessionId": "dsh-session-1", "dsh_bridge_instance": "b" * 32}
+        start = self.adapter.handle("SessionStart", dict(native, source="startup"))
+        native["dsh_trajectory"] = start["dsh_trajectory"]
+        with patch.object(self.r, "search", wraps=self.r.search) as search:
+            self.adapter.handle("UserPromptSubmit", dict(native, turn=1, prompt="下一轮在当前对话独立优化"))
+            search.assert_not_called()
+        self.r.task_update(self.p, self.c, "compiler cache invalidation", new_task=True)
+        reopened = Runtime(self.home, config={}, host="dsh")
+        self.addCleanup(reopened.close)
+        adapter = DshAdapter(reopened, self.workspace)
+        with patch.object(reopened, "search", wraps=reopened.search) as search:
+            for i in range(2):
+                tool = dict(native, turn=1, callId=f"read-{i}", name="read", arguments={"path": "src/engine.py"})
+                response = adapter.handle("PreToolUse", tool)
+                self.assertNotEqual(response.get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+                adapter.handle("PostToolUse", dict(tool, result={"output": "fixture"}))
+            self.assertEqual([call.args[1] for call in search.call_args_list], ["compiler cache invalidation"])
+
     def test_missing_completion_input_preserves_verification_and_operation_identity(self):
         base = {"sessionId":"dsh-session-1", "callId":"verify-missing-input", "name":"pwsh"}
         with patch("subprocess.Popen") as model:

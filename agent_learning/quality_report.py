@@ -270,6 +270,7 @@ def _context(db, project, since, until, examples):
     kinds, repeated, previous = Counter(), Counter(), {}
     repeats_by_kind, repeat_chars_by_kind = Counter(), Counter()
     file_repeats, file_chars, file_examples = Counter(), Counter(), defaultdict(Counter)
+    file_evidence = Counter()
     outputs = output_chars = metadata_only = malformed = 0
     truncated = False
     for scope, delivery, chars, raw in rows:
@@ -293,6 +294,15 @@ def _context(db, project, since, until, examples):
                 continue
             kind = card["kind"]
             kinds[kind] += 1
+            if kind == "file_update":
+                warning = card.get("file_warning")
+                state = card.get("file_state_digest")
+                if warning in ("identity_missing", "unverified"):
+                    file_evidence[warning] += 1
+                elif warning is None and isinstance(state, str) and re.fullmatch(r"[0-9a-f]{64}", state):
+                    file_evidence["verified_metadata"] += 1
+                else:
+                    file_evidence["unknown"] += 1
             # Scope includes conversation, agent, assignment, checkout, task
             # revision, context epoch and host. Ephemeral calls need fresh delivery.
             if delivery == "persistent" and scope:
@@ -314,6 +324,7 @@ def _context(db, project, since, until, examples):
             "output_chars": output_chars, "metadata_only": metadata_only, "malformed": malformed,
             "cards_by_kind": dict(kinds), "persistent_exact_repeats": sum(repeated.values()),
             "repeats_by_kind": dict(repeats_by_kind), "repeat_chars_by_kind": dict(repeat_chars_by_kind),
+            "file_updates_by_evidence": dict(file_evidence),
             "file_update_repeats_by_state": dict(file_repeats),
             "file_update_repeat_chars_by_state": dict(file_chars),
             "repeat_chars": sum(repeat_chars_by_kind.values()), "repeat_examples": [

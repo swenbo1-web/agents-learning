@@ -12,6 +12,7 @@ from tests import test_context_action_continuation as fixtures
 class ContinuationGrammar1444Tests(unittest.TestCase):
     def test_whole_acknowledged_progress_and_resumed_actions(self):
         for query in ("是的继续推进吧", "是的，继续推进吧。", "继续推进", "请继续进行一下",
+                      "推进优化", "继续推进优化", "确认继续推进优化", "下一步继续优化", "继续做好优化",
                       "可以继续执行", "好的，接着完成吧", "没问题，按你说的继续优化",
                       "确认，继续检查", "同意，继续推进下去", "按原计划继续执行",
                       "已经重启，继续推进吧", "已重启继续", "重载完成，接着检查",

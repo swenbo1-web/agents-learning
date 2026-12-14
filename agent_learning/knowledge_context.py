@@ -264,7 +264,7 @@ class KnowledgeContextMixin:
     def _context(self, project, conversation, query="", compact=False, agent_id=None, context_handle=None,
                  expected_epoch=None, tool_only=False, delivery="persistent", _phase_guard=None, _outcome=None,
                  workspace=None, raw=None, _source_event_id=None, _query_available=True, _work_refresh=None,
-                 _native_user_started=None):
+                 _native_user_started=None, _recall_step=None):
         if delivery not in {"persistent", "ephemeral"}:
             from .runtime import ContractError
             raise ContractError("unsupported context delivery")
@@ -276,7 +276,7 @@ class KnowledgeContextMixin:
         from .knowledge_index import normalized_query_plan, _MAX_QUERY_CHARS
         from .solution_scope import (ambiguous_solution_ids, conflicting_recipe,
                                      optional_edition_conflicts, scope_conflict)
-        from .automatic_relevance import automatic_query_focus
+        from .automatic_relevance import AWAITING_GOAL, GOAL_READY, automatic_query_focus, coordination_only
         from .knowledge_output import _summary, _shrink_summary, automatic_source_usable, reference_status
         from .work_memory import _prompt_text
         def current_prompt_available():
@@ -325,24 +325,54 @@ class KnowledgeContextMixin:
         wrapper_only = bool(original_query and not query)
         if not _query_available and original_query:
             raise ContractError("unavailable context query must be empty")
+        previous = initial["retrieval_signature"]
+        last_query = automatic_query_focus(_prompt_text(initial["last_query"]))
+        if coordination_only(last_query):
+            last_query = ""
+        goal = automatic_query_focus(task["goal"]).strip() if task else ""
+        if coordination_only(goal) or _continuation_query(goal):
+            goal = ""
+        # AG replays a verified user step at each invocation. Only a goal
+        # newly registered for that step can replace its coordination prompt.
+        coordinating = coordination_only(query)
+        active_goal = bool(goal and not agent_id and task["status"] == "active")
+        verified_step = getattr(_work_refresh, "verified_boundary", None)
+        step = verified_step or _recall_step
+        replay_prefix = ""
+        if coordinating and step and active_goal:
+            prefix = f"{GOAL_READY}:{step}:"
+            if previous.startswith(prefix):
+                query, coordinating, replay_prefix = goal, False, prefix
+        awaiting_goal = coordinating or (previous == AWAITING_GOAL and not wrapper_only
+                                         and _continuation_query(query))
+        if awaiting_goal:
+            query = ""
         # Missing or partial native input cannot assert that the user meant
         # "continue". Keep real faults, task boundaries and notices independent.
         continuation = _query_available and not wrapper_only and _continuation_query(query)
-        dismissed = bool(prompt.strip() and not query) or (
-            initial["retrieval_signature"] == _DISMISSED and (not query or continuation))
+        dismissed = awaiting_goal or bool(prompt.strip() and not query) or (
+            previous == _DISMISSED and (not query or continuation))
+        dismissal = AWAITING_GOAL if awaiting_goal and not agent_id else _DISMISSED
+        if awaiting_goal and delivery == "ephemeral":
+            # An unbound step may compare an existing stamp but cannot create one.
+            stamp = f"{AWAITING_GOAL}:{step}:"
+            dismissal = stamp if verified_step or (step and previous == stamp) else _DISMISSED
+        empty_start = (not original_query and not compact and not agent_id and raw
+                       and raw.get("hook_event_name") == "SessionStart"
+                       and task and task["status"] != "active")
         if _query_available and not (tool_only or continuation or compact or fault_since is not None):
             # 新主题优先。宿主验证仍是同一个用户步骤时，可优先补查该步骤内的故障。
             fault = None
         # Older contexts may already contain an acknowledgement as last_query.
         # Recover the current task focus instead of recalling that generic word.
-        last_query = automatic_query_focus(_prompt_text(initial["last_query"]))
         effective = (last_query if not _continuation_query(last_query) else "") if continuation else query
+        if dismissed or empty_start:
+            effective = ""
         if compact and effective:
             # 恢复当前讨论焦点；旧故障继续排队到工具前置，不能抢占当前
             # 查询后再通过历史展示 ID 补回一批未经相关度核对的旧卡。
             fault = None
-        if not (wrapper_only or dismissed or effective) and task and not _continuation_query(task["goal"]):
-            goal = automatic_query_focus(task["goal"]).strip()
+        if not (wrapper_only or dismissed or empty_start or effective) and goal:
             # A missing native step is not a topic switch. A new contract clears
             # last_query, but an older active goal must not displace a newer prompt.
             if _query_available or (task.get("status") == "active"
@@ -351,9 +381,13 @@ class KnowledgeContextMixin:
         # An explicit action without a business focus cannot select unrelated
         # recent history through the blank-query fallback. Empty startup events
         # retain their existing recovery path; source/file notices stay separate.
-        focus_missing = wrapper_only or dismissed or (bool(query) and continuation and not effective)
+        focus_missing = (wrapper_only or dismissed or empty_start or
+                         (bool(query) and continuation and not effective))
         # 续聊、恢复或工具前置承接报错；父任务执行轮次变化不丢同合同的经验。
         queued_fault = fault or orphan_fault
+        goal_refresh = bool(tool_only and previous == GOAL_READY and active_goal
+                            and effective == goal and not queued_fault)
+        file_only = tool_only and not goal_refresh
         retrieval = queued_fault["query"] if queued_fault else effective
         effective_plan = normalized_query_plan(effective)
         retrieval_plan = effective_plan if retrieval == effective else normalized_query_plan(retrieval)
@@ -381,7 +415,7 @@ class KnowledgeContextMixin:
         signature = digest([retrieval_plan, filters, recall_scope, manifest,
                             epoch, self.config["injection_max_chars"], semantic_signature, environment])
         # 跨短时Hook进程保留重试冷却，不将临时嵌入失败永久缓存成无结果。
-        previous_signature = initial["retrieval_signature"]
+        previous_signature = previous.removeprefix(replay_prefix)
         if reuse_across_turns and previous_signature.startswith("partial:"):
             if previous_signature == "partial:" + digest([signature, self._task_key(task)]):
                 previous_signature = signature
@@ -401,7 +435,7 @@ class KnowledgeContextMixin:
         if fault:
             stale_results = any(ref.get("retrieval_signature") != fault_result_signature for ref in fault_refs)
             should_search = (fault["state"] == "pending" or stale_results) and not cooling
-        elif tool_only:
+        elif file_only:
             should_search = False
         search_result = self.search(project, retrieval, filters=filters, _automatic=True,
                                     _environment=environment) if should_search else {}
@@ -442,15 +476,16 @@ class KnowledgeContextMixin:
             fault_work = fault is not None and fault_since is not None
             work_focus = retrieval if fault_work else effective
             work_plan = retrieval_plan if fault_work else effective_plan
-            work_query = ("" if tool_only or (self.host == "antigravity" and delivery == "ephemeral"
+            work_query = ("" if file_only or (self.host == "antigravity" and delivery == "ephemeral"
                                               and not query.strip() and not fault_work) else work_focus)
             try:
-                if not focus_missing and (work_plan["automatic_safe"] or not work_query or (compact and not tool_only)):
+                if (not focus_missing or (file_only and awaiting_goal)) and (
+                        work_plan["automatic_safe"] or not work_query or (compact and not tool_only)):
                     work_items = self.work_context_items(
                         project, conversation, query=work_query, workspace=workspace, raw=raw,
                         agent_id=agent_id, limit=work_settings.get("max_items", 3),
                         task_state=task_state, delivery=delivery, compact=compact,
-                        context_epoch=work_context_epoch, file_only=tool_only,
+                        context_epoch=work_context_epoch, file_only=file_only,
                         exclude_event_id=_source_event_id,
                         allow_unfocused_history=_query_available or bool(effective.strip()),
                         handoff_only=bool(work_query and not work_plan["automatic_safe"]),
@@ -458,7 +493,8 @@ class KnowledgeContextMixin:
                 else:
                     # Safety/expiry notices stay independent of optional recall.
                     work_items = self.work_exposure_updates(project, conversation, agent_id, workspace=workspace,
-                                                            _notice_gate=work_notices, _focus_query=work_focus)
+                                                            _notice_gate=work_notices, _focus_query=work_focus,
+                                                            context_epoch=work_context_epoch)
             except ContractError:
                 # 身份与任务契约失败仍必须由主上下文拒绝，不能当作派生索引故障。
                 raise
@@ -490,8 +526,14 @@ class KnowledgeContextMixin:
                 self.access_context(project, context_handle, conversation, epoch)
             current_task = self._retrieval_task(project, conversation, agent_id, context_handle)
             row = dict(self.db.execute(f"SELECT * FROM {table} WHERE {where}", key).fetchone())
-            if (self._task_key(current_task) != self._task_key(task) or row["epoch"] != initial["epoch"]
-                    or row["last_query"] != initial["last_query"] or row["retrieval_signature"] != initial["retrieval_signature"]):
+            if self._task_key(current_task) != self._task_key(task) or row["epoch"] != initial["epoch"]:
+                raise ContractError("context_changed: retrieve again for the current task")
+            if (goal_refresh and row["last_query"] == effective[:_MAX_QUERY_CHARS + 1]
+                    and row["retrieval_signature"] == signature):
+                # Another tool won the same one-shot refresh. Keep this tool's
+                # file checks and risk notices, but do not redeliver the goal.
+                items, should_search, file_only = [], False, True
+            elif row["last_query"] != initial["last_query"] or row["retrieval_signature"] != previous:
                 raise ContractError("context_changed: retrieve again for the current task")
             if orphan_fault and not pending_orphan_fault(
                     self, project, conversation, epoch, signature=orphan_fault["signature"]):
@@ -915,6 +957,13 @@ class KnowledgeContextMixin:
                             card.pop("summary", None)
                             card.update(title="历史文件资料，需复核", reference_status="file_recheck")
                         files = work_item.get("files", [])
+                        if (work_item.get("file_observation", {}).get("reason") == "file_identity_unavailable"
+                                and not work_item.get("_changed_file_paths") and not work_item.get("source_changed")):
+                            # Other, verified files on this partial receipt are
+                            # not the files whose checkout identity is missing.
+                            files = []
+                            card.update(title="旧记录的部分文件缺少工作树标识", read_required=True,
+                                        recheck="使用前核对原记录的文件范围。")
                         if work_item.get("file_state_changed") and work_item.get("_changed_file_paths"):
                             # A source update describes this delivery transition,
                             # including scope loss/restoration. A companion's
@@ -1078,10 +1127,10 @@ class KnowledgeContextMixin:
             if delivered and delivery == "ephemeral":
                 self._metric(project, "ephemeral_cards_delivered", len(delivered))
             if dismissed:
-                if not tool_only and initial["retrieval_signature"] != _DISMISSED:
+                if not tool_only and previous != dismissal:
                     self.db.execute(f"UPDATE {table} SET retrieval_signature=?,retrieval_refs='[]' WHERE {where}",
-                                    (_DISMISSED, *key))
-            elif should_search and (not tool_only or fault):
+                                    (dismissal, *key))
+            elif should_search and (not file_only or fault) and not (previous == GOAL_READY and fault):
                 refs = [{"knowledge_id": i["knowledge_id"], "revision": i["revision"], "match": i.get("match", {})} for i in recalled[:10]]
                 saved_signature = signature
                 diagnostics = search_result.get("recall_diagnostics", {})
@@ -1095,8 +1144,8 @@ class KnowledgeContextMixin:
                     # 扫描未完成或记录不可读时，只在本次执行版本内复用。
                     saved_signature = "partial:" + digest([signature, self._task_key(task)])
                 self.db.execute(f"UPDATE {table} SET retrieval_signature=?,retrieval_refs=? WHERE {where}",
-                                (saved_signature, encode(refs), *key))
-            if not tool_only and (_query_available or effective.strip()):
+                                (replay_prefix + saved_signature, encode(refs), *key))
+            if not file_only and not empty_start and (_query_available or effective.strip()):
                 # Missing input without an active goal leaves the saved focus
                 # intact for a later, explicitly observed continuation.
                 # Preserve the identity guard on continuation/compaction. One

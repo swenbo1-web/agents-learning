@@ -79,6 +79,31 @@ class AntigravityTranscriptTests(unittest.TestCase):
         return (f"<USER_REQUEST>\n{request}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n"
                 f"The current local time is: {clock}.\n</ADDITIONAL_METADATA>")
 
+    def test_coordination_replays_goal_only_on_verified_step_and_not_a_later_identical_request(self):
+        request = "下一轮先在本对话独立优化"
+        self.add("USER_INPUT", self.wrapped_request(request))
+        with patch.object(self.r, "search", wraps=self.r.search) as search:
+            self.invoke(lastUserInput=request)
+            self.r.task_update(self.p, self.c, "compiler cache invalidation", new_task=True)
+            self.add("PLANNER_RESPONSE", "Checking compiler settings.")
+            self.post()
+            self.add("TOOL_RESULT", "configuration")
+            self.invoke(1, lastUserInput=request)
+            self.assertEqual([call.args[1] for call in search.call_args_list], ["compiler cache invalidation"])
+            self.add("PLANNER_RESPONSE", "Checking paths.")
+            self.post()
+            self.add("TOOL_RESULT", "file")
+            self.invoke(2, lastUserInput=request)
+            self.assertEqual(search.call_count, 1)
+            self.add("PLANNER_RESPONSE", "Done.")
+            self.post()
+            self.add("USER_INPUT", self.wrapped_request(request))
+            self.invoke(3, lastUserInput=request)
+            self.assertEqual(search.call_count, 1)
+            row = self.r.db.execute("SELECT last_query FROM contexts WHERE project=? AND conversation=?",
+                                    (self.p, self.c)).fetchone()
+            self.assertEqual(row[0], "")
+
     def test_timestamp_envelope_binds_native_request_and_later_invocation(self):
         request = "Verify the sqlite outbox\nKeep the original request unchanged."
         self.add("USER_INPUT", self.wrapped_request(request))

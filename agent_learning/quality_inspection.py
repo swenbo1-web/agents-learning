@@ -92,7 +92,8 @@ def _page_summary(reports):
                            all(r[section].get(key) is not None for r in ready) else None for key in fields}
     for section, fields in (("review_priority", ("by_reason",)),
                             ("context", ("cards_by_kind", "repeats_by_kind", "repeat_chars_by_kind",
-                                         "file_update_repeats_by_state", "file_update_repeat_chars_by_state"))):
+                                         "file_updates_by_evidence", "file_update_repeats_by_state",
+                                         "file_update_repeat_chars_by_state"))):
         for field in fields:
             counts = Counter()
             for report in ready:

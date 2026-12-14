@@ -62,6 +62,139 @@ class WorkScheduleAuxiliaryTests(unittest.TestCase):
     def updates(self):
         return self.runtime.work_exposure_updates(self.project, "reader", workspace=self.workspace)
 
+    def seed_partial_receipt(self):
+        self.seed(1, files=3)
+        memory, paths = self.memories[0]
+        saved = json.loads(self.runtime.db.execute("SELECT file_states FROM work_file_check_schedule").fetchone()[0])
+        self.assertEqual(len(saved), 3)
+        del saved[next(key for key in saved if key.endswith(":" + paths[2].name))]
+        self.runtime.db.execute("UPDATE work_file_check_schedule SET file_states=?", (json.dumps(saved),))
+        return memory, paths
+
+    def tool_context(self, *, query="", raw=None):
+        return self.runtime._context(self.project, "reader", query=query, workspace=self.workspace,
+                                     raw=raw, tool_only=True)
+
+    def test_unchanged_legacy_warning_does_not_repeat_on_progress_writes(self):
+        memory, _ = self.seed_partial_receipt()
+        first = self.tool_context()
+        self.assertIn(memory, first)
+        self.assertNotIn("item0-", first)
+        row = self.runtime.db.execute("SELECT cards FROM context_output_observations WHERE conversation='reader' "
+                                      "ORDER BY created DESC LIMIT 1").fetchone()
+        notice = json.loads(row[0])[0]
+        self.assertEqual(notice["file_warning"], "identity_missing")
+        self.assertNotIn("file_state_digest", notice)
+        self.assertNotIn(memory, self.tool_context())
+        before = self.runtime.task(self.project, "reader")
+        self.runtime.task_update(self.project, "reader", before["goal"], {"mode": "analysis", "result": "progress"})
+        after = self.runtime.task(self.project, "reader")
+        self.assertEqual(after["revision"], before["revision"])
+        self.assertGreater(after["write_version"], before["write_version"])
+        self.assertNotIn(memory, self.tool_context())
+
+    def test_verified_identity_recovery_rearms_the_same_future_gap(self):
+        memory, paths = self.seed_partial_receipt()
+        sql = "SELECT file_states FROM work_file_check_schedule WHERE memory_id=?"
+        partial = self.runtime.db.execute(sql, (memory,)).fetchone()[0]
+        self.assertIn(memory, self.tool_context())
+        self.assertNotIn(memory, self.tool_context())
+
+        self.server.call("work_memory_search", {"file_path": str(paths[0]), "max_chars": 6000})
+        self.assertEqual(len(json.loads(self.runtime.db.execute(sql, (memory,)).fetchone()[0])), 3)
+        self.assertNotIn(memory, self.tool_context())
+
+        self.runtime.db.execute("UPDATE work_file_check_schedule SET file_states=? WHERE memory_id=?", (partial, memory))
+        self.assertIn(memory, self.tool_context())
+        self.assertNotIn(memory, self.tool_context())
+
+    def test_unknown_legacy_path_cannot_hide_change_to_another_known_file(self):
+        memory, paths = self.seed_partial_receipt()
+        self.assertIn(memory, self.tool_context())
+        paths[0].write_text("changed after initial identity warning", encoding="utf-8")
+        notice = self.tool_context()
+        self.assertIn(memory, notice)
+        self.assertIn(paths[0].name, notice)
+        self.assertIn('"file_version_changed":true', notice)
+        self.assertNotIn(memory, self.tool_context())
+
+    def test_pathless_legacy_notice_tracks_known_changes_without_accepting_hidden_files(self):
+        memory, paths = self.seed_partial_receipt()
+        self.runtime.config["work_memory"]["max_context_chars"] = 420
+        self.assertIn(memory, self.tool_context())
+        before = self.runtime.db.execute("SELECT file_state FROM work_exposures WHERE memory_id=?", (memory,)).fetchone()[0]
+        original = paths[0].stat()
+        paths[0].write_text("revision one", encoding="utf-8")
+        changed = paths[0].stat()
+        first = self.tool_context()
+        self.assertIn('"file_version_changed":true', first)
+        self.assertNotIn(paths[0].name, first)
+        self.assertNotIn(memory, self.tool_context())
+        paths[0].write_text("original", encoding="utf-8")
+        os.utime(paths[0], ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertNotIn(memory, self.tool_context())
+        paths[0].write_text("revision one", encoding="utf-8")
+        os.utime(paths[0], ns=(changed.st_atime_ns, changed.st_mtime_ns))
+        self.assertIn(memory, self.tool_context())
+        self.assertNotIn(memory, self.tool_context())
+        paths[1].unlink()
+        self.assertIn(memory, self.tool_context())
+        self.assertNotIn(memory, self.tool_context())
+        self.assertEqual(self.runtime.db.execute("SELECT file_state FROM work_exposures WHERE memory_id=?",
+                                               (memory,)).fetchone()[0], before)
+        self.runtime.config["work_memory"]["max_context_chars"] = 900
+        self.assertIn(paths[0].name, self.tool_context())
+
+    def test_same_task_compaction_restores_legacy_warning_once_when_it_fits(self):
+        memory, _ = self.seed_partial_receipt()
+        self.assertIn(memory, self.tool_context())
+        def compact():
+            return self.runtime._context(self.project, "reader", query="continue", workspace=self.workspace, compact=True)
+        self.assertIn(memory, compact())
+        self.assertNotIn(memory, self.tool_context())
+        self.runtime.config["work_memory"]["max_context_chars"] = 128
+        self.assertNotIn(memory, compact())
+        self.runtime.config["work_memory"]["max_context_chars"] = 600
+        self.assertIn(memory, self.tool_context())
+        self.assertNotIn(memory, self.tool_context())
+
+    def test_passive_legacy_warning_after_switch_waits_for_explicit_file_focus(self):
+        memory, paths = self.seed_partial_receipt()
+        self.assertIn(memory, self.tool_context())
+        self.runtime.task_update(self.project, "reader", "another target", new_task=True)
+        self.assertNotIn(memory, self.tool_context())
+        self.assertIn(memory, self.tool_context(raw={"tool_name": "Read", "tool_input": {"file_path": str(paths[2])}}))
+        self.assertNotIn(memory, self.tool_context())
+
+    def test_upgrade_does_not_resend_old_hook_gaps_to_an_unrelated_task(self):
+        self.seed(4)
+        db = self.runtime.db
+        for memory, paths in self.memories:
+            primary, encoded = db.execute("SELECT primary_checkout,file_states FROM work_file_check_schedule "
+                                          "WHERE memory_id=?", (memory,)).fetchone()
+            files = json.loads(encoded)
+            name = paths[2].name
+            gap = files.pop(primary + ":" + name)
+            files["legacy:" + name] = {"status": "unknown", "fingerprint": gap["fingerprint"]}
+            db.execute("UPDATE work_file_check_schedule SET file_states=?,uncertainty_token=? WHERE memory_id=?",
+                       (json.dumps(files), hashlib.sha256(memory.encode()).hexdigest(), memory))
+        db.execute("UPDATE work_exposures SET method='hook'")
+        self.runtime.task_update(self.project, "reader", "unrelated work", new_task=True)
+        exposed = db.execute("SELECT * FROM work_exposures ORDER BY memory_id").fetchall()
+        self.assertEqual(self.tool_context(), "")
+        self.assertEqual(exposed, db.execute("SELECT * FROM work_exposures ORDER BY memory_id").fetchall())
+
+        (focused, paths), (changed, other), (missing, _), (foreign, _) = self.memories
+        self.assertIn(focused, self.tool_context(query=paths[2].name))
+        self.assertNotIn(focused, self.tool_context(query=paths[2].name))
+        other[0].write_text("a newer version", encoding="utf-8")
+        self.assertIn(changed, self.tool_context())
+        db.execute("UPDATE work_file_check_schedule SET uncertainty_token=NULL WHERE memory_id=?", (missing,))
+        db.execute("UPDATE work_file_check_schedule SET primary_checkout=NULL WHERE memory_id=?", (foreign,))
+        notice = self.tool_context()
+        self.assertIn(missing, notice)
+        self.assertIn(foreign, notice)
+
     def reopen(self):
         self.server.close()
         self.runtime.close()

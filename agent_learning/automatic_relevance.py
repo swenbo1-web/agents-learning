@@ -61,7 +61,7 @@ def automatic_query_focus(query: str) -> str:
         return query
     query = _active_issue_focus(query)
     if not any(token in query for token in ("```", "~~~", ">")):
-        return active_solution_focus(query)
+        return _business_focus(active_solution_focus(query))
     lines = query.splitlines(keepends=True)
     output = []
     pending = None
@@ -105,7 +105,7 @@ def automatic_query_focus(query: str) -> str:
                 output.append(prefix + newline)
         pending = None
         index = end
-    return "".join(output)
+    return _business_focus("".join(output))
 
 
 _ZH_ACTIONS = ("推送", "安装", "部署", "提交", "更新", "升级", "测试", "验证", "检查",
@@ -155,6 +155,92 @@ def has_constraint(text):
     return bool(_CONSTRAINT.search(text))
 
 
+# Cache markers share the context's task, host and compaction boundaries.
+AWAITING_GOAL = "awaiting_goal"
+GOAL_READY = "goal_ready"
+_COORDINATION = re.compile(
+    r"(?:在|于)?(?:当前|这个|此|本|该)(?:对话|会话|聊天)(?:中|里|内)?|"
+    r"下一?轮|本轮|这轮|独立|单独|自行|突破瓶颈|"
+    r"\b(?:independently|next round|in (?:this|the current) (?:chat|conversation))\b", re.I)
+_COORDINATION_WORK = re.compile(
+    r"优化|推进|继续|突破瓶颈|完成|改进|处理|"
+    r"\b(?:continue|proceed|optimi[sz]e|improve|finish|complete)\b", re.I)
+_COORDINATION_FILLER = re.compile(
+    r"请|帮我|我们|先|再|并且|并|接着|进一步|进行|深度|直接|吧|一下|的|"
+    r"\b(?:please|first|then|and|the|work|it)\b|[\s。.!！,，;；:：、]+", re.I)
+
+
+def coordination_only(query):
+    """An instruction about where/how to continue, with no business subject.
+
+    Only consume whole known phrases. Questions, history, paths, identifiers,
+    errors and even a single unrecognized noun keep their normal recall path.
+    """
+    if not query or len(query) > 256 or not _COORDINATION.search(query) or not _COORDINATION_WORK.search(query):
+        return False
+    rest = _COORDINATION.sub(" ", _COORDINATION_WORK.sub(" ", query))
+    return not _COORDINATION_FILLER.sub("", rest)
+
+
+def _without_coordination(query):
+    """Do not score a separate instruction about the chat as a four-character topic."""
+    if (len(query) > 2048 or not _COORDINATION.search(query) or coordination_only(query)
+            or any(marker in query for marker in ('`', '"', "'", "“", "「", ">", "/", "\\"))):
+        return query
+    parts = re.split(r"([，。；\n]|[,;.](?=\s))", query)
+    first, last = 0, len(parts) - 1
+    while first < last and coordination_only(parts[first]):
+        first += 2
+    end = last
+    while end > first and not parts[end].strip():
+        end -= 2
+    while end > first and coordination_only(parts[end]):
+        end -= 2
+        last = end
+    if first == 0 and last == len(parts) - 1:
+        return query
+    return "".join(parts[first:last + 1]).strip() or query
+
+
+# Inspection verbs are normally dropped from scoring. When only a generic
+# noun remains, require a direct connection to an inspection in the source.
+_ZH_INSPECTION = re.compile(
+    r"(?:(?:请|麻烦)你?)?(?:帮我(?:们)?|帮忙)?(?:深度|仔细|详细|认真|全面)?"
+    r"(?P<verb>检查|核对|分析)(?:一下|下|一遍)?(?:我们?的|当前的?|这个|本|该)?"
+    r"(?P<subject>插件|项目|代码|流程|功能)(?:一下|吧)?")
+_EN_INSPECTION = re.compile(
+    r"(?:(?:can|could) you )?(?:please )?(?P<verb>check|analy[sz]e) "
+    r"(?:(?:the|this|my|our) )?(?:current )?(?P<subject>project|code|plugin|flow|workflow|feature)", re.I)
+_INSPECTION_VERB = r"(?:检查|核对|自检|排查|诊断|检测|验证|分析|审查|审核|体检)"
+_INSPECTION_LINK = r"[^。，、！？：；,.!?;:\r\n]{0,8}"
+_INSPECTION_EVIDENCE = {
+    subject: re.compile(subject + _INSPECTION_LINK + _INSPECTION_VERB + "|" +
+                        _INSPECTION_VERB + _INSPECTION_LINK + subject)
+    for subject in ("插件", "项目", "代码", "流程", "功能")}
+_EN_INSPECTION_VERB = r"\b(?:check(?:s|ed|ing)?|inspect(?:ion)?|review|diagnostics?|verify|analysis|analy[sz]e)\b"
+_EN_INSPECTION_LINK = r"(?:[ \t-]+[a-z]+){0,4}[ \t-]+"
+_INSPECTION_EVIDENCE.update({
+    subject: re.compile(r"\b" + subject + r"s?\b" + _EN_INSPECTION_LINK + _EN_INSPECTION_VERB + "|" +
+                        _EN_INSPECTION_VERB + _EN_INSPECTION_LINK + r"\b" + subject + r"s?\b", re.I)
+    for subject in ("project", "code", "plugin", "flow", "workflow", "feature")})
+
+
+def _inspection(query):
+    if len(query) > 96:
+        return None
+    text = query.strip().rstrip("。！？.!?").rstrip()
+    return _ZH_INSPECTION.fullmatch(text) or _EN_INSPECTION.fullmatch(text)
+
+
+def _business_focus(query):
+    query = _without_coordination(query)
+    inspection = _inspection(query)
+    if not inspection:
+        return query
+    separator = " " if inspection["subject"].isascii() else ""
+    return inspection["verb"] + separator + inspection["subject"]
+
+
 def automatic_action_plan(query):
     """Use the original bounded prompt, before scoring removes request words.
 
@@ -165,7 +251,14 @@ def automatic_action_plan(query):
     text = query.casefold()
     remainder = _ZH_GENERIC.sub(" ", _EN_GENERIC.sub(" ", text))
     remainder = re.sub(r"[\s。.!！?？,，;；:：、`'\"()（）]+", "", remainder)
-    return {"action_only": bool(_ACTION.search(text)) and not remainder}
+    intent = {"action_only": bool(_ACTION.search(text)) and not remainder}
+    if coordination_only(text):
+        intent["coordination_only"] = True
+    elif intent["action_only"]:
+        inspection = _inspection(text)
+        if inspection:
+            intent["inspection_subject"] = inspection["subject"]
+    return intent
 
 
 def generic_action_overlap(query, phrase, matches):
@@ -178,13 +271,18 @@ def generic_action_overlap(query, phrase, matches):
 
 
 def automatic_state_exclusion(body, intent, *, action_overlap=False):
+    if intent.get("coordination_only"):
+        return "coordination_only"
     if not (intent.get("action_only") or action_overlap):
-        return None
-    if body.get("validation_level") not in {"reported", "model_reported"}:
         return None
     title = body.get("title", "") if isinstance(body.get("title", ""), str) else ""
     content = body.get("content", "") if isinstance(body.get("content", ""), str) else ""
     text = title + "\n" + content
+    inspection = _INSPECTION_EVIDENCE.get(intent.get("inspection_subject"))
+    if inspection and not inspection.search(text):
+        return "generic_inspection_without_subject_evidence"
+    if body.get("validation_level") not in {"reported", "model_reported"}:
+        return None
     if _GUIDANCE.search(text) or has_constraint(text):
         return None
     if _STATE_TITLE.search(title) or _STATE_CLAIM.search(content):
