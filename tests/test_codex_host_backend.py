@@ -401,7 +401,10 @@ class CodexHostBackendTests(unittest.TestCase):
     def test_native_worker_uses_snapshot_after_its_hook_process_exits(self):
         # The fixture backend is only a renamed Python interpreter. It executes
         # three small local scripts and never starts Codex or a model.
-        shutil.copyfile(sys.executable, self.backend)
+        # Windows venv launchers require an adjacent pyvenv.cfg and introduce
+        # a wrapper PID. Use the actual interpreter for all three processes.
+        interpreter = getattr(sys, "_base_executable", None) or sys.executable
+        shutil.copyfile(interpreter, self.backend)
         (self.workspace / ".git").mkdir()
         result = self.root / "worker-result.json"
         ownership = self.root / "worker-identity.json"
@@ -437,7 +440,7 @@ class CodexHostBackendTests(unittest.TestCase):
             "from agent_learning.host_cli import codex_background_environment\n"
             "from agent_learning.host_cli import _windows_api\n"
             "environment = codex_background_environment(os.environ)\n"
-            f"child = subprocess.Popen([{sys.executable!r}, '-X', 'utf8', '-B', {str(worker)!r}, str(os.getpid())],\n"
+            f"child = subprocess.Popen([{interpreter!r}, '-X', 'utf8', '-B', {str(worker)!r}, str(os.getpid())],\n"
             "    env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,\n"
             "    stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)\n"
             "ctypes, wintypes, kernel, _, _ = _windows_api()\n"
@@ -449,7 +452,7 @@ class CodexHostBackendTests(unittest.TestCase):
         controller.write_text(
             "import os, subprocess, time\n"
             "from pathlib import Path\n"
-            f"process = subprocess.run([{sys.executable!r}, '-X', 'utf8', '-B', {str(hook)!r}],\n"
+            f"process = subprocess.run([{interpreter!r}, '-X', 'utf8', '-B', {str(hook)!r}],\n"
             "    env=dict(os.environ), timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)\n"
             "assert process.returncode == 0\n"
             "deadline = time.monotonic() + 8\n"
@@ -461,7 +464,7 @@ class CodexHostBackendTests(unittest.TestCase):
                            PYTHONPATH=str(Path(__file__).resolve().parents[1]))
         # Windows loads Python's adjacent runtime DLL from this explicit PATH;
         # PYTHONHOME keeps the copied interpreter's standard library unchanged.
-        environment["PATH"] = str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
+        environment["PATH"] = str(Path(interpreter).parent) + os.pathsep + environment.get("PATH", "")
         import _winapi
 
         def open_owned_worker():
