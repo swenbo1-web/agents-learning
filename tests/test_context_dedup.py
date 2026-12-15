@@ -160,12 +160,19 @@ class ContextDedupTests(unittest.TestCase):
         for label in ("draft baseline", "recorded import"):
             content = "dedupfocus ledger ordering " + label
             self.published(self.source(content, capture=False), content=content, title="dedupfocus " + label)
+        # Recovery requires a write strictly after the last delivery. A coarse
+        # wall clock can put both operations in the same tick on Windows.
+        self.progress_time = time.time()
+        clock = patch.object(time, "time", lambda: self.progress_time)
+        clock.start()
+        self.addCleanup(clock.stop)
         first = self.context(compact=True)
         self.assertEqual(len(self.formal_cards(first)), 2)
         self.assertEqual(self.work_cards(first), [])
         return self.formal_cards(first)
 
-    def task_write(self, name="current.py"):
+    def task_write(self, name="current.py", *, after_seconds=1):
+        self.progress_time += after_seconds
         task = self.r.task(self.p, self.conversation)
         (self.workspace / name).write_text("new file state", encoding="utf-8")
         payload = {"tool_name": "apply_patch", "tool_input": {"patch": "*** Begin Patch\n*** Update File: " +
@@ -190,6 +197,17 @@ class ContextDedupTests(unittest.TestCase):
         self.assertEqual(progress["state"], "unknown")
         self.assertIn("待核实", progress["title"])
         self.assertEqual(self.work_cards(self.context(compact=True)), [])
+
+    def test_write_tied_with_prior_fact_delivery_is_not_new_progress(self):
+        self.repeated_facts()
+        source = self.task_write(after_seconds=0)
+        self.progress_time += 1
+        text = self.context(compact=True)
+        self.assertIn("历史陈述", text)
+        self.assertEqual(len(self.formal_cards(text)), 2)
+        self.assertEqual(self.work_cards(text), [])
+        self.assertIsNone(self.r.db.execute("SELECT 1 FROM work_exposures WHERE project=? AND memory_id=?",
+                                           (self.p, source)).fetchone())
 
     def test_repeated_fact_recovery_cannot_ack_a_write_without_the_whole_path(self):
         self.repeated_facts()
@@ -265,6 +283,7 @@ class ContextDedupTests(unittest.TestCase):
             return result.get("hookSpecificOutput", {}).get("additionalContext", "")
 
         self.repeated_facts()
+        self.progress_time += 1
         args = dict(tool_name="apply_patch", tool_use_id="update-123",
                     tool_input={"patch": "*** Begin Patch\n*** Update File: target.py\n*** End Patch"})
         hook("PreToolUse", **args)
