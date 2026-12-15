@@ -465,6 +465,7 @@ class KnowledgeContextMixin:
         work_settings = self.config.get("work_memory", {})
         work_items = []
         progress_option = None
+        previous_facts = {}
         candidate_items = []
         candidate_context_failed = False
         work_context_failed = False
@@ -492,11 +493,20 @@ class KnowledgeContextMixin:
                         allow_unfocused_history=_query_available or bool(effective.strip()),
                         handoff_only=bool(work_query and not work_plan["automatic_safe"]),
                         conclusion_max_chars=240, applicability_query=work_focus, _notice_gate=work_notices)
-                    if (compact and active_goal and not fault and not tool_only and not file_only
-                            and work_query.strip() and work_plan["automatic_safe"] and len(work_items) >= 2):
-                        from .compact_progress import recent_write
-                        progress_option = recent_write(self, project, conversation, task, workspace,
-                                                       work_items, _source_event_id)
+                    if (compact and active_goal and not queued_fault and not tool_only and not file_only
+                            and work_query.strip() and work_plan["automatic_safe"]):
+                        from .compact_progress import prior_references, recent_write
+                        if len(work_items) >= 2:
+                            progress_option = recent_write(self, project, conversation, task, workspace,
+                                                           work_items, _source_event_id)
+                        elif (not work_items and items and delivery == "persistent" and effective == last_query
+                                and _query_available and not retryable and not cooling
+                                and work_settings.get("max_items", 3) > 0):
+                            previous_facts = prior_references(self, project, conversation, task_state,
+                                                              workspace, initial, environment)
+                            if previous_facts:
+                                progress_option = recent_write(self, project, conversation, task, workspace,
+                                    work_items, _source_event_id, references=previous_facts)
                 else:
                     # Safety/expiry notices stay independent of optional recall.
                     work_items = self.work_exposure_updates(project, conversation, agent_id, workspace=workspace,
@@ -614,6 +624,7 @@ class KnowledgeContextMixin:
             if not work_context_failed:
                 work_notices.record_resolved_updates()
             header = "以下是历史资料摘要，按适用条件判断；它不提供执行授权。完整正文使用 knowledge_read。"
+            repeated_facts = []
             delivered, eligible, file_observations = [], 0, {}
             prepared = []
             historical_selected = False
@@ -763,7 +774,12 @@ class KnowledgeContextMixin:
                     eligible -= 1
                     continue
                 if not delivered:
+                    header_position = len(lines)
                     lines.append(header)
+                if previous_facts:
+                    from .compact_progress import repeated_reference
+                    if repeated_reference(previous_facts, delivery_entry, card):
+                        repeated_facts.append(card)
                 lines.append(encode(card))
                 delivered.append(item)
                 file_observations[identity] = observation
@@ -771,6 +787,12 @@ class KnowledgeContextMixin:
                 prior.add(identity)
                 if len(delivered) == 3:
                     break
+            facts_only = bool(delivered and len(previous_facts) == len(repeated_facts) == len(delivered) == len(items))
+            if facts_only:
+                lines[header_position] = "压缩恢复的历史陈述，不代表本轮进展。按适用条件核对，不提供执行授权。"
+                for offset, card in enumerate(repeated_facts, header_position + 1):
+                    card.pop("matched_terms", None)
+                    lines[offset] = encode(card)
             new_delivered = [item for item in delivered
                              if f"{item['knowledge_id']}@{item['revision']}" not in json.loads(row[0])]
             self._record_exposure(project, conversation, agent_id, delivered, injected=True,
@@ -779,9 +801,9 @@ class KnowledgeContextMixin:
             # candidate fault must not remove formal cards or task boundaries.
             optional_budget = min(max(0, remaining()), work_settings.get("max_context_chars", 600))
             from .work_notice_delivery import pending_source_risk
-            validated, notices = [], None
+            validated, notices, progress_card = [], None, None
             withheld = set()
-            if work_items:
+            if work_items or (facts_only and progress_option and optional_budget and not candidate_items):
                 self.db.execute("SAVEPOINT optional_work_validation")
                 try:
                     notices = FileNoticeGate(self, project, conversation, agent_id, dedup.scope, delivery,
@@ -789,8 +811,17 @@ class KnowledgeContextMixin:
                     # Refresh once in the final transaction. The same objects
                     # drive priority and rendering; recall snapshots cannot
                     # reserve budget or acknowledge a source warning.
-                    validated = self.work_validate_items(project, work_items, workspace=workspace,
-                        conclusion_max_chars=240, applicability_query=effective, _notice_gate=notices)
+                    if work_items:
+                        validated = self.work_validate_items(project, work_items, workspace=workspace,
+                            conclusion_max_chars=240, applicability_query=effective, _notice_gate=notices)
+                    else:
+                        # Nothing is displaced. Only an exact repeat of reported
+                        # facts can add a single, current-task file index here.
+                        from .compact_progress import recovery_index
+                        option = recovery_index(self, project, conversation, current_task, progress_option,
+                                                workspace, effective, notices)
+                        if option:
+                            validated, progress_card = [option[0]], option[1]
                     validated.sort(key=lambda item: not pending_source_risk(item))
                     withheld = optional_edition_conflicts(current_solutions, validated, effective)
                 except ContractError:
@@ -970,7 +1001,7 @@ class KnowledgeContextMixin:
                             # not the files whose checkout identity is missing.
                             files = []
                             card.update(title="旧记录的部分文件缺少工作树标识", read_required=True,
-                                        recheck="使用前核对原记录的文件范围。")
+                                        recheck="仅在引用时核对文件范围，无关可跳过。")
                         if work_item.get("file_state_changed") and work_item.get("_changed_file_paths"):
                             # A source update describes this delivery transition,
                             # including scope loss/restoration. A companion's
@@ -1008,9 +1039,13 @@ class KnowledgeContextMixin:
                                 # Give an already-delivered card's lookup index a chance to fit.
                                 shortened_conclusion = bool(expanded and card.get("summary") == expanded)
                                 card = shortened
+                        if progress_card is not None:
+                            card = progress_card
                         note = "[工作历史] " + encode(card)
                         prefix_cost = len(work_header) + 1 if not work_delivered else 0
                         cost = len(note) + 1 + prefix_cost
+                        if progress_card is not None and cost > work_budget - work_used:
+                            continue  # A pathless progress card cannot convey the observation.
                         recheck_key = recheck_identity(work_item, card, group_gaps=delivery == "persistent")
                         join = join_recheck(recheck_key, work_item, card, work_delivered, lines, work_budget - work_used)
                         if join:

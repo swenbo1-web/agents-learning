@@ -644,27 +644,66 @@ def _older_hook_gap(row, stored, unresolved, primary, task_id):
                     for path, version in unresolved.items()))
 
 
+def _passive_old_gap(item, row, focus_id):
+    """Only an older task's unconfirmed write may wait across a compaction."""
+    return (bool(row["task_id"]) and row["task_id"] != focus_id
+            and item.get("task_binding_known") is True and item.get("completion") == "complete"
+            and item.get("type") == "file_change" and item.get("state") == "unknown"
+            and item.get("validation_level") == "tool_observed"
+            and not any(item.get(key) for key in ("_source_risk_kind", "file_state_restored", "_unseen_file_paths",
+                    "pending_counterexample_count", "candidate_reference_risk", "published_knowledge_risk")))
+
+
 def _identity_reminder(item, row, stored, unresolved, scope, *, focus_id, focus_paths, query):
     """Remember a warning, never treat an unresolved path as a verified file.
 
-    Preserve the first warning for each source/checkout. After a task change,
-    a passive reminder waits until that file is relevant. A basename match
-    can re-arm a warning but cannot grant a checkout identity.
+    A receipt only acknowledges a displayed gap. Passive reminders from
+    other tasks wait until the file is relevant. A basename match can
+    re-arm a warning but cannot grant a checkout identity.
     """
     from .runtime import digest
-    task, session, epoch, primary = scope
-    facts = digest([session, primary, item["memory_id"], item["revision"], item["source_version"], unresolved])
-    prefix = "identity:" + facts + ":"
-    task_prefix = prefix + digest(task) + ":"
-    token = task_prefix + str(epoch)
-    item["_uncertainty_token"] = token
+    from .work_notice_delivery import identity_receipt
+    task, session, epoch, primary, host = scope
+    source = [item["memory_id"], item["revision"], item["source_version"], unresolved]
+    task_key = digest(task)
     prior = stored.get("uncertainty_token")
-    if prior == token:
-        return True
-    if not focus_id or not primary or not isinstance(prior, str) or prior.startswith(task_prefix):
-        return False  # A fresh context of the same task needs the warning again.
-    if not prior.startswith(prefix) and (item.get("_source_risk_kind")
-            or not _older_hook_gap(row, stored, unresolved, primary, focus_id)):
+    if not focus_id or not primary:
+        # Ephemeral, taskless and subagent deliveries retain v1.
+        prefix = "identity:" + digest([session, primary, *source]) + ":"
+        item["_uncertainty_token"] = prefix + task_key + ":" + str(epoch)
+        return prior == item["_uncertainty_token"]
+    facts = digest([host, session, *source])
+    item["_uncertainty_token"] = f"identity:v2:{facts}:{task_key}:{epoch}:{primary}"
+    receipt = identity_receipt(prior)
+    if receipt is None:
+        if not isinstance(prior, str) or prior.startswith("identity:v2:"):
+            return False
+        # A v1 receipt is specific to one observer, even after an upgrade.
+        prefix = "identity:" + digest([session, primary, *source]) + ":"
+        if prior.startswith(prefix):
+            if not re.fullmatch(r"[0-9a-f]{64}:[0-9]{1,19}", prior[len(prefix):]):
+                return False
+            if prior.startswith(prefix + task_key + ":"):
+                return prior == prefix + task_key + ":" + str(epoch)
+        elif not _older_hook_gap(row, stored, unresolved, primary, focus_id):
+            return False
+    else:
+        old_facts, old_task, old_epoch, views = receipt
+        if old_facts != facts:
+            return False
+        if old_task == task_key:
+            if old_epoch == str(epoch) and primary in views:
+                return True
+            if not unresolved or not _passive_old_gap(item, row, focus_id):
+                return False
+    if item.get("_source_risk_kind") or item.get("pending_counterexample_count"):
+        return False
+    # A new revision of this task changes the contract. Only genuinely
+    # older, unconfirmed writes can wait for focus across that boundary.
+    try:
+        if _shown_task_id(row) == focus_id and not _passive_old_gap(item, row, focus_id):
+            return False
+    except (ValueError, TypeError):
         return False
     names = {key.rsplit("/", 1)[-1].split(":")[-1].casefold() for key in focus_paths}
     return not any(path.rsplit("/", 1)[-1].casefold() in names or _file_named(path, query)
@@ -1645,6 +1684,9 @@ class WorkMemoryMixin:
                 prior = schedule["uncertainty_token"] if schedule else None
                 # A new display or explicit read supersedes a pathless summary reminder.
                 token = item.get("_uncertainty_token") or (None if str(prior).startswith("summary:") else prior)
+                if method == "hook" and delivery == "persistent" and not agent_id and item.get("_uncertainty_token"):
+                    from .work_notice_delivery import merge_identity_receipt
+                    token = merge_identity_receipt(prior, token, observer)
                 self.db.execute("INSERT INTO work_file_check_schedule(project,conversation,agent,memory_id,primary_checkout,file_states,uncertainty_token) "
                     "VALUES(?,?,?,?,?,?,?) ON CONFLICT(project,conversation,agent,memory_id) DO UPDATE SET "
                     "primary_checkout=excluded.primary_checkout,file_states=excluded.file_states,uncertainty_token=excluded.uncertainty_token",
@@ -1746,7 +1788,7 @@ class WorkMemoryMixin:
                                               (project, conversation)).fetchone()
                 context_epoch = context[0] if context else 0
             uncertainty_scope = [(_exposure_task_key(task) if focus_id else _task_key(task)),
-                                 self.session_epoch(), context_epoch, primary]
+                                 self.session_epoch(), context_epoch, primary, self.host_scope]
             for row in rows:
                 if projections[row["id"]][0]["state"] == "invalidated":
                     continue

@@ -1,4 +1,4 @@
-"""A single current-task file index may replace a repeated background index."""
+"""Bounded current-task recovery after repeated context compaction."""
 from __future__ import annotations
 
 import json
@@ -7,6 +7,42 @@ import sqlite3
 import time
 
 from .work_files import checkout_key
+
+
+def prior_references(runtime, project, conversation, task, workspace, previous, environment):
+    """Only complete reported facts from the preceding context can anchor a recovery."""
+    from .context_dedup import POLICY_VERSION, scope_key
+    if not workspace or previous["epoch"] < 1:
+        return {}
+    scope = scope_key(runtime, conversation, None, workspace, task, previous["epoch"], environment)
+    try:
+        injected = json.loads(previous["injected"])
+        if not isinstance(injected, list) or not 1 <= len(injected) <= 3:
+            return {}
+        rows = runtime.db.execute(
+            "SELECT item_id,revision,source_version,material_key,text_key,created FROM context_delivery_cache "
+            "WHERE project=? AND scope=? AND policy=? AND channel='formal' AND conversation=? AND agent='' "
+            "LIMIT 4", (project, scope, POLICY_VERSION, conversation)).fetchall()
+        # The cache may be trimmed independently. A surviving subset
+        # must not make a different selection look like the previous set.
+        if len(rows) != len(injected) or {f"{row[0]}@{row[1]}" for row in rows} != set(injected):
+            return {}
+        now = time.time()
+        if any(not row[4] or type(row[5]) not in (int, float) or not 0 < row[5] <= now for row in rows):
+            return {}
+        return {tuple(row[:5]): row[5] for row in rows}
+    except (sqlite3.Error, ValueError, TypeError):
+        return {}  # A missing optional cache cannot invalidate ordinary retrieval.
+
+
+def repeated_reference(previous, entry, card):
+    # The formal text key requires complete content, conditions and metadata.
+    # Equal IDs alone cannot establish unchanged evidence or displayed text.
+    return bool(previous and entry and entry.get("text_key") and not card.get("read_required")
+                and not card.get("source_caveat") and not card.get("problem_changed")
+                and card.get("source_health") == "valid"
+                and tuple(entry[k] for k in ("item_id", "revision", "source_version", "material_key", "text_key"))
+                in previous)
 
 
 def repeated_background(previous, item, body, task, epoch, *, first):
@@ -43,12 +79,17 @@ def _usable(item, owner):
             and files[0].get("version_changed") is False)
 
 
-def recent_write(runtime, project, conversation, task, workspace, items, excluded):
+def recent_write(runtime, project, conversation, task, workspace, items, excluded, *, references=None):
     """Bound the read by conversation *before* testing task and file eligibility."""
     from .runtime import digest
-    if len(items) < 2 or not workspace or any(i.get("reference_role") == "task_handoff" for i in items):
+    if not workspace or any(i.get("reference_role") == "task_handoff" for i in items):
         return None
-    times = [item.get("_previous_background_at") for item in items[:2]]
+    if len(items) >= 2:
+        times = [item.get("_previous_background_at") for item in items[:2]]
+    elif not items and references:
+        times = references.values()
+    else:
+        return None
     if not all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in times):
         return None
     owner = checkout_key(workspace)

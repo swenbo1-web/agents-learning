@@ -81,6 +81,140 @@ class WorkScheduleAuxiliaryTests(unittest.TestCase):
         return self.runtime._context(self.project, "reader", query=query, workspace=self.workspace,
                                      raw=raw, tool_only=True)
 
+    def legacy_gap(self, *, old_task=False):
+        if old_task:
+            task = self.runtime.task_update(self.project, "writer", "old unrelated work")
+            path = self.workspace / "item0-0.py"
+            path.write_text("original", encoding="utf-8")
+            payload = {"tool_name": "apply_patch", "tool_input": "*** Begin Patch\n*** Update File: " +
+                       path.name + "\n*** End Patch", "tool_response": {"output": "old operation"}}
+            with self.runtime.transaction():
+                event, _ = self.runtime._event(self.project, "writer", "PostToolUse", payload,
+                    task_id=task["id"], task_revision=task["revision"], outcome="unknown")
+                self.runtime._work_capture_event(self.project, event["id"], self.workspace, raw=payload)
+            source, = self.server.call("work_memory_search", {"file_path": str(path), "max_chars": 6000})["items"]
+            self.assertEqual(source["state"], "unknown")
+            memory = source["memory_id"]
+        else:
+            self.seed(1, files=1)
+            memory, (path,) = self.memories[0]
+        self.runtime.db.execute("UPDATE work_file_check_schedule SET file_states='{}',primary_checkout=NULL "
+                                "WHERE memory_id=?", (memory,))
+        return memory, path
+
+    def test_legacy_warning_remembers_each_checkout_without_claiming_file_identity(self):
+        memory, path = self.legacy_gap()
+        other = self.root / "checkout-b"
+        other.mkdir()
+        sql = "SELECT file_state FROM work_exposures WHERE memory_id=?"
+        baseline = self.runtime.db.execute(sql, (memory,)).fetchone()[0]
+        self.assertIn(memory, self.tool_context())
+        with patch.object(self, "workspace", other):
+            self.runtime.config["work_memory"]["max_context_chars"] = 128
+            self.assertNotIn(memory, self.tool_context())
+            self.runtime.config["work_memory"]["max_context_chars"] = 600
+            self.assertIn(memory, self.tool_context())
+        self.reopen()
+        for _ in range(3):
+            self.assertNotIn(memory, self.tool_context())
+            with patch.object(self, "workspace", other):
+                self.assertNotIn(memory, self.tool_context())
+        self.assertEqual(self.runtime.db.execute(sql, (memory,)).fetchone()[0], baseline)
+        primary, states = self.runtime.db.execute("SELECT primary_checkout,file_states FROM work_file_check_schedule "
+                                                  "WHERE memory_id=?", (memory,)).fetchone()
+        self.assertIsNone(primary)
+        self.assertEqual(list(json.loads(states)), ["legacy:" + path.name])
+        self.assertIn(memory, self.runtime._context(self.project, "reader", query="continue",
+                                                    workspace=self.workspace, compact=True))
+        self.assertNotIn(memory, self.tool_context())
+
+    def test_prior_task_unknown_write_waits_for_focus_after_first_identity_warning(self):
+        memory, path = self.legacy_gap(old_task=True)
+        self.assertIn(memory, self.tool_context())
+        other = self.root / "checkout-b"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            self.assertNotIn(memory, self.tool_context(query="continue"))
+            self.assertNotIn(memory, self.tool_context(query="test-" + path.name))
+            self.assertIn(memory, self.tool_context(query=path.name))
+            self.assertNotIn(memory, self.tool_context(query=path.name))
+        self.assertNotIn(memory, self.runtime._context(self.project, "reader", query="continue",
+                                                       workspace=self.workspace, compact=True))
+        self.assertIn(memory, self.tool_context(raw={"tool_name": "Read", "tool_input": {"file_path": str(path)}}))
+        self.assertNotIn(memory, self.tool_context())
+
+    def test_gap_views_expire_on_fingerprint_change_corruption_or_eviction(self):
+        from agent_learning.work_notice_delivery import MAX_FILE_VIEWS, identity_receipt
+        memory, path = self.legacy_gap()
+        db = self.runtime.db
+        sql = "SELECT uncertainty_token FROM work_file_check_schedule WHERE memory_id=?"
+        self.assertIn(memory, self.tool_context())
+        for index in range(MAX_FILE_VIEWS):
+            other = self.root / ("checkout-%s" % index)
+            other.mkdir()
+            with patch.object(self, "workspace", other):
+                self.assertIn(memory, self.tool_context())
+                self.assertNotIn(memory, self.tool_context())
+        token = db.execute(sql, (memory,)).fetchone()[0]
+        self.assertEqual(len(identity_receipt(token)[3]), MAX_FILE_VIEWS)
+        self.assertIn(memory, self.tool_context(), "the oldest checkout was evicted")
+        token = db.execute(sql, (memory,)).fetchone()[0]
+        for damaged in (token + ",", token + "," + "0" * 64, token[:-1], token + "\n"):
+            db.execute("UPDATE work_file_check_schedule SET uncertainty_token=? WHERE memory_id=?", (damaged, memory))
+            self.assertIn(memory, self.tool_context())
+            self.assertNotIn(memory, self.tool_context())
+        db.execute("UPDATE work_exposures SET file_state=? WHERE memory_id=?",
+                   (json.dumps({path.name: "a" * 64}), memory))
+        self.assertIn(memory, self.tool_context())
+        self.assertNotIn(memory, self.tool_context())
+
+    def test_single_checkout_v1_gap_is_valid_only_in_the_original_view(self):
+        from agent_learning.runtime import digest
+        from agent_learning.work_files import checkout_key
+        from agent_learning.work_memory import _exposure_task_key
+        memory, _ = self.legacy_gap()
+        db = self.runtime.db
+        rev, version, files = db.execute("SELECT revision,source_version,file_state FROM work_exposures "
+                                         "WHERE memory_id=?", (memory,)).fetchone()
+        facts = digest([self.runtime.session_epoch(), checkout_key(self.workspace), memory, rev, version,
+                        json.loads(files)])
+        task = digest(_exposure_task_key(self.runtime.task(self.project, "reader")))
+        token = f"identity:{facts}:{task}:0"
+        db.execute("UPDATE work_file_check_schedule SET uncertainty_token=? WHERE memory_id=?", (token, memory))
+        self.assertNotIn(memory, self.tool_context())
+        other = self.root / "other"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            self.assertIn(memory, self.tool_context())
+            self.assertNotIn(memory, self.tool_context())
+
+    def test_checkout_gap_dedup_never_covers_a_known_file_transition(self):
+        memory, paths = self.seed_partial_receipt()
+        other = self.root / "checkout-b"
+        other.mkdir()
+        self.assertIn(memory, self.tool_context())
+        with patch.object(self, "workspace", other):
+            self.assertIn(memory, self.tool_context())
+        self.assertNotIn(memory, self.tool_context())
+        with patch.object(self, "workspace", other):
+            self.assertNotIn(memory, self.tool_context())
+        paths[0].write_text("new contents after switching back", encoding="utf-8")
+        changed = self.tool_context()
+        self.assertIn(memory, changed)
+        self.assertIn(paths[0].name, changed)
+        self.assertIn('"file_version_changed":true', changed)
+        self.assertNotIn(memory, self.tool_context())
+
+    def test_current_task_contract_revision_rechecks_the_gap(self):
+        memory, _ = self.legacy_gap()
+        self.assertIn(memory, self.tool_context())
+        task = self.runtime.task(self.project, "reader")
+        revised = self.runtime.task_update(self.project, "reader", "updated review target", {"mode": "analysis"})
+        self.assertEqual(revised["id"], task["id"])
+        self.assertGreater(revised["revision"], task["revision"])
+        self.assertIn(memory, self.tool_context())
+        self.assertNotIn(memory, self.tool_context())
+
     def test_identity_gaps_share_wording_but_keep_independent_receipts_and_baselines(self):
         self.seed_partial_receipts(9)
         db = self.runtime.db

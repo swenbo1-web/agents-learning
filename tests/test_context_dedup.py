@@ -156,6 +156,148 @@ class ContextDedupTests(unittest.TestCase):
         restored = self.formal_cards(self.context(compact=True))
         self.assertEqual([card["knowledge_id"] for card in restored], [formal["knowledge_id"]])
 
+    def repeated_facts(self):
+        for label in ("draft baseline", "recorded import"):
+            content = "dedupfocus ledger ordering " + label
+            self.published(self.source(content, capture=False), content=content, title="dedupfocus " + label)
+        first = self.context(compact=True)
+        self.assertEqual(len(self.formal_cards(first)), 2)
+        self.assertEqual(self.work_cards(first), [])
+        return self.formal_cards(first)
+
+    def task_write(self, name="current.py"):
+        task = self.r.task(self.p, self.conversation)
+        (self.workspace / name).write_text("new file state", encoding="utf-8")
+        payload = {"tool_name": "apply_patch", "tool_input": {"patch": "*** Begin Patch\n*** Update File: " +
+                   name + "\n*** End Patch"}, "tool_response": {"output": "never quote private tool output"}}
+        with self.r.transaction():
+            event, _ = self.r._event(self.p, self.conversation, "PostToolUse", payload, task_id=task["id"],
+                                     task_revision=task["revision"], outcome="unknown")
+            return self.r._work_capture_event(self.p, event["id"], self.workspace, raw=payload)["memory_id"]
+
+    def test_repeated_source_facts_can_restore_a_recent_write_without_replaying_tool_text(self):
+        first = self.repeated_facts()
+        source = self.task_write()
+        text = self.context(compact=True)
+        self.assertIn("历史陈述", text)
+        self.assertNotIn("never quote", text)
+        self.assertLessEqual(len(text), self.r.config["injection_max_chars"])
+        self.assertEqual(self.formal_cards(text), [{k: v for k, v in c.items() if k != "matched_terms"} for c in first])
+        progress, = self.work_cards(text)
+        self.assertEqual(progress["memory_id"], source)
+        self.assertEqual(progress["files"], [{"path": "current.py"}])
+        self.assertNotIn("summary", progress)
+        self.assertEqual(progress["state"], "unknown")
+        self.assertIn("待核实", progress["title"])
+        self.assertEqual(self.work_cards(self.context(compact=True)), [])
+
+    def test_repeated_fact_recovery_cannot_ack_a_write_without_the_whole_path(self):
+        self.repeated_facts()
+        source = self.task_write("long_name_" + "p" * 65 + ".py")
+        self.r.config["work_memory"]["max_context_chars"] = 260
+        self.assertEqual(self.work_cards(self.context(compact=True)), [])
+        self.assertIsNone(self.r.db.execute("SELECT 1 FROM work_exposures WHERE project=? AND memory_id=?",
+                                           (self.p, source)).fetchone())
+
+    def test_repeated_fact_progress_needs_a_complete_automatic_receipt_for_every_fact(self):
+        first = self.repeated_facts()
+        self.task_write()
+        self.r.db.execute("UPDATE context_delivery_cache SET text_key='' WHERE item_id=?",
+                          (first[0]["knowledge_id"],))
+        text = self.context(compact=True)
+        self.assertNotIn("历史陈述", text)
+        self.assertEqual(self.work_cards(text), [])
+        self.assertEqual(len(self.formal_cards(text)), 2)
+        self.task_write("latest.py")
+        self.r.db.execute("DROP TABLE context_delivery_cache")
+        text = self.context(compact=True)
+        self.assertEqual(self.formal_cards(text), first)
+        self.assertEqual(self.work_cards(text), [])
+
+    def test_repeated_fact_progress_does_not_follow_a_topic_change_or_a_subset(self):
+        self.repeated_facts()
+        self.task_write("ordering.py")
+        changed = "dedupfocus ledger ordering compatibility import"
+        text = self.context(changed, compact=True)
+        self.assertTrue(self.formal_cards(text))
+        self.assertNotIn("历史陈述", text)
+        self.assertEqual(self.work_cards(text), [])
+        self.context("dedupfocus", compact=True)
+        self.task_write("next.py")
+        # Same explicit focus but one of the prior cards is no longer eligible.
+        search = self.r.search
+        def subset(*args, **kwargs):
+            result = search(*args, **kwargs)
+            return dict(result, items=result["items"][:1])
+        with patch.object(self.r, "search", side_effect=subset):
+            text = self.context(compact=True)
+        self.assertEqual(len(self.formal_cards(text)), 1)
+        self.assertEqual(self.work_cards(text), [])
+        self.assertNotIn("历史陈述", text)
+
+    def test_formal_recovery_cannot_add_progress_to_disabled_or_ephemeral_work_context(self):
+        first = self.repeated_facts()
+        self.task_write()
+        self.r.config["work_memory"]["automatic_context"] = False
+        text = self.context(compact=True)
+        self.assertEqual(self.formal_cards(text), first)
+        self.assertEqual(self.work_cards(text), [])
+        self.r.config["work_memory"]["automatic_context"] = True
+        self.task_write("latest.py")
+        text = self.context(compact=True, delivery="ephemeral")
+        self.assertEqual(self.formal_cards(text), first)
+        self.assertEqual(self.work_cards(text), [])
+
+    def test_repeated_fact_recovery_does_not_skip_an_unusable_newer_edit(self):
+        self.repeated_facts()
+        self.task_write("older.py")
+        self.task_write("missing.py")
+        (self.workspace / "missing.py").unlink()
+        text = self.context(compact=True)
+        self.assertIn("历史陈述", text)
+        self.assertEqual(self.work_cards(text), [])
+
+    def test_repeated_facts_native_compaction_only_records_the_visible_new_progress(self):
+        def hook(kind, **event):
+            result = self.r.handle_hook(dict(hook_event_name=kind, session_id=self.conversation,
+                                             cwd=str(self.workspace), **event))
+            self.assertNotIn("systemMessage", result)
+            return result.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+        self.repeated_facts()
+        args = dict(tool_name="apply_patch", tool_use_id="update-123",
+                    tool_input={"patch": "*** Begin Patch\n*** Update File: target.py\n*** End Patch"})
+        hook("PreToolUse", **args)
+        (self.workspace / "target.py").write_text("current contents", encoding="utf-8")
+        hook("PostToolUse", **args, tool_response="Success. Updated the following files:\nM target.py\n")
+        output = hook("SessionStart", source="compact")
+        progress, = self.work_cards(output)
+        self.assertEqual(progress["files"], [{"path": "target.py"}])
+        self.assertEqual(progress["state"], "unknown")
+        self.assertNotIn("Success.", output)
+        cards, chars = self.r.db.execute("SELECT cards,output_chars FROM context_output_observations "
+                                         "WHERE project=? AND conversation=? ORDER BY created DESC LIMIT 1",
+                                         (self.p, self.conversation)).fetchone()
+        self.assertEqual(chars, len(output))
+        self.assertEqual([entry["kind"] for entry in json.loads(cards)], ["formal", "formal", "work_index"])
+        self.assertEqual(self.work_cards(hook("SessionStart", source="compact")), [])
+
+    def test_repeated_fact_recovery_requires_same_task_and_checkout_and_unchanged_file(self):
+        self.repeated_facts()
+        self.task_write()
+        (self.workspace / "current.py").unlink()
+        self.assertEqual(self.work_cards(self.context(compact=True)), [])
+        self.task_write("previous.py")
+        self.r.task_update(self.p, self.conversation, "dedupfocus ledger ordering", new_task=True)
+        self.assertEqual(self.work_cards(self.context(compact=True)), [])
+        self.task_write("other.py")
+        other = self.root / "other"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            text = self.context(compact=True)
+            self.assertEqual(self.work_cards(text), [])
+            self.assertNotIn("历史陈述", text)
+
     def test_manual_search_preview_is_not_automatic_body_coverage(self):
         formal, _ = self.published()
         preview = Server(self.r, self.p, context_handle=self.handle, workspace=self.workspace).call(
@@ -333,6 +475,24 @@ class ContextDedupTests(unittest.TestCase):
         self.assertTrue(changed["file_state_changed"])
         self.assertEqual(changed["reference_role"], "source_update")
         self.assertNotIn("summary", changed)
+
+    def test_seen_legacy_file_gap_cannot_silence_a_later_revocation(self):
+        source = self.source(file=True)
+        mid = source["memory"]["memory_id"]
+        self.assertIn(mid, self.context())
+        formal, _ = self.published(source)
+        self.context()
+        self.r.db.execute("UPDATE work_file_check_schedule SET file_states='{}',primary_checkout=NULL "
+                          "WHERE memory_id=?", (mid,))
+        self.assertIn(mid, self.context(tool_only=True))
+        self.assertEqual(self.work_cards(self.context(tool_only=True)), [])
+        self.r.revoke(self.p, formal["knowledge_id"], expected_revision=formal["revision"])
+        text = self.context(tool_only=True)
+        notice, = self.work_cards(text)
+        self.assertTrue(notice["published_knowledge_risk"])
+        self.assertNotIn("可跳过", notice["recheck"])
+        self.assertNotIn(self.CONTENT, text)
+        self.assertEqual(self.work_cards(self.context(tool_only=True)), [])
 
     def test_revocation_after_selection_cannot_replay_the_same_work_claim(self):
         formal, source = self.published()

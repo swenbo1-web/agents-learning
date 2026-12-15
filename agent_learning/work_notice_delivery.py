@@ -12,6 +12,9 @@ from .context_storage import trim_owner_history
 
 DEFER_SECONDS = 30
 MAX_FILE_VIEWS = 4
+_IDENTITY_RECEIPT = re.compile(
+    r"identity:v2:([0-9a-f]{64}):([0-9a-f]{64}):([0-9]{1,19}):"
+    rf"([0-9a-f]{{64}}(?:,[0-9a-f]{{64}}){{0,{MAX_FILE_VIEWS - 1}}})")
 SOURCE_RISK_KINDS = frozenset({"capture_mismatch", "source_missing", "summary_source_changed",
                                "operation_conflict", "operation_denied",
                                "source_failed", "candidate_reference_risk", "published_knowledge_risk"})
@@ -20,6 +23,27 @@ SOURCE_RISK_KINDS = frozenset({"capture_mismatch", "source_missing", "summary_so
 def pending_source_risk(item):
     """Only a fresh, unacknowledged validity change reserves the risk lane."""
     return (item.get("_pending_source_risk") is True and item.get("_source_risk_kind") in SOURCE_RISK_KINDS)
+
+
+def identity_receipt(token):
+    """Parse only intact, bounded display receipts. They carry no file authority."""
+    match = _IDENTITY_RECEIPT.fullmatch(token) if isinstance(token, str) else None
+    if match:
+        facts, task, epoch, views = match.groups()
+        return facts, task, epoch, views.split(",")
+    return None
+
+
+def merge_identity_receipt(prior, token, observer):
+    """Add a view only at delivery, keeping the proposed notice key immutable."""
+    new = identity_receipt(token)
+    if not new or new[3] != [observer]:
+        return token
+    old = identity_receipt(prior)
+    if not old or old[:3] != new[:3]:
+        return token
+    views = [key for key in old[3] if key != observer] + [observer]
+    return token.rsplit(":", 1)[0] + ":" + ",".join(views[-MAX_FILE_VIEWS:])
 
 
 @lru_cache(maxsize=1)
@@ -341,7 +365,7 @@ def join_recheck(identity, item, card, delivered, lines, available):
                         related_memories=[{"memory_id": m["memory_id"], "revision": m["revision"]}
                                           for m in [*members[1:], item]])
         if not card.get("files"):
-            combined["recheck"] = "使用前分别核对各记录的文件范围。"
+            combined["recheck"] = "仅核对要引用的记录及其文件范围。"
         note = "[工作历史] " + encode(combined)
         # The contiguous work lines correspond one-to-one with delivered.
         extra = len(note) - len(lines[-offset])
