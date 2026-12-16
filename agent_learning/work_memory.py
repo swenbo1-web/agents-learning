@@ -2443,5 +2443,9 @@ class WorkMemoryMixin:
                         # Internal proposal only. The renderer must still fit
                         # the whole encoded card in its remaining shared pool.
                         current["_conclusion_preview"] = expanded
+                if (_notice_gate is not None and body.get("type") == "public_summary" and not row["agent"]
+                        and not body.get("assignment_id") and row["task_id"] and row["conversation"]):
+                    # Private renderer metadata. Never expose a conversation ID in a card.
+                    current["_report_origin"] = row["conversation"]
                 result.append(current)
         return result

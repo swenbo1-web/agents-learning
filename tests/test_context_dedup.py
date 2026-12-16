@@ -15,9 +15,11 @@ import unittest
 from unittest.mock import patch
 
 from agent_learning import candidate_references
+from agent_learning.context_observations import describe
 from agent_learning.mcp import Server
 from agent_learning.runtime import Runtime, encode, knowledge_fingerprint
 from agent_learning.work_files import normalize_file_target
+from agent_learning.work_notice_delivery import join_reports
 
 
 class ContextDedupTests(unittest.TestCase):
@@ -143,6 +145,69 @@ class ContextDedupTests(unittest.TestCase):
         self.conversation = self.r.host_conversation("reader")
         self.r.task_update(self.p, self.conversation, "dedupfocus ledger ordering", {"mode": "analysis"})
         self.handle = self.r.register_context(self.p, self.conversation)["context_handle"]
+
+    def test_cross_chat_reports_share_an_envelope_without_suppressing_distinct_results(self):
+        a = self.source("dedupfocus 命中标准偏严，主要瓶颈在自主定位。测试一通过。")
+        b = self.source("dedupfocus 主要瓶颈在自动定位，放宽命中标准帮助有限。测试二未通过。")
+        ids = {x["memory"]["memory_id"] for x in (a, b)}
+        text = self.context()
+        cards = self.work_cards(text)
+        self.assertEqual(len(cards), 1, cards)
+        card = cards[0]
+        self.assertEqual({card["memory_id"], card["related_memories"][0]["memory_id"]}, ids)
+        self.assertIn("测试一通过", text)
+        self.assertIn("测试二未通过", text)
+        self.assertNotIn("_report_origin", text)
+        self.assertNotIn(a["conversation"], text)
+        self.assertNotIn(b["conversation"], text)
+        self.assertEqual([entry["member_count"] for entry in describe(text)["cards"]], [2])
+        self.assertEqual((card["state"], card["validation_level"], card["read_required"]),
+                         ("reported", "reported", True))
+        shown = self.r.db.execute("SELECT memory_id FROM work_exposures WHERE project=? AND conversation=?",
+                                  (self.p, self.conversation)).fetchall()
+        self.assertEqual({row[0] for row in shown}, ids)
+        self.assertEqual(self.work_cards(self.context()), [])
+
+    def test_report_grouping_needs_two_visible_anchors_and_keeps_independent_evidence(self):
+        prefix = "[工作历史] "
+        first = {"memory_id": "one", "revision": 3, "_report_origin": "a", "type": "public_summary",
+                 "completion": "complete", "coverage": {"full_original_available": True}}
+        second = dict(first, memory_id="two", _report_origin="b")
+        left = {"memory_id": "one", "revision": 3, "title": "命中标准偏严，主要瓶颈在定位",
+                "state": "reported", "validation_level": "reported", "read_required": True}
+        right = dict(left, memory_id="two", title="主要瓶颈在定位，调整命中标准", summary="仍未解决")
+
+        def group(a=first, b=second, x=left, y=right):
+            lines = [prefix + encode(x)]
+            cost = len(prefix + encode(y)) + 1
+            value = join_reports(b, y, [a], lines, cost)
+            if value:
+                index, line, extra, members = value
+                self.assertEqual((index, members), (-1, [a, b]))
+                self.assertEqual(len(line), len(lines[0]) + extra)
+                self.assertLess(extra, cost)
+                self.assertEqual(json.loads(line[len(prefix):])["related_memories"],
+                                 [{k: y[k] for k in ("memory_id", "revision", "title", "summary")}])
+            return value
+
+        self.assertIsNotNone(group())
+        self.assertIsNotNone(group(x=dict(left, title="delivery pipeline rollback"),
+                                   y=dict(right, title="pipeline delivery failed")))
+        for title in ("本次任务已经完成验证", "上下文压缩", "project review completed", "单独主题"):
+            self.assertIsNone(group(x=dict(left, title=title + " A"), y=dict(right, title=title + " B")))
+        for change in ({"_report_origin": ""}, {"_report_origin": "a"}, {"revision": 4},
+                       {"coverage": {"truncated": True}}, {"coverage": "unknown"}, {"files_count": 1},
+                       {"completion": "partial"}, {"source_changed": True}, {"file_state_unverified": True},
+                       {"_source_risk_kind": "source_failed"}, {"pending_counterexample_count": 1},
+                       {"source_files_unverified": True}, {"file_projection_incomplete": True},
+                       {"candidate_reference_risk": True}, {"published_knowledge_risk": True},
+                       {"reference_role": "task_handoff"}, {"_notice_members": [first]}):
+            with self.subTest(change=change):
+                self.assertIsNone(group(b={**second, **change}))
+        self.assertIsNone(group(x=dict(left, state="failed")))
+        self.assertIsNone(group(y=dict(right, validation_level="tool_observed")))
+        self.assertIsNone(group(y=dict(right, task_binding_known=False)))
+        self.assertIsNone(group(y=dict(right, title="仅记录命中标准")))
 
     def test_persistent_formal_body_is_not_repeated_without_compaction(self):
         formal, _ = self.published()

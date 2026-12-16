@@ -16,6 +16,16 @@ from .continuation import is_continuation_query as _continuation_query
 _DISMISSED = "dismissed"
 
 
+def _parent_tool_receipt(raw, conversation):
+    """Only a named parent tool without an explicit binding can relay one."""
+    if (not isinstance(raw, dict) or raw.get("hook_event_name") != "PreToolUse"
+            or raw.get("session_id") != conversation or raw.get("agent_id") or raw.get("agent_type")
+            or not isinstance(raw.get("tool_input"), dict) or "context_handle" in raw["tool_input"]):
+        return False
+    return all(isinstance(raw.get(k), str) and raw[k].strip()
+               for k in ("turn_id", "tool_use_id", "tool_name"))
+
+
 class KnowledgeContextMixin:
     def _context_state(self, project, conversation, agent_id=None):
         if agent_id:
@@ -602,18 +612,41 @@ class KnowledgeContextMixin:
                     append_complete(f"[Agent Learning] task={task['id']} revision={task['revision']} write_version={task.get('write_version', 'unknown')} status={task['status']}; 当前要求优先，任务上报不签发权限。")
                 if self.config["enforce_task_policy"]:
                     append_complete("执行保护：" + self.execution_status(project, conversation)["reason"])
-            if not agent_id and (not task or task["status"] != "active"):
+            # After a mid-turn reload Codex may deliver only tool events.
+            # Repeat an existing binding only on a trusted root Hook. Never
+            # infer a chat from the workspace, create a prompt or resume work.
+            native_pre = (self.host == "codex" and tool_only and not agent_id and not context_handle
+                          and _parent_tool_receipt(raw, conversation))
+            unbound_lookup = native_pre and raw["tool_name"] == "mcp__agent_learning__session_context"
+            inactive = not task or task["status"] != "active"
+            if not agent_id and (inactive or unbound_lookup):
                 # A prompt cannot establish a task contract. Give conditional
                 # advice once per actual boundary, never reassign old evidence.
                 notice_key = digest([self.host, self.host_instance, epoch, work_context_epoch,
                     self._task_key(task)[:2], task["status"] if task else None,
                     task.get("execution_epoch") if task else None])
-                if row.get("task_notice_key") != notice_key:
-                    notice = ("[Agent Learning] 尚无活动任务。真正开工前先用 session_context 核对，再 task_update 登记或显式恢复，"
-                              "早于写入、执行、委派；普通问答无需建任务。登记前事件不自动归入新阶段。")
-                    if len(notice) <= remaining():
+                # A prior registration reminder must not suppress a later
+                # explicit rebind. A relay covers both, avoiding alternating
+                # reminders as calls switch between MCP and ordinary tools.
+                seen = row.get("task_notice_key")
+                relay_key = "relay:" + notice_key
+                if seen != relay_key and (seen != notice_key or unbound_lookup):
+                    handle = (self.registered_context_handle(project, conversation, expected_epoch=epoch)
+                              if native_pre else None)
+                    notice = ""
+                    if handle:
+                        prompt = "尚无活动任务。开工前" if inactive else "若未绑定，"
+                        notice = (f"[Agent Learning] context_handle={handle}; host_epoch={epoch}\n"
+                                  f"{prompt}用此句柄调用 session_context，核对任务 ID 与写入版本。")
+                    elif native_pre:
+                        notice = "[Agent Learning] 暂无当前对话绑定。等下一轮用户输入后再登记任务，勿重试写入。"
+                    elif inactive:
+                        notice = ("[Agent Learning] 尚无活动任务。真正开工前先用 session_context 核对，再 task_update 登记或显式恢复，"
+                                  "早于写入、执行、委派；普通问答无需建任务。登记前事件不自动归入新阶段。")
+                    if notice and len(notice) <= remaining():
                         lines.append(notice)
-                        self.db.execute(f"UPDATE {table} SET task_notice_key=? WHERE {where}", (notice_key, *key))
+                        self.db.execute(f"UPDATE {table} SET task_notice_key=? WHERE {where}",
+                                        (relay_key if native_pre else notice_key, *key))
             if compact:
                 self.db.execute(f"UPDATE {table} SET epoch=epoch+1,injected='[]' WHERE {where}", key)
             row = self.db.execute(f"SELECT injected FROM {table} WHERE {where}", key).fetchone()
@@ -900,7 +933,7 @@ class KnowledgeContextMixin:
                     conclusion_used = False
                     from .antigravity_work_context import observed_tool_failure
                     from .work_memory import _work_file_risk
-                    from .work_notice_delivery import (file_notice, join_recheck, recheck_identity,
+                    from .work_notice_delivery import (file_notice, join_recheck, join_reports, recheck_identity,
                                                        protocol_only_file_summary, visible_exposures,
                                                        file_state_key, visible_file_keys)
                     for work_item in notices.pending_groups(validated):
@@ -1140,6 +1173,10 @@ class KnowledgeContextMixin:
                             continue
                         if not work_delivered:
                             lines.append(work_header)
+                        elif not join and not (source_risk or changed_work or file_recheck or handoff):
+                            join = join_reports(work_item, card, work_delivered, lines, cost)
+                            if join:
+                                position, note, cost, members = join
                         # Preserve pending observations for paths omitted by
                         # the shared budget, including secondary merged IDs.
                         if join:

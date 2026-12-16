@@ -1000,6 +1000,10 @@ These restrictions apply to this service's entry points. Arbitrary Shell access 
 
 ### Session identity and context restoration
 
+After a mid-turn Codex reload, an identified parent `PreToolUse` can relay an existing handle once per task boundary if the task is inactive or the parent calls `session_context` without a handle. The project, conversation and current account epoch must match. Check the task and write version before writing. If there is no valid binding, wait for the next user prompt. Recovery cannot resume a task or give a child the parent's handle.
+
+Two related work reports from different conversations retrieved together may share one index card when both are reported statements with no risk warnings. Each keeps its visible title, conclusion, ID, revision and separate exposure receipt. Grouping does not imply agreement or raise the evidence level.
+
 The connection binding below applies to Codex. Antigravity requests must explicitly carry the current handle on every stateful call, as described above.
 
 `SessionStart` and `UserPromptSubmit` inject `context_handle=...`. The worker Agent initially calls `session_context(context_handle=...)` or passes the handle to `task_update` or `case_feedback`. The current MCP connection then remains bound to that handle, and `conversation_id` may be omitted. Other conversations or handles are rejected. Identity and business updates are rechecked in the same transaction; a failed update cannot leave an incorrect project binding.
@@ -1566,6 +1570,8 @@ A new user message invalidates the old execution turn. Exact matches of “继�
 Trusted approval also freezes actual path roots in rules, the task and existing assignment scopes. Checks intersect these roots so later directory link redirection cannot expand permission. A child task with the same approved scope inherits its parent's frozen roots. Other child scopes lacking a frozen basis, and old policies, require approval again. User rules and task fields cannot issue the internal frozen ledger.
 
 ## Optional administrator executor
+
+**If a Codex update removes a pinned launcher**, check the project, model and enabled state with `admin-status`. To remove the pin for this project, use the installed `--home`, `--workspace` and `--host codex` with `admin-configure --enabled on --codex-host`. This enables reviews and restores the standard `codex` command while keeping the model mode and budgets. Use `--enabled off` to keep reviews disabled. Configuration starts no model call. Normal scheduling can consume quota once enabled. Custom commands are never replaced automatically.
 
 **Codex ChatGPT HTTP preset (1.1.6):** If you are signed in with ChatGPT but the isolated reviewer's default connection times out, explicitly run `admin-configure --enabled on --codex-http` for the selected project, using the installed `--home`, `--workspace` and `--host codex`. This changes only that project's reviewer command and starts no model. Model policy, budgets, disabled tools and unknown-call protection remain in force. The preset uses a fixed first-party OpenAI HTTP endpoint and CLI-managed authentication; it copies no tokens or unrelated host settings. It is not intended for custom gateways or API-key routes and cannot resolve every timeout. To restore the default command, use the existing `--command-file` option with `["codex"]`.
 

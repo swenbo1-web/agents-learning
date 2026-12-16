@@ -66,6 +66,82 @@ class TaskRegistrationTests(unittest.TestCase):
                 self.assertNotIn(NOTICE, self.context(r, p, c, None, tool_only=True))
                 self.assertEqual(r.db.execute("SELECT COUNT(*) FROM task_snapshots").fetchone()[0], 0)
 
+    def test_unbound_lookup_recovers_only_an_existing_current_parent_handle(self):
+        for host in ("codex", "dsh", "antigravity"):
+            r, p, c, handle = self.runtime(host)
+            r.task_update(p, c, "Review active scope")
+            raw = {"hook_event_name": "PreToolUse", "session_id": c, "tool_use_id": "read-1",
+                   "turn_id": "turn", "tool_name": "mcp__agent_learning__session_context", "tool_input": {}}
+            def emit(**overrides):
+                return self.context(r, p, c, None, tool_only=True, raw={**raw, **overrides})
+            for change in ({"turn_id": ""}, {"tool_use_id": ""}, {"tool_input": None},
+                           {"session_id": "other"}, {"agent_id": "child"},
+                           {"agent_type": "worker"}, {"tool_input": {"context_handle": handle}},
+                           {"tool_name": "Bash"}, {"hook_event_name": "PostToolUse"}):
+                self.assertNotIn(handle, emit(**change))
+            self.assertEqual(handle in emit(), host == "codex")
+            self.assertNotIn(handle, emit(tool_use_id="read-2"))
+            r.scope_account_changed("changed")
+            self.assertNotIn(handle, emit(tool_use_id="read-3"))
+            self.assertIsNone(r.registered_context_handle(p, c))
+
+    def test_recovery_defers_to_critical_notice_without_recording_partial_binding(self):
+        r, p, c, handle = self.runtime()
+        r.config["injection_max_chars"] = 128
+        raw = {"hook_event_name": "PreToolUse", "session_id": c, "tool_use_id": "one",
+               "turn_id": "new", "tool_name": "Bash", "tool_input": {}}
+        with patch.object(r, "_notifications", return_value=["risk" * 25]):
+            self.assertEqual(self.context(r, p, c, None, tool_only=True, raw=raw), "risk" * 25)
+        recovered = self.context(r, p, c, None, tool_only=True, raw=raw)
+        self.assertIn(handle, recovered)
+        self.assertLessEqual(len(recovered), 128)
+        self.assertNotIn(handle, self.context(r, p, c, None, tool_only=True, raw=raw))
+
+    def test_missing_binding_does_not_retry_or_create_a_handle(self):
+        r, p, c, old = self.runtime()
+        r.scope_account_changed("new-account")
+        raw = {"hook_event_name": "PreToolUse", "session_id": c, "tool_use_id": "one",
+               "turn_id": "new", "tool_name": "Bash", "tool_input": {}}
+        text = self.context(r, p, c, None, tool_only=True, raw=raw)
+        self.assertIn("等下一轮用户输入", text)
+        self.assertNotIn("task_update", text)
+        self.assertNotIn(old, text)
+        self.assertIsNone(r.registered_context_handle(p, c))
+        self.assertNotIn("等下一轮用户输入", self.context(r, p, c, None, tool_only=True, raw=raw))
+        new = r.register_context(p, c)["context_handle"]
+        self.assertNotEqual(old, new)
+        self.assertIn(new, self.context(r, p, c, new))
+        self.assertIsNone(r.task(p, c))
+
+    def test_old_inactive_reminder_does_not_consume_explicit_reconnect(self):
+        r, p, c, handle = self.runtime()
+        raw = {"hook_event_name": "PreToolUse", "session_id": c, "tool_use_id": "one",
+               "turn_id": "other-turn", "tool_name": "Bash", "tool_input": {}}
+
+        def emit(**kwargs):
+            return self.context(r, p, c, None, tool_only=True, raw={**raw, **kwargs})
+
+        self.assertIn(NOTICE, self.context(r, p, c, handle))
+        self.assertNotIn(handle, emit())
+        raw["tool_name"] = "mcp__agent_learning__session_context"
+        self.assertNotIn(handle, emit(tool_input={"context_handle": "wrong"}))
+        self.assertIn(handle, emit(tool_use_id="two"))
+        self.assertNotIn(handle, emit(tool_use_id="three"))
+        self.assertNotIn(NOTICE, self.context(r, p, c, handle))
+        self.assertNotIn(handle, emit(tool_use_id="four"))
+
+    def test_incomplete_or_explicitly_bound_first_tool_cannot_relay_parent(self):
+        r, p, _, _ = self.runtime()
+        changes = ({"tool_name": ""}, {"tool_input": {"context_handle": "other"}},
+                   {"tool_use_id": None}, {"tool_input": []}, {"agent_type": "worker"})
+        for index, change in enumerate(changes):
+            with self.subTest(change=change):
+                c = r.host_conversation(f"reader-{index}")
+                handle = r.register_context(p, c)["context_handle"]
+                raw = {"hook_event_name": "PreToolUse", "session_id": c, "tool_use_id": "one",
+                       "turn_id": "new", "tool_name": "Bash", "tool_input": {}, **change}
+                self.assertNotIn(handle, self.context(r, p, c, None, tool_only=True, raw=raw))
+
     def test_active_task_no_advice_then_one_notice_per_inactive_boundary(self):
         r, p, c, h = self.runtime()
         first = r.task_update(p, c, "Inspect the approved files")

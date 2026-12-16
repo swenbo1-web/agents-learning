@@ -58,12 +58,41 @@ class CodexHttpReviewTests(unittest.TestCase):
         self.assertEqual(resolved["executable_source"], "host_cli")
         self.assertEqual(resolved["args"], [str(native), *codex_http_command()[1:]])
 
-    def cli(self, host="codex"):
+    def cli(self, host="codex", flag="--codex-http", enabled="on", extra=()):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = main(["--home", str(self.root / "home"), "--workspace", str(self.root),
-                         "--host", host, "admin-configure", "--enabled", "on", "--codex-http"])
+                         "--host", host, "admin-configure", "--enabled", enabled, flag, *extra])
         return code, json.loads(output.getvalue() or errors.getvalue())
+
+    def test_host_command_replaces_only_explicit_project_pin_without_a_review(self):
+        with closing(Runtime(self.root / "home", config={})) as runtime:
+            project = runtime.project(self.root)
+            runtime.admin_configure(project, True, "host", "fixed", "test-model",
+                                    [str(self.root / "old" / "codex.exe")])
+        self.assertEqual(self.cli(flag="--codex-host")[0], 0)
+        self.assertEqual(self.cli("dsh", flag="--codex-host")[0], 1)
+        with closing(Runtime(self.root / "home", config={})) as runtime:
+            policy = runtime.admin_policy(project)
+            self.assertEqual(policy["command"], ["codex"])
+            self.assertEqual((policy["model_mode"], policy["model"]), ("fixed", "test-model"))
+            self.assertEqual(runtime.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
+
+    def test_host_repair_preserves_legacy_model_and_pause_and_rejects_stale_changes(self):
+        config = self.root / "legacy.json"
+        config.write_text(json.dumps({"admin": {"provider": "codex", "model_mode": "fixed",
+                                                "model": "legacy-model", "enabled": False}}), encoding="utf-8")
+        with patch.dict(os.environ, {"ALP_CONFIG": str(config)}):
+            code, policy = self.cli(flag="--codex-host", enabled="off")
+            self.assertEqual(code, 0, policy)
+            self.assertFalse(policy["enabled"])
+            self.assertEqual((policy["provider"], policy["model_mode"], policy["model"]),
+                             ("codex", "fixed", "legacy-model"))
+            self.assertEqual(self.cli(flag="--codex-host", extra=("--expected-policy-version", "0"))[0], 1)
+            code, unchanged = self.cli(flag="--codex-host", enabled="off")
+            self.assertEqual(code, 0, unchanged)
+            self.assertFalse(unchanged["changed"])
+            self.assertEqual(unchanged["policy_version"], policy["policy_version"])
 
     def test_cli_applies_only_to_selected_project_without_starting_review(self):
         code, _ = self.cli()

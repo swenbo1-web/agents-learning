@@ -999,6 +999,10 @@ MCP 不暴露发布或撤销工具。角色由启动入口指定，工具参数�
 
 ### 会话身份与压缩恢复
 
+Codex 在任务中途重载连接时，如果缺少活动任务，或者主对话调用 `session_context` 时未带句柄，插件可在具备会话、回合和工具调用标识的 `PreToolUse` 中补发一次同项目、同会话、当前账号周期的已有句柄。拿到句柄后先核对任务和写入版本。没有可用绑定时，等待下一轮用户输入，不会自动恢复旧任务或替子 Agent 绑定父任务。
+
+同一轮召回的两条跨对话工作说明，如果都只有来源陈述、主题相近且没有风险提示，可共用一张索引卡。每条记录保留原有可见标题、结论、ID 和版本，分别登记展示。合并展示不提升证据等级，也不表示两条结论相同。
+
 以下是 Codex 的会话接线；Antigravity 每次有状态请求使用当前 Hook 的显式句柄，详见[宿主差异](#宿主差异与证据边界)。`SessionStart` 和 `UserPromptSubmit` 注入 `context_handle=...`。普通 Agent 首次调用 `session_context(context_handle=...)`，或直接在 `task_update`／`case_feedback` 传这个句柄；之后当前 MCP 连接固定绑定该句柄，`conversation_id` 可省略。传入其他会话或句柄会被拒绝。写入身份和业务更新在同一事务内复核，失败不会留下错误项目绑定。
 
 压缩后用 `session_context` 恢复任务、revision、write_version、状态和执行准备情况，无需重新总结历史。没有可信句柄时只能查询项目知识和项目状态，不能猜最近会话或登记任意会话。受信本地操作者可使用 `session-bind --conversation ID` 登记明确身份，再用 `serve --context-handle HANDLE` 启动绑定服务。手动 CLI 的 `task`／`feedback` 仍是显式本地操作入口。
@@ -1491,6 +1495,8 @@ python scripts/learning.py --workspace "D:\Projects\my-project" execution-approv
 受信审批同时冻结规则、task 和已有 assignment 范围中的实际路径根；检查时按这些根取交集，目录链接后续重定向不能扩大权限。审批后同范围子任务继承父冻结根，缺少冻结依据的其他子范围和旧策略须重新审批。内部冻结台账不能通过用户规则或任务字段签发。
 
 ## 可选管理员执行器
+
+**Codex 更新后找不到旧启动器时**，先用 `admin-status` 核对项目、模型与开关。确认要解除本项目的旧路径固定后，沿用安装时的 `--home`、`--workspace` 和 `--host codex`，执行 `admin-configure --enabled on --codex-host`。它会启用审核并改用标准 `codex` 命令，保留原模型模式和预算。若原来关闭，请用 `--enabled off` 保持关闭。配置命令本身不会调用模型，开启后的正常调度会消耗额度。插件不会自动替换自定义命令。
 
 **Codex 的 ChatGPT HTTP 审核预设（1.1.6）：** 若已使用 ChatGPT 登录，但隔离审核器的默认连接超时，可在当前项目显式执行 `admin-configure --enabled on --codex-http`，沿用安装时的 `--home`、`--workspace` 和 `--host codex`。此操作仅更换本项目的审核启动命令，不立即调用模型，保留模型模式、项目预算、工具禁用和未知调用保护。它使用固定的 OpenAI 第一方 HTTP 端点及 CLI 自己的登录状态，不复制令牌、不导入其他宿主设置；不适用于自定义网关或 API Key 路由，也不保证解决所有超时。恢复默认命令可通过原有 `--command-file` 指定 `["codex"]`。
 

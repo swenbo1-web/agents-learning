@@ -1,4 +1,4 @@
-"""Bounded file-warning coalescing; source risks never enter this cache."""
+"""Bounded work notices and report grouping. Never cache source risks."""
 from __future__ import annotations
 
 import json
@@ -367,6 +367,67 @@ def recheck_identity(item, card, *, group_gaps=False):
         return None
     return ({k: v for k, v in card.items() if k not in {"memory_id", "revision"}}, states, files,
             changed, unverified, modified)
+
+
+_REPORT_BOILERPLATE = re.compile(
+    r"已经完成|本次任务|本轮任务|本次修改|当前项目|完成验证|已经确认|完成复核|公开工作说明"
+    r"|\b(?:project|completed|verified|current|changes|review|report|tests|passed|failed|summary)\b")
+
+
+def _report_topic(item, card):
+    """First positions of bounded anchors in a visible, low-risk report."""
+    coverage = item.get("coverage") or {}
+    if (not isinstance(coverage, dict) or not item.get("_report_origin") or item.get("type") != "public_summary"
+            or item.get("completion") != "complete" or coverage.get("truncated")
+            or coverage.get("full_original_available") is not True
+            or item.get("files") or item.get("files_count") or item.get("file_state") or item.get("reference_status")
+            or item.get("_source_risk_kind") or item.get("_pending_source_risk") or item.get("pending_counterexample_count")
+            or item.get("source_files_unverified") or item.get("file_projection_incomplete")
+            or item.get("candidate_reference_risk") or item.get("published_knowledge_risk")
+            or item.get("source_changed") or item.get("file_state_changed") or item.get("file_state_unverified")
+            or item.get("reference_role") or item.get("_notice_members")
+            or card.get("memory_id") != item["memory_id"] or card.get("revision") != item["revision"]
+            or card.get("validation_level") != "reported" or card.get("state") != "reported"
+            or not card.get("read_required") or set(card) - {
+                "memory_id", "revision", "title", "summary", "state", "validation_level", "read_required"}):
+        return {}
+    text = _REPORT_BOILERPLATE.sub(" ", card["title"][:96].casefold())
+    positions = {}
+    for match in re.finditer(r"[a-z][a-z0-9_-]{4,}|(?=([\u4e00-\u9fff]{4}))", text):
+        positions.setdefault(match[1] or match[0], match.start())
+    return positions
+
+
+def join_reports(item, card, delivered, lines, cost):
+    """Share the envelope only. Preserve each distinct visible title and conclusion."""
+    prefix = "[工作历史] "
+    if not delivered or not item.get("_report_origin") or not lines or not lines[-1].startswith(prefix):
+        return None
+    previous = delivered[-1]
+    if (not previous.get("_report_origin") or previous["_report_origin"] == item["_report_origin"]
+            or previous.get("_notice_members") or previous["memory_id"] == item["memory_id"]):
+        return None
+    topic = _report_topic(item, card)
+    if len(topic) < 2:
+        return None
+    from .runtime import encode
+    first = json.loads(lines[-1][len(prefix):])
+    prior = _report_topic(previous, first)
+    shared = topic.keys() & prior.keys()
+    # Two phrases may use the same letters or switch order. A single overlapping
+    # match must not count twice, in either title.
+    if not any(topic[a] + len(a) <= topic[b] and
+               (prior[a] + len(a) <= prior[b] or prior[b] + len(b) <= prior[a])
+               for a in shared for b in shared):
+        return None
+    other = {key: card[key] for key in ("memory_id", "revision", "title")}
+    if card.get("summary"):
+        other["summary"] = card["summary"]
+    combined = prefix + encode(dict(first, related_memories=[other]))
+    extra = len(combined) - len(lines[-1])
+    if 0 < extra < cost:
+        return -1, combined, extra, [previous, item]
+    return None
 
 
 def join_recheck(identity, item, card, delivered, lines, available):

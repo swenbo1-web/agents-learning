@@ -22,6 +22,25 @@ class DispatchedDeliveryTests(unittest.TestCase):
         self.assertEqual(self._receipts()[first["id"]]["state"], "sealed")
         self.handle = self.r.register_context(self.p, self.conversation)["context_handle"]
 
+    def test_mid_turn_reload_recovers_existing_parent_once_before_dispatch(self):
+        self._start()
+        from agent_learning.mcp import Server
+        self.server = Server(self.r, self.p, workspace=self.workspace)
+        task = self.r.task(self.p, self.conversation)
+        def tool(key, **overrides):
+            return self._hook("PreToolUse", tool_name="Bash", tool_use_id=key, turn_id="20",
+                              tool_input={}, **overrides)
+        self.assertNotIn(self.handle, str(tool("child", agent_id="worker")))
+        self.assertEqual(self._handle(tool("first")), self.handle)
+        self.assertNotIn(self.handle, str(tool("second")))
+        self.assertEqual(task, self.r.task(self.p, self.conversation))
+        self.assertTrue(self.server.call("session_context", {"context_handle": self.handle})["context_bound"])
+        delivered = self._dispatch(20)
+        self.send("stop", turn=20, text="Bounded evidence after a mid-turn reconnect")
+        self.assertEqual(self._receipts()[delivered["id"]]["state"], "queued")
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM events WHERE type='UserPromptSubmit'").fetchone()[0], 1)
+        self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM admin_calls").fetchone()[0], 0)
+
     def _dispatch(self, turn=20, *, pre=True, post=True, pre_input=None, **override):
         goal = f"Complete convention for a dispatched task {turn}"
         active = self._task(self.handle, goal, new_task=True)
