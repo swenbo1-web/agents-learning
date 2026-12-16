@@ -382,6 +382,10 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             install_knowledge_health(self)
             from .storage_counters import install_storage_counters
             install_storage_counters(self)
+            # Create the extension before signing the schema cookie. Otherwise
+            # the first task update forces the next Hook through bootstrap.
+            from .task_control import ensure_task_results
+            ensure_task_results(self.db)
             self.db.execute("""CREATE TABLE IF NOT EXISTS event_invalidations(
                 project TEXT NOT NULL,event_id TEXT NOT NULL,original_outcome TEXT NOT NULL,
                 reason TEXT NOT NULL,invalidated_at REAL NOT NULL,root_event_id TEXT NOT NULL,
@@ -1270,11 +1274,16 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
     def handle_hook(self, raw, *, context_delivery=True, expected_epoch=None, _phase_guard=None,
                     _adapter_event_key=None, _adapter_conflict=False, _context_outcome=None,
                     _project_binding=None):
-        with hook_writes(self, raw.get("hook_event_name")):
-            return self._handle_hook(raw, context_delivery=context_delivery, expected_epoch=expected_epoch,
-                                     _phase_guard=_phase_guard, _adapter_event_key=_adapter_event_key,
-                                     _adapter_conflict=_adapter_conflict, _context_outcome=_context_outcome,
-                                     _project_binding=_project_binding)
+        from .codex_receipts import ReceiptStaged
+        try:
+            with hook_writes(self, raw.get("hook_event_name")):
+                return self._handle_hook(raw, context_delivery=context_delivery, expected_epoch=expected_epoch,
+                                         _phase_guard=_phase_guard, _adapter_event_key=_adapter_event_key,
+                                         _adapter_conflict=_adapter_conflict, _context_outcome=_context_outcome,
+                                         _project_binding=_project_binding)
+        except ReceiptStaged:
+            return {"systemMessage": f"Agent Learning [receipt_staged] ({raw['hook_event_name']}/database_busy) "
+                    "数据库忙，仅暂存回执元数据。后续同一会话会核对补录，不会重跑工具。"}
 
     def _handle_hook(self, raw, *, context_delivery, expected_epoch, _phase_guard,
                      _adapter_event_key, _adapter_conflict, _context_outcome, _project_binding):
@@ -1341,7 +1350,11 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         native_boundary = self.host == "codex" and not agent_id and kind in {"SessionStart", "UserPromptSubmit"}
         native_tool = self.host == "codex" and kind in {"PreToolUse", "PostToolUse"}
         native_start = native_boundary and kind == "SessionStart"
-        with self.transaction(event_write=True):
+        if native_tool and self.owns_conversation(conversation):
+            from .work_file_diagnostics import probe_tool_files
+            probe_tool_files(self, project, raw["cwd"], raw, tool_capture)
+        from .codex_receipts import event_transaction
+        with event_transaction(self, project, raw, _project_binding, operation, tool_capture):
             epoch = self.assert_session_epoch(expected_epoch)
             startup_epoch = self.host_epoch() if native_start else None
             if _phase_guard:
@@ -1871,7 +1884,8 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             original = self.db.execute("SELECT * FROM events WHERE project=? AND id=?",
                                        (project, event_id)).fetchone()
             if original:
-                observe_event(self, project, original, workspace, raw=raw)
+                observe_event(self, project, original, workspace, raw=raw,
+                              probe=_tool_capture.file_probe if _tool_capture else None)
         except (OSError, ValueError, TypeError, sqlite3.Error, ContractError):
             self.db.execute("ROLLBACK TO work_file_diagnostics")
             self._metric(project, "work_file_diagnostics_failed")

@@ -459,7 +459,7 @@ const WORKER_TOOL_SPECS = [
   },
   {
     "name": "session_context",
-    "description": "Inspect the current verified binding before task writes. Returns context_bound/rebind_required, host_epoch, task (id/revision/write_version/status), and any assignment. Without a handle/bound connection it returns only project state, not another chat. A child sees its assignment and cannot overwrite the parent task. If reconnect_required is returned, reload the host connection for a new Hook-issued handle; never borrow one.",
+    "description": "Inspect the current binding before task writes. Returns context_bound/rebind_required, host_epoch, task (id/revision/write_version/status), and any assignment. An unbound call returns project state only. On rebind_required use this chat's current Hook handle, or wait for the next user prompt if unavailable. On reconnect_required reload the host connection. A child sees its assignment and cannot overwrite the parent task.",
     "parameters": {
       "type": "object",
       "properties": {

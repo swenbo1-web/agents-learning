@@ -89,6 +89,7 @@ def _page_summary(reports):
         ("work", ("total", "checked", "with_findings")),
         ("context", ("outputs", "persistent_exact_repeats", "repeat_chars", "malformed")),
         ("tool_receipts", ("checked",)),
+        ("task_continuity", ("quiet_active",)),
         ("events", ("rows", "payload_bytes", "tool_payload_bytes")),
     ):
         totals[section] = {key: sum(r[section][key] for r in ready) if ready and
@@ -126,12 +127,18 @@ def inspect_quality(home, workspace=None, *, all_projects=False, after=None, dee
         else:
             ids = [workspace_project(view, workspace)]
         now, deadline = time.time(), time.monotonic() + _PAGE_SECONDS
+        from .codex_receipts import journal_counts
+        from .runtime import digest
+        pending = journal_counts(view.home)
         reports = []
         for project in ids[:_PAGE]:
             start = time.monotonic()
             if reports and start >= deadline:
                 break
-            reports.append(_project(db, project, now, min(start + _PROJECT_SECONDS, deadline), deep_work, examples))
+            report = _project(db, project, now, min(start + _PROJECT_SECONDS, deadline), deep_work, examples)
+            if "codex_writer" in report:
+                report["codex_writer"]["journal_rows"] = pending[digest(project)] if pending is not None else None
+            reports.append(report)
         more = len(ids) > len(reports)
         partial = any(item["status"] != "ok" or item["events"]["status"] != "ok" for item in reports)
         return {"status": "partial" if partial else "ok", "as_of": now, "read_only": True,

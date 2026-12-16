@@ -36,6 +36,7 @@ FAILURES = {
     "input_invalid": "hook input was invalid; this event was not recorded.",
     "event_mismatch": "the event did not match the installed hook entry; this event was not recorded.",
     "release_unverified": "the installed runtime release could not be verified.",
+    "release_changed": "this hook belongs to another release. Review the updated hooks and reload the project connection. 本次未采集，请审阅新版 Hook 并重载项目连接。",
     "runtime_unavailable": "runtime processing failed; event persistence and policy could not be confirmed.",
     "worktree_binding_pending": "the earlier worktree session could not switch to the shared project at this boundary.",
     "response_invalid": "runtime returned an invalid response; its result could not be confirmed.",
@@ -247,6 +248,24 @@ def _read_event(kind: str | None) -> Any:
     return event
 
 
+def _release_failure(workspace, plugin_root):
+    """Diagnose a stale entry without executing, trusting or forwarding to another release."""
+    try:
+        from agent_learning.install_update import validate_previous_release
+        from agent_learning.project_admission import require_project_installation
+        from agent_learning.release import validate_entry
+
+        running = validate_entry(__file__)
+        current = require_project_installation(workspace, host="codex")
+        target = Path(current["runtime_directory"])
+        if (running and target != plugin_root and running["release_id"] != current["release_id"]
+                and validate_previous_release(target)["release_id"] == current["release_id"]):
+            return "release_changed"
+    except Exception:
+        pass  # Only two independently verified identities qualify.
+    return "release_unverified"
+
+
 def main(arguments: list[str] | None = None) -> int:
     kind, explicit_mode, invalid_arguments = _arguments(sys.argv[1:] if arguments is None else arguments)
     environment_mode = os.environ.get("ALP_HOOK_MODE")
@@ -286,6 +305,7 @@ def main(arguments: list[str] | None = None) -> int:
     # 从脚本所属安装副本导入，避免依赖工作目录或另一个插件副本。
     plugin_root = Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(plugin_root))
+    fixed = False
     try:
         from agent_learning.project_admission import require_project_installation
 
@@ -302,7 +322,9 @@ def main(arguments: list[str] | None = None) -> int:
         if str(exc) == "project_not_installed":
             _emit({})
         else:
-            _failure(kind, _mode(explicit_mode), "release_unverified")
+            code = (_release_failure(event["cwd"], plugin_root)
+                    if fixed and str(exc) == "project_installation_invalid" else "release_unverified")
+            _failure(kind, _mode(explicit_mode), code)
         return 0
     mode = _mode(explicit_mode)
     try:
@@ -337,7 +359,7 @@ def main(arguments: list[str] | None = None) -> int:
                 mode = trusted_mode or ("enforce" if runtime.config["enforce_task_policy"] else "observe")
                 runtime.config["enforce_task_policy"] = mode == "enforce"
                 stage = "handle_hook"
-                if "checkout" in binding:
+                if "checkout" in binding or fixed:
                     output = runtime.handle_hook(event, _project_binding=binding)
                 else:
                     output = runtime.handle_hook(event)

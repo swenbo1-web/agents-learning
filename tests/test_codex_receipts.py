@@ -1,0 +1,407 @@
+"""Real WAL writer contention in an isolated home. No Codex, network or model."""
+from contextlib import closing, contextmanager
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from agent_learning import codex_receipts as receipts
+from agent_learning.quality_inspection import inspect_quality
+from agent_learning.runtime import ContractError, Runtime, digest
+
+
+class CodexReceiptTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "home"
+        self.workspace = Path(tmp.name) / "workspace"
+        self.workspace.mkdir()
+        self.journal = self.home / receipts.JOURNAL
+        self.binding = {"workspace": str(self.workspace), "receipt_digest": digest("pinned")}
+        self.open()
+        self.p = self.r.project(self.workspace)
+        self.r.register_context(self.p, "thread")
+        self.task = self.r.task_update(self.p, "thread", "work")
+        wait = patch("agent_learning.sqlite_policy._HOOK_WRITE_MS", 35)
+        wait.start()
+        self.addCleanup(wait.stop)
+
+    def open(self):
+        self.r = Runtime(self.home, config={})
+        self.addCleanup(self.r.close)
+
+    @contextmanager
+    def writer(self):
+        with closing(sqlite3.connect(self.home / "runtime.sqlite3", check_same_thread=False)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def emit(self, kind="PreToolUse", key="first", **extra):
+        event = dict(cwd=str(self.workspace), session_id="thread", hook_event_name=kind)
+        if kind in ("PreToolUse", "PostToolUse"):
+            event.update(tool_use_id=key, tool_name="Bash", tool_input={"command": "private command", "token": "secret"})
+        if kind == "PostToolUse":
+            event["tool_response"] = {"exit_code": 0, "stdout": "private output"}
+        return self.r.handle_hook({**event, **extra}, _project_binding=self.binding, context_delivery=False)
+
+    def stage(self, *args, **kwargs):
+        result = self.emit(*args, **kwargs)
+        self.assertIn("receipt_staged", result["systemMessage"])
+        self.assertNotIn("hookSpecificOutput", result)
+        self.assertFalse(self.r.db.in_transaction)
+
+    def count(self):
+        with closing(sqlite3.connect(self.journal.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute("SELECT count(*) FROM pending").fetchone()[0]
+
+    def history(self, key="first", agent=None):
+        op = digest(["thread", agent, key] if agent else ["thread", key])
+        return self.r.db.execute("SELECT * FROM events WHERE operation=? ORDER BY rowid", (op,)).fetchall()
+
+    def test_busy_pair_is_private_bounded_durable_and_never_becomes_proof(self):
+        with self.writer():
+            for _ in range(2):
+                self.stage()
+                self.stage("PostToolUse")
+        self.assertFalse(self.history())
+        self.assertEqual(self.count(), 2)
+        for raw in (b"private", b"secret", b"thread", b"first", b"exit_code"):
+            self.assertNotIn(raw, self.journal.read_bytes())
+        self.r.close()
+        self.open()
+        self.emit("SessionStart", source="compact")
+        self.assertEqual(self.count(), 0)
+        rows = self.history()
+        self.assertEqual([x["type"] for x in rows], ["PreToolUse", "PostToolUse"])
+        for row in rows:
+            self.assertEqual(row["task_id"], self.task["id"])
+            self.assertEqual(row["outcome"], "unknown")
+            self.assertTrue(json.loads(row["payload"])["receipt_only"])
+            self.assertIsNone(row["business_digest"])
+        for table in ("problems", "admin_calls", "work_file_links", "work_memories"):
+            self.assertEqual(self.r.db.execute("SELECT count(*) FROM " + table).fetchone()[0], 0)
+        self.assertEqual(tuple(self.r.db.execute("SELECT decision,state,observation,conflict FROM operations").fetchone()),
+                         ("observed", "unknown", "unknown", 0))
+        self.emit("PostToolUse")
+        self.assertEqual(self.history()[-1]["outcome"], "succeeded")
+        self.emit("PostToolUse")
+        self.assertEqual(len(self.history()), 3)
+
+    def test_busy_pre_is_restored_before_live_post_and_preserves_input_conflicts(self):
+        with self.writer():
+            self.stage()
+            self.stage(key="other")
+        self.emit("PostToolUse")
+        self.emit("PostToolUse", "other", tool_input={"command": "different"})
+        self.assertEqual([x["outcome"] for x in self.history()], ["unknown", "succeeded"])
+        self.assertEqual(self.history()[1]["task_id"], self.task["id"])
+        self.assertEqual(self.history("other")[-1]["outcome"], "conflict")
+
+    def test_minimal_pre_links_real_failure_without_becoming_case_evidence(self):
+        with self.writer():
+            self.stage()
+        self.emit("PostToolUse", tool_response={"exit_code": 1, "stderr": "missing file"})
+        pre, post = self.history()
+        self.assertEqual(post["outcome"], "failed")
+        self.assertTrue(json.loads(pre["payload"])["receipt_only"])
+        self.assertEqual([tuple(row) for row in self.r.db.execute("SELECT event,role FROM problem_events")],
+                         [(post["id"], "failure")])
+
+    def test_no_previous_failures_skip_attempt_payload_on_success(self):
+        self.emit()
+        with patch.object(self.r, "_operation_attempts", side_effect=AssertionError("unnecessary input read")):
+            self.emit("PostToolUse")
+        self.assertEqual(self.history()[-1]["outcome"], "succeeded")
+
+    def test_full_native_retry_wins_and_late_queued_post_cannot_downgrade_a_result(self):
+        with self.writer():
+            self.stage()
+        self.emit()
+        self.assertEqual(len(self.history()), 1)
+        self.assertNotIn("receipt_only", self.history()[0]["payload"])
+        with self.writer():
+            self.stage("PostToolUse")
+        self.emit("PostToolUse")
+        self.assertEqual(len(self.history()), 2)
+        with self.writer():
+            self.stage("PostToolUse")
+        self.emit("Stop", last_assistant_message="done")
+        self.assertEqual(len(self.history()), 2)
+        self.assertEqual(self.r.db.execute("SELECT state FROM operations").fetchone()[0], "succeeded")
+
+    def test_same_agent_and_task_only_and_no_cross_checkout_recovery(self):
+        self.r.register_context(self.p, "thread", "child")
+        with self.writer():
+            self.stage(agent_id="child")
+        self.emit(key="parent")
+        self.assertEqual(self.count(), 1)
+        self.emit("PostToolUse", agent_id="child")
+        self.assertEqual(self.count(), 0)
+        self.assertIsNotNone(self.history(agent="child")[0]["assignment_id"])
+        with self.writer():
+            self.stage()
+        self.binding["checkout"] = "different"
+        self.emit("SessionStart", source="resume")
+        self.assertFalse(self.history())
+        self.assertEqual(self.count(), 0)
+
+    def test_new_task_changed_account_and_revoked_release_cannot_inherit_receipt(self):
+        for index in range(3):
+            with self.writer():
+                self.stage()
+            if index == 0:
+                self.r.task_update(self.p, "thread", "replacement", new_task=True)
+            elif index == 1:
+                self.binding["receipt_digest"] = digest("replaced")
+            else:
+                self.r.account_changed()
+            self.emit("SessionStart", source="resume")
+            self.assertFalse(self.history())
+            self.assertEqual(self.count(), 0)
+
+    def test_never_stages_denials_unknown_identity_or_errors_in_live_transaction(self):
+        with self.writer():
+            self.r.config["enforce_task_policy"] = True
+            with self.assertRaises(sqlite3.OperationalError):
+                self.emit()
+            self.r.config["enforce_task_policy"] = False
+            for data in ({"tool_use_id": ""}, {"session_id": "unregistered"}, {"agent_id": "unknown"}):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.emit(**data)
+            with self.assertRaises(sqlite3.OperationalError):
+                self.emit("UserPromptSubmit", prompt="do not stage")
+        with patch.object(self.r, "_event", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.emit()
+        self.assertFalse(self.journal.exists())
+
+    def test_interrupt_does_not_wait_on_the_journal_or_replay_into_a_paused_task(self):
+        with self.writer():
+            self.stage()
+        with patch.object(receipts, "_pending", side_effect=AssertionError("interrupt must not wait")):
+            self.emit("Interrupt")
+        self.assertEqual(self.r.task(self.p, "thread")["status"], "paused")
+        self.emit("SessionStart", source="resume")
+        self.assertFalse(self.history())
+        self.assertEqual(self.count(), 0)
+
+    def test_rollback_then_failure_between_commit_and_ack_is_idempotent(self):
+        with self.writer():
+            self.stage()
+            self.stage("PostToolUse")
+        with patch.object(self.r, "_event", side_effect=ValueError("rollback")):
+            with self.assertRaises(ValueError):
+                self.emit(key="next")
+        self.assertFalse(self.history())
+        self.assertEqual(self.count(), 2)
+        with patch.object(receipts, "_ack", side_effect=OSError("lost ack")):
+            self.emit(key="next")
+        self.assertEqual(self.count(), 2)
+        self.emit(key="another")
+        self.assertEqual(self.count(), 0)
+        self.assertEqual(len(self.history()), 2)
+
+    def test_queue_full_expired_and_unreadable_never_hide_primary_failure(self):
+        with self.writer(), patch.object(receipts, "LIMIT", 1):
+            self.stage()
+            with self.assertRaises(sqlite3.OperationalError):
+                self.emit(key="overflow")
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute("UPDATE pending SET created=?", (time.time() - receipts.TTL - 10,))
+        self.emit(key="next")
+        self.assertFalse(self.history())
+        self.journal.write_bytes(b"not sqlite")
+        self.emit(key="another")
+        self.assertEqual(len(self.history("another")), 1)
+        with self.writer(), self.assertRaises(sqlite3.OperationalError):
+            self.emit()
+
+    def test_foreign_journal_is_preserved_and_never_masks_a_lost_callback(self):
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute("CREATE TABLE foreign_data(id TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO foreign_data VALUES ('untouched')")
+        before = self.journal.read_bytes()
+        with self.writer(), self.assertRaises(sqlite3.OperationalError):
+            self.emit()
+        self.emit(key="normal")
+        self.assertEqual(len(self.history("normal")), 1)
+        self.assertIsNone(receipts.journal_counts(self.home))
+        self.assertEqual(before, self.journal.read_bytes())
+
+    def test_slow_writer_admission_and_no_idle_journal(self):
+        with self.writer() as writer, patch("agent_learning.sqlite_policy._HOOK_WRITE_MS", 1500):
+            timer = threading.Timer(.22, writer.rollback)
+            timer.start()
+            try:
+                self.emit()
+            finally:
+                timer.join()
+        self.assertFalse(self.journal.exists())
+        metrics = dict(self.r.db.execute("SELECT name,value FROM metrics WHERE project=?", (self.p,)))
+        self.assertEqual(metrics["codex_writer_slow"], 1)
+        self.assertGreaterEqual(metrics["codex_writer_wait_ms"], 100)
+
+    def test_first_task_does_not_force_next_process_to_migrate_under_writer(self):
+        from agent_learning.runtime_storage import storage_ready
+        self.assertTrue(storage_ready(self.r))
+        with self.writer(), patch.object(Runtime, "_initialize_storage", side_effect=AssertionError("cold open")):
+            self.open()
+            self.assertEqual(self.r.db.total_changes, 0)
+            self.stage()
+        self.emit("PostToolUse")
+        self.assertEqual(self.history()[-1]["task_id"], self.task["id"])
+
+    def test_primary_callback_wins_when_whole_pair_is_retried(self):
+        with self.writer():
+            self.stage()
+            self.stage("PostToolUse")
+        self.emit()
+        self.emit("PostToolUse")
+        rows = self.history()
+        self.assertEqual([x["outcome"] for x in rows], ["unknown", "succeeded"])
+        self.assertTrue(all(x["task_id"] == self.task["id"] and "receipt_only" not in x["payload"] for x in rows))
+        self.assertEqual(self.count(), 0)
+
+    def test_pending_batch_prioritizes_matching_pre_and_keeps_other_sessions_separate(self):
+        with self.writer():
+            for i in range(receipts.BATCH + 2):
+                self.stage(key=str(i))
+        self.emit(key="another", session_id="different-conversation")
+        self.assertEqual(self.count(), receipts.BATCH + 2)
+        last = str(receipts.BATCH + 1)
+        self.emit("PostToolUse", last)
+        self.assertEqual(self.history(last)[1]["task_id"], self.task["id"])
+        self.assertEqual(self.count(), 2)
+        self.emit("Stop", last_assistant_message="done")
+        self.assertEqual(self.count(), 0)
+
+    def test_background_and_orphan_posts_never_infer_completion_or_task(self):
+        self.emit()
+        self.emit("PostToolUse", tool_response={"session_id": "running"})
+        with self.writer():
+            self.stage("PostToolUse")
+            self.stage("PostToolUse", "orphan")
+        self.emit("SessionStart", source="resume")
+        self.assertEqual(tuple(self.r.db.execute("SELECT state,observation FROM operations WHERE id=?",
+                         (digest(["thread", "first"]),)).fetchone()), ("running", "running"))
+        orphan, = self.history("orphan")
+        self.assertIsNone(orphan["task_id"])
+        self.assertEqual(orphan["outcome"], "unknown")
+
+    def test_queue_tamper_and_recovery_failure_never_block_live_operations(self):
+        with self.writer():
+            self.stage()
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute("UPDATE pending SET body='{}'")
+        self.emit(key="live")
+        self.assertFalse(self.history())
+        self.assertEqual(len(self.history("live")), 1)
+        with self.writer():
+            self.stage()
+        with patch.object(receipts, "_merge", side_effect=sqlite3.OperationalError("failed optional projection")):
+            self.emit("PostToolUse", "live")
+        self.assertEqual(self.history("live")[-1]["outcome"], "succeeded")
+        self.assertEqual(self.count(), 1)
+        self.emit(key="live2")
+        self.assertEqual(len(self.history()), 1)
+        self.assertEqual(self.count(), 0)
+
+    def test_quality_report_checks_quiet_task_but_never_mutates_or_resumes_it(self):
+        self.emit()
+        self.emit("PostToolUse", tool_response={"session_id": "running"})
+        with self.writer():
+            self.stage(key="queued")
+        before = self.journal.read_bytes()
+        self.assertEqual(inspect_quality(self.home, self.workspace)["projects"][0]["task_continuity"]["quiet_active"], 0)
+        with patch("agent_learning.quality_inspection.time.time", return_value=time.time() + 1000):
+            result = inspect_quality(self.home, self.workspace)
+        self.assertEqual(result["database_changes"], 0)
+        self.assertEqual(before, self.journal.read_bytes())
+        report = result["projects"][0]
+        self.assertEqual(report["codex_writer"]["journal_rows"], 1)
+        self.assertEqual(report["task_continuity"]["quiet_active"], 1)
+        self.assertFalse(report["task_continuity"]["interruption_confirmed"])
+        item, = report["task_continuity"]["examples"]
+        self.assertEqual(item["next_action"], "check_background_tool")
+        self.assertEqual(self.r.task(self.p, "thread")["status"], "active")
+        self.assertNotIn("private command", json.dumps(report))
+        self.emit("Stop", last_assistant_message="done")
+        with patch("agent_learning.quality_inspection.time.time", return_value=time.time() + 1200):
+            after = inspect_quality(self.home, self.workspace)["projects"][0]
+        self.assertEqual(after["task_continuity"]["quiet_active"], 0)
+        self.assertEqual(after["codex_writer"]["journal_rows"], 0)
+        self.assertEqual(after["codex_writer"]["lifetime"]["receipt_recovered"], 1)
+
+    def test_summary_and_late_post_after_stop_do_not_reopen_a_quiet_task(self):
+        def quiet():
+            with patch("agent_learning.quality_inspection.time.time", return_value=time.time() + 1200):
+                return inspect_quality(self.home, self.workspace)["projects"][0]["task_continuity"]["quiet_active"]
+        self.emit()
+        self.emit("Stop", last_assistant_message="done")
+        self.r.record_event(self.p, "thread", "WorkSummaryRequested", {}, task_id=self.task["id"],
+                            task_revision=self.task["revision"])
+        self.assertEqual(quiet(), 0)
+        self.emit("PostToolUse")
+        self.assertEqual(quiet(), 0)
+        self.emit("UserPromptSubmit", prompt="next stage")
+        self.emit(key="next")
+        self.assertEqual(quiet(), 1)
+
+    def test_unfinished_task_inspection_and_explicit_recovery_enforce_versions(self):
+        self.emit()
+        with patch("agent_learning.quality_inspection.time.time", return_value=time.time() + 1200):
+            sample, = inspect_quality(self.home, self.workspace)["projects"][0]["task_continuity"]["examples"]
+        self.assertEqual(sample["next_action"], "check_host_and_session_context")
+        expected = dict(expected_task_id=sample["task_id"], expected_write_version=sample["write_version"])
+        paused = self.r.task_update(self.p, "thread", "work", status="paused", **expected)
+        with self.assertRaisesRegex(ContractError, "stale task write version"):
+            self.r.task_update(self.p, "thread", "work", resume=True, **expected)
+        expected["expected_write_version"] = paused["write_version"]
+        resumed = self.r.task_update(self.p, "thread", "work", resume=True, **expected)
+        self.assertEqual(resumed["status"], "active")
+
+    def test_patch_file_checks_run_once_outside_writer_and_do_not_sample_recovery_time(self):
+        from agent_learning import work_files
+        target = self.workspace / "test.py"
+        target.write_text("first", encoding="utf-8")
+        visits = []
+        normalize = work_files._normalize_file_target
+        def probe(*args, **kwargs):
+            visits.append(self.r.db.in_transaction)
+            result = normalize(*args, **kwargs)
+            target.write_text("changed after callback", encoding="utf-8")
+            return result
+        with patch.object(work_files, "_normalize_file_target", probe):
+            self.emit(tool_name="apply_patch", tool_input={"input": "*** Update File: test.py"})
+        self.assertEqual(visits, [False])
+        link, = self.r.db.execute("SELECT version FROM work_file_links").fetchall()
+        self.assertEqual(json.loads(link[0])["size"], 5)
+        with self.writer():
+            self.stage(key="lost", tool_name="read", tool_input={"path": "test.py"})
+        self.emit(key="next")
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM work_file_links").fetchone()[0], 1)
+
+    def test_revoking_a_secondary_root_during_admission_prevents_link_reuse(self):
+        from agent_learning import work_file_diagnostics
+        linked = self.workspace.parent / "second"
+        linked.mkdir()
+        target = linked / "test.py"
+        target.write_text("test", encoding="utf-8")
+        self.r.project(linked)
+        self.r.close()
+        self.r = Runtime(self.home, config={"linked_workspaces": {self.p: [str(linked.resolve())]}})
+        self.addCleanup(self.r.close)
+        probe = work_file_diagnostics.probe_tool_files
+        def revoke(runtime, project, workspace, raw, capture):
+            probe(runtime, project, workspace, raw, capture)
+            self.assertTrue(capture.file_probe[2])
+            runtime.config["linked_workspaces"] = {}
+        with patch.object(work_file_diagnostics, "probe_tool_files", revoke):
+            self.emit(tool_name="read", tool_input={"path": str(target)})
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM work_file_links").fetchone()[0], 0)
+        self.assertEqual(self.r.db.execute("SELECT accepted_count FROM work_file_observations").fetchone()[0], 0)

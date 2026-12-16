@@ -811,9 +811,15 @@ class WorkMemoryMixin:
 
     def _work_file_projection(self, project, event, workspace, *, raw=None, observe_version=True):
         """Bounded file observations made once at the original callback boundary."""
+        from .event_capture import ToolCapture
         from .runtime import ContractError
         from .tool_event_input import logical_payload
 
+        probe = raw.file_probe if observe_version and isinstance(raw, ToolCapture) else None
+        if probe is not None and (probe[2] or event["type"] != "PostToolUse" or _tool(raw.cleaned)[1]):
+            # Do not reuse an approval for a secondary root revoked during the wait.
+            if probe[0] == file_workspace_roots(self, project, workspace):
+                return probe[2]
         payload = json.loads(logical_payload(self.db, project, event["id"], event["payload"]))
         raw = _work_payload(raw, payload)
         name, args = _tool(raw)

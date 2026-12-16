@@ -26,7 +26,29 @@ def install(runtime):
         "ON work_file_observations(project,conversation,created DESC)")
 
 
-def observe_event(runtime, project, event, workspace, *, raw=None):
+def probe_tool_files(runtime, project, workspace, raw, capture):
+    """Observe the callback's targets before competing for SQLite's single writer."""
+    from .work_memory import _tool, _learning_tool
+    from .work_files import file_links_from_payload
+    from .workspace_links import file_workspace_roots
+
+    if "toolCall" in raw:
+        return
+    try:
+        name, args = _tool(raw)
+        if _learning_tool(name) or (name, args) != _tool(capture.cleaned):
+            return  # Diagnostics use raw arguments; stored links require the cleaned view.
+        roots = file_workspace_roots(runtime, project, workspace)
+        details = {}
+        links = file_links_from_payload(name, args, workspace, roots=roots, diagnostics=details,
+                                        observe_version=runtime.config["work_memory"]["enabled"])
+        capture.file_probe = (roots, details, links)
+    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
+        # The regular savepoint-protected path can still handle this callback.
+        return
+
+
+def observe_event(runtime, project, event, workspace, *, raw=None, probe=None):
     """Freeze the first callback's metadata, including when work memory is off."""
     from .work_memory import _tool, _learning_tool
     from .work_files import file_links_from_payload
@@ -43,9 +65,12 @@ def observe_event(runtime, project, event, workspace, *, raw=None):
     name, args = _tool(payload)
     if _learning_tool(name):
         return None
-    details = {}
-    file_links_from_payload(name, args, workspace, roots=file_workspace_roots(runtime, project, workspace),
-                            observe_version=False, diagnostics=details)
+    roots = file_workspace_roots(runtime, project, workspace)
+    if probe is not None and probe[0] == roots:
+        details = probe[1]
+    else:
+        details = {}
+        file_links_from_payload(name, args, workspace, roots=roots, observe_version=False, diagnostics=details)
     runtime.db.execute("INSERT OR IGNORE INTO work_file_observations VALUES(?,?,?,?,?,?,?,?,?)",
         (*identity, event["created"], details["target_count"], details["accepted_count"],
          details["filtered_count"], json.dumps(details["reasons"], sort_keys=True)))

@@ -6,6 +6,13 @@ import time
 import uuid
 
 
+def ensure_task_results(db):
+    db.execute("CREATE TABLE IF NOT EXISTS task_result_states("
+               "project TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,"
+               "write_version INTEGER NOT NULL,body TEXT NOT NULL,"
+               "PRIMARY KEY(project,id,revision,write_version))")
+
+
 def _contract_scope(scope):
     # The top-level result reports delivery; it cannot grant execution rights.
     # Keep every other field (including nested result keys) in the contract.
@@ -101,10 +108,8 @@ class TaskControlMixin:
             # Keep result metadata by write version, without rewriting the
             # immutable revision snapshot. Events may be truncated, so their
             # preview cannot restore the authoritative result later.
-            self.db.execute("CREATE TABLE IF NOT EXISTS task_result_states("
-                            "project TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,"
-                            "write_version INTEGER NOT NULL,body TEXT NOT NULL,"
-                            "PRIMARY KEY(project,id,revision,write_version))")
+            # Keep the legacy fallback for a live connection missing the extension.
+            ensure_task_results(self.db)
             self.db.execute("INSERT INTO task_result_states VALUES(?,?,?,?,?)",
                             (project, task_id, next_revision, next_write_version,
                              encode({"result": effective_scope["result"]} if "result" in effective_scope else {})))

@@ -114,6 +114,7 @@ class ToolCapture:
         self.input_digest = digest(self.cleaned["tool_input"]) if "tool_input" in self.cleaned else None
         self.visible = redact_context_handles(self.cleaned)
         self.visible_chars = len(original if self.visible is self.cleaned else encode(self.visible))
+        self.file_probe = None
 
     def finalize(self, payload):
         """Hook decisions only append fields to the original observation."""
@@ -430,18 +431,22 @@ class CaseCaptureMixin:
             return []
         boundary = " AND rowid<?" if before is not None else ""
         args = (project, operation, before) if before is not None else (project, operation)
+        # A staged Pre repairs the operation link, not the evidence for a case.
         return [dict(row) for row in self.db.execute(
-            "SELECT * FROM events WHERE project=? AND operation=? AND type='PreToolUse'" + boundary + " ORDER BY created,id",
+            "SELECT * FROM events WHERE project=? AND operation=? AND type='PreToolUse' "
+            "AND CASE WHEN business_digest IS NULL AND json_valid(payload) "
+            "THEN json_extract(payload,'$.receipt_only') END IS NOT 1" + boundary + " ORDER BY created,id",
             args).fetchall()]
 
     def _capture_tool_case(self, project, conversation, agent_id, event, outcome, raw,
                            task_binding, source, epoch, operation, capture):
         from .runtime import clip, encode
 
-        if str(raw.get("tool_name", "")).startswith("mcp__agent_learning__"):
+        if (outcome not in {"failed", "conflict", "succeeded"}
+                or str(raw.get("tool_name", "")).startswith("mcp__agent_learning__")):
             return
-        attempts = self._operation_attempts(project, operation)
         if outcome in {"failed", "conflict"}:
+            attempts = self._operation_attempts(project, operation)
             response = encode(capture.visible.get("tool_response"))
             self._queue_fault(project, conversation, agent_id, source, epoch, raw, source_event_id=event["id"],
                               _visible_response=response)
@@ -487,8 +492,6 @@ class CaseCaptureMixin:
                     if item[0] != problem["id"]:
                         self._attach_case_evidence(item[0], [(event["id"], "conflict")])
             return
-        if outcome != "succeeded":
-            return
         failures = self.db.execute(
             "SELECT p.id AS problem_id,e.* FROM problems p JOIN problem_events pe ON pe.problem=p.id "
             "JOIN events e ON e.id=pe.event JOIN operations o ON o.project=e.project AND o.id=e.operation "
@@ -499,6 +502,9 @@ class CaseCaptureMixin:
             "ORDER BY e.created DESC,e.id DESC LIMIT 20",
             (project, conversation, event.get("task_id"), event.get("task_revision"), agent_id,
              event.get("assignment_id"), epoch, raw.get("tool_name"))).fetchall()
+        if not failures:
+            return
+        attempts = self._operation_attempts(project, operation)
         success_input = raw.get("tool_input")
         if success_input is None and attempts:
             success_input = _payload(attempts[0]).get("tool_input")

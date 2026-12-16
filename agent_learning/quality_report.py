@@ -21,6 +21,8 @@ DEEP_WORK_LIMIT = 20_000
 _WORK_BATCH = 64
 OUTPUT_LIMIT = 512
 TOOL_RECEIPT_LIMIT = 512
+TASK_SAMPLE_LIMIT = 128
+QUIET_SECONDS = 900
 
 
 def _formal(db, project, examples, since, until):
@@ -395,6 +397,49 @@ def _tool_receipts(db, project, since, until):
             "checked": sum(counts.values()), "by_status": dict(counts), "truncated": truncated}
 
 
+def _task_continuity(db, project, since, until, examples):
+    """Find recent active tasks worth checking with the host. Silence is not a failure."""
+    rows = db.execute("SELECT id,conversation,revision,write_version,status,updated FROM tasks "
+                      "WHERE project=? ORDER BY conversation LIMIT ?", (project, TASK_SAMPLE_LIMIT + 1)).fetchall()
+    quiet, sample = 0, []
+    for task, conversation, revision, version, status, updated in rows[:TASK_SAMPLE_LIMIT]:
+        if status != "active" or updated > until - QUIET_SECONDS:
+            continue
+        recent = db.execute("SELECT task_id,type,created,task_revision,agent FROM events INDEXED BY events_scope "
+                            "WHERE project=? AND conversation=? ORDER BY created DESC,rowid DESC LIMIT 32",
+                            (project, conversation)).fetchall()
+        if not recent or not since <= recent[0][2] <= until - QUIET_SECONDS:
+            continue
+        # A summary, a child's event or a delayed Post can follow a normal Stop.
+        # Only new work on the same root task can reopen the inspection hint.
+        last = next((e for e in recent if not e[4] and e[1] in {
+            "SessionStart", "UserPromptSubmit", "TaskUpdate", "PreToolUse", "Stop", "Interrupt"}), None)
+        if (not last or last[1] in {"Stop", "Interrupt"} or last[0] != task
+                or last[3] != revision or last[2] < since):
+            continue
+        quiet += 1
+        if len(sample) < examples:
+            running = db.execute("SELECT 1 FROM operations INDEXED BY operations_task "
+                                 "WHERE project=? AND conversation=? AND task_id=? AND task_revision=? "
+                                 "AND state='running' LIMIT 1", (project, conversation, task, revision)).fetchone()
+            sample.append({"task_id": task, "revision": revision, "write_version": version,
+                           "last_event_type": recent[0][1], "idle_seconds": int(until - recent[0][2]),
+                           "next_action": "check_background_tool" if running else "check_host_and_session_context"})
+    return {"sample_limit": TASK_SAMPLE_LIMIT, "truncated": len(rows) > TASK_SAMPLE_LIMIT,
+            "quiet_seconds": QUIET_SECONDS, "quiet_active": quiet, "examples": sample,
+            "interruption_confirmed": False}
+
+
+def _codex_writer(db, project):
+    """Only slow admissions/transactions are counted. These are cumulative, not 30-day totals."""
+    from .codex_receipts import SLOW_MS
+    names = ("writer_slow", "writer_wait_ms", "writer_long", "writer_held_ms",
+             "receipt_recovered", "receipt_discarded")
+    totals = dict(db.execute("SELECT name,value FROM metrics WHERE project=? AND name IN (?,?,?,?,?,?)",
+                             (project, *("codex_" + name for name in names))))
+    return {"threshold_ms": SLOW_MS, "lifetime": {name: totals.get("codex_" + name, 0) for name in names}}
+
+
 def _usage(db, project, since, until):
     args = project, since, until
     exposures = dict(db.execute(
@@ -430,6 +475,8 @@ def project_quality(db, project, *, now=None, deep_work=False, deadline=None, ex
                 "semantic_verification": False, "formal": formal, "review_priority": priority,
                 "candidates": _candidates(db, project, examples),
                 "tool_receipts": _tool_receipts(db, project, since, until),
+                "task_continuity": _task_continuity(db, project, since, until, examples),
+                "codex_writer": _codex_writer(db, project),
                 "context": _context(db, project, since, until, examples), "usage": _usage(db, project, since, until),
                 "work": _work(db, project, DEEP_WORK_LIMIT if deep_work else WORK_LIMIT, deadline, examples)}
     finally:
