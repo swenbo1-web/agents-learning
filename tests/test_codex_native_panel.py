@@ -51,7 +51,9 @@ class CodexNativePanelTests(unittest.TestCase):
                     connect(target, workspace, home=home, config=config, codex_home=codex_home)
             if (area / "linked").is_dir():
                 projects["linked"] = area / "linked"
-                connect(area / "a-export", projects["linked"], home=home, config=config, codex_home=codex_home)
+                # No branch config. The host starts its catalog command with
+                # the thread's checkout as cwd, even for a newly added tree.
+                self.assertFalse((projects["linked"] / ".codex/config.toml").exists())
             # Explicitly trust only these isolated fixture workspaces. No Hooks
             # or plugins are registered in this independent Codex home.
             with (codex_home / "config.toml").open("a", encoding="utf-8") as stream:
@@ -130,6 +132,15 @@ class CodexNativePanelTests(unittest.TestCase):
                         "action": "debug", "capability": states["a"][1]["capability"]})
                     self.assertTrue(denied["isError"])
                     self.assertFalse(denied["_meta"]["agentLearningPanel"]["visible"])
+                    if "linked" in states:
+                        thread, private = states["linked"]
+                        (projects["a"] / ".codex/config.toml").unlink()
+                        stale = tool(thread, "learning_panel_direct_action", {
+                            "action": "debug", "capability": private["capability"]})
+                        self.assertTrue(stale["isError"])
+                        self.assertFalse(stale["_meta"]["agentLearningPanel"]["visible"])
+                        self.assertNotIn("summary", stale["_meta"]["agentLearningPanel"])
+                        self.assertFalse((projects["linked"] / ".codex/config.toml").exists())
                     self.assertNotIn("turn/started", notifications)
                 finally:
                     process.stdin.close()

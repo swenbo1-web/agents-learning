@@ -205,8 +205,10 @@ def _owned_server(entries, receipt, *, repair_python=False, desired=None, strict
             argv = args[1:] if args[:1] == ["-B"] else args
             intended = desired[SERVER]["args"]
             intended = intended[1:] if intended[:1] == ["-B"] else intended
-            if (not argv or safe_path(argv[0]) != scripts[0] or
-                    argv[1:] not in (["serve", "--role", "worker"], intended[1:])):
+            compatible = [["serve", "--role", "worker"], intended[1:]]
+            if intended[-2:] == ["--panel-discovery", "--inherit-worktrees"]:
+                compatible.append(intended[1:-1])
+            if not argv or safe_path(argv[0]) != scripts[0] or argv[1:] not in compatible:
                 raise ValueError
             prior_cwd = entries.get((*SERVER, "cwd"))
             expected_cwd = desired[SERVER].get("cwd")
@@ -259,6 +261,59 @@ def _read_config(path):
     raise ContractError(f"Codex configuration is not a bounded file; preserved: {path}")
 
 
+def _server_args(runtime, installation=None, *, inherit_worktrees=False):
+    argv = ["-B", str(runtime / "scripts/learning.py"), "serve", "--role", "worker"]
+    if installation:
+        return [*argv, "--panel-installation", str(installation)]
+    argv.append("--panel-discovery")
+    if inherit_worktrees:
+        argv.append("--inherit-worktrees")
+    return argv
+
+
+def _inheritance_fields(entries, *, primary):
+    """Check policy separately from the exact command and path checks.
+
+    Timeouts and opt-in approvals on a primary are not restrictions. They
+    remain local. Never inherit around a tool filter or an unknown setting.
+    """
+    required = {(*SERVER, name) for name in ("command", "args", "enabled")}
+    if primary:
+        required.add((*SERVER, "cwd"))
+    required.update((*ENV, name) for name in ("ALP_HOME", "ALP_CONFIG"))
+    if not required <= entries.keys() or entries[(*SERVER, "enabled")][2].partition("#")[0].strip() != "true":
+        return False
+    for key, (_, _, value) in entries.items():
+        if key[:len(SERVER)] != SERVER or key in required:
+            continue
+        suffix = key[len(SERVER):]
+        if suffix in (("startup_timeout_sec",), ("startup_timeout_ms",), ("tool_timeout_sec",)):
+            continue
+        if (primary and len(suffix) == 3 and suffix[0] == "tools" and suffix[2] == "approval_mode"
+                and _string(value) == "approve"):
+            continue
+        return False
+    return True
+
+
+def _matches_connection(entries, server, env):
+    """Compare parsed values. Never run a command or adopt paths from TOML."""
+    try:
+        cwd = server.get("cwd")
+        if (not _inheritance_fields(entries, primary=cwd is not None)
+                or Path(_string(entries[(*SERVER, "command")][2])) != Path(server["command"])
+                or _strings(entries[(*SERVER, "args")][2]) != server["args"]
+                or cwd is not None and Path(_string(entries[(*SERVER, "cwd")][2])) != Path(cwd)):
+            return False
+        for key in ("ALP_HOME", "ALP_CONFIG"):
+            actual, expected = Path(_string(entries[(*ENV, key)][2])), Path(env[key])
+            if not actual.is_absolute() or not expected.is_absolute() or safe_path(actual) != safe_path(expected):
+                return False
+        return True
+    except (ContractError, KeyError, TypeError, ValueError, OSError):
+        return False
+
+
 def _linked_paths(primary, installation, home, config):
     """Use the same knowledge directory and configuration as the primary connector."""
     from .project_admission import _configured_installation
@@ -306,18 +361,47 @@ def _verify_link(identity, installation, runtime, home, config):
     raise ContractError(f"linked Git worktree changed during connection; configuration preserved: {identity.checkout}")
 
 
+def _generated_connector(raw, desired, receipt):
+    """Only remove a complete file we could have generated for this checkout.
+
+    Match the exact interpreter, installation, paths, flags and formatting.
+    The old script may differ after an upgrade, but must still be authentic.
+    """
+    if not raw:
+        return False
+    try:
+        entries = _document(raw.decode("utf-8"))[1]
+        argv = _strings(entries[(*SERVER, "args")][2])
+        intended = desired[SERVER]["args"]
+        if len(argv) != len(intended) or argv[:1] != intended[:1] or argv[2:] != intended[2:]:
+            return False
+        previous = {**desired, SERVER: dict(desired[SERVER], args=argv)}
+        if _patch("", previous, receipt).encode("utf-8") != raw:
+            return False
+        _owned_server(entries, receipt, desired=desired, strict=True)
+        return True
+    except (OSError, ValueError, TypeError, KeyError, ContractError):
+        return False
+
+
 def connect(installation, workspace=None, *, home=None, config=None, codex_home=None, check=False,
-            repair_python=False, all_worktrees=False):
-    """Wire one checkout, or explicitly wire every verified checkout in a single transaction."""
-    if any(type(flag) is not bool for flag in (check, repair_python, all_worktrees)):
+            repair_python=False, all_worktrees=False, consolidate_worktrees=False):
+    """Wire one project. Separate connectors are an explicit compatibility option."""
+    if any(type(flag) is not bool for flag in (check, repair_python, all_worktrees, consolidate_worktrees)):
         raise ContractError("Codex connection options must be boolean")
+    if consolidate_worktrees and (all_worktrees or repair_python):
+        raise ContractError("consolidate worktree connections separately from batch wiring or Python repair")
     receipt, installation, workspace = _binding(installation, workspace, allow_linked=True, use_current_checkout=True)
     runtime_package = Path(receipt["runtime_directory"]) / "agent_learning"
     primary = safe_path(receipt["panel_workspace"])
     if not (runtime_package / "codex_connect.py").is_file():
         raise ContractError("upgrade the project plugin before connecting native UI discovery")
-    links, skipped = [], []
-    if all_worktrees:
+    inheritance = (runtime_package / "codex_inheritance.py").is_file()
+    if consolidate_worktrees and not inheritance:
+        raise ContractError("upgrade the project plugin before consolidating worktree connections")
+    links, skipped, retained = [], [], []
+    from_link = workspace != primary
+    if all_worktrees or consolidate_worktrees:
         links, skipped = registered_worktrees(primary)
         if workspace != primary and not any(link.checkout == workspace for link in links):
             raise ContractError("current Git worktree changed during discovery; configuration preserved")
@@ -326,14 +410,17 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
         identity = linked_worktree_identity(workspace)
         if not identity or identity.checkout != workspace or identity.primary != primary:
             raise ContractError("linked Git worktree changed during discovery; configuration preserved")
-        links = [identity]
+        if inheritance:
+            workspace = primary
+        else:
+            links = [identity]
     if links and not (runtime_package / "git_worktrees.py").is_file():
         raise ContractError("upgrade the project plugin before using a linked worktree")
     from .installation_health import python_health
     interpreter = python_health(receipt["python"], probe=True)
     if not interpreter["usable"]:
         raise ContractError("installed Python failed preflight; run installation-check and repair-python --confirm")
-    worktree_mode = all_worktrees or bool(links)
+    worktree_mode = all_worktrees or consolidate_worktrees or from_link
     if worktree_mode:
         home, config = _linked_paths(primary, installation, home, config)
     else:
@@ -341,11 +428,16 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
     codex_home = safe_path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     global_path = safe_path(codex_home / "config.toml")
     project_path = safe_path(workspace / ".codex/config.toml")
-    base = ["-B", str(runtime_package.parent / "scripts/learning.py"), "serve", "--role", "worker"]
+    if consolidate_worktrees and not (global_path.is_file() and project_path.is_file()):
+        raise ContractError("connect the primary project first; configuration preserved")
+    discovery = _server_args(runtime_package.parent, inherit_worktrees=inheritance)
+    worker = _server_args(runtime_package.parent, installation)
     projects = {project_path: workspace}
     registrations = {}
     for link in links:
         path = safe_path(link.checkout / ".codex/config.toml")
+        if consolidate_worktrees and not path.exists():
+            continue  # Even a temporary lock would create a branch .codex directory.
         if (any(path.is_relative_to(root) for root in (installation, runtime_package.parent, primary / ".git"))
                 or (link.checkout / ".agents/plugins/agent-learning").exists()):
             raise ContractError(f"worktree has an isolated installation or unsafe configuration path: {link.checkout}")
@@ -363,19 +455,42 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                     raise ContractError(f"linked Git worktree changed during connection: {link.checkout}")
                 stack.enter_context(installation_lock(path))
         before, after = {}, {}
+        inheritable = inheritance
         for path in paths:
             root = projects.get(path)
-            args = [*base, "--panel-installation", str(installation)] if root else [*base, "--panel-discovery"]
+            args = worker if root else discovery
             desired = {SERVER: {"command": receipt["python"], "args": args,
                                 "cwd": str(root) if root else None, "enabled": True},
                        ENV: {"ALP_HOME": str(home), "ALP_CONFIG": str(config)}, PLUGIN: {"enabled": False}}
             before[path] = _read_config(path)
+            if consolidate_worktrees and path in registrations:
+                after[path] = before[path]
+                if _generated_connector(before[path], desired, receipt):
+                    after[path] = None
+                elif before[path]:
+                    retained.append(str(path))
+                continue
             try:
                 text = before[path].decode("utf-8-sig") if before[path] is not None else ""
+                if consolidate_worktrees:
+                    # Cleanup must never enable, install or retarget a connection.
+                    if not _matches_connection(_document(text)[1], desired[SERVER], desired[ENV]):
+                        raise ContractError("verify the primary and host connections first; configuration preserved")
+                    after[path] = before[path]
+                    continue
+                if from_link and inheritance and not all_worktrees:
+                    enabled = _document(text)[1].get((*SERVER, "enabled"))
+                    if enabled and enabled[2].partition("#")[0].strip() != "true":
+                        raise ContractError("disabled Codex connection; configuration preserved")
                 after[path] = _patch(text, desired, receipt, repair_python=repair_python,
                                      strict=worktree_mode).encode("utf-8")
                 if len(after[path]) > MAX_CONFIG:
                     raise ContractError("updated configuration would exceed the size limit; preserved")
+                if inheritable and path not in registrations:
+                    inheritable = _matches_connection(_document(after[path].decode("utf-8"))[1],
+                                                       desired[SERVER], desired[ENV])
+                    if not inheritable and from_link and not all_worktrees:
+                        raise ContractError("custom policy prevents worktree inheritance; configuration preserved")
             except ContractError as exc:
                 raise ContractError(f"{exc} ({path})") from None
             except (ValueError, UnicodeError, RecursionError):
@@ -385,12 +500,20 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                   "project_config": str(project_path), "host_config": str(global_path), "changes_needed": [str(p) for p in changed],
                   "menu_scope": "host", "controls_scope": "installed_project", "desktop_render_verified": False,
                   "restart_required": bool(changed), "administrator_started": False, "interpreter": interpreter}
+        result["worktree_inheritance"] = inheritable
+        result["changed_configs"] = []
+        if consolidate_worktrees:
+            result["redundant_configs"] = [str(path) for path in changed if after[path] is None]
+            result["preserved_configs"] = retained
         if worktree_mode:
             result["primary_workspace"] = str(primary)
-            result["worktrees"] = [
-                {"workspace": str(root), "project_config": str(path), "primary": root == primary,
-                 "status": "needs_connection" if check and path in changed else "connected"}
-                for path, root in projects.items()]
+            result["worktrees"] = []
+            for path, root in projects.items():
+                status = "needs_connection" if check and path in changed else "connected"
+                if consolidate_worktrees and path in registrations:
+                    status = ("redundant" if check else "inherited") if path in changed else "preserved"
+                result["worktrees"].append({"workspace": str(root), "project_config": str(path),
+                                            "primary": root == primary, "status": status})
             if skipped:
                 result.update(status="partial", skipped_registrations=skipped)
         if check and changed:
@@ -401,6 +524,8 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                 "--config", str(config), "--codex-home", str(codex_home)]
             if all_worktrees:
                 result["connect_argv"].append("--all-worktrees")
+            if consolidate_worktrees:
+                result["connect_argv"].append("--consolidate-worktrees")
             if repair_python:
                 result["connect_argv"].append("--repair-python")
         if check or not changed:
@@ -417,8 +542,17 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                     raise ContractError("Codex configuration changed during connection; preserved")
                 if before[path] is not None:
                     _write_atomic(backup / (str(index) + ".toml"), before[path])
-                path.parent.mkdir(parents=True, exist_ok=True)
-                _write_atomic(path, after[path])
+                if after[path] is None:
+                    if (_read_config(global_path) != after[global_path]
+                            or _read_config(project_path) != after[project_path]):
+                        raise ContractError("project wiring changed during consolidation")
+                    if (linked_worktree_identity(registrations[path].checkout) != registrations[path]
+                            or _read_config(path) != before[path]):
+                        raise ContractError("worktree changed during consolidation; configuration preserved")
+                    path.unlink()
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    _write_atomic(path, after[path])
                 written.append(path)
         except BaseException as cause:
             unresolved = []

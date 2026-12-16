@@ -141,7 +141,7 @@ Python **3.10+** · 纯本地 SQLite 权威存储 · 默认零额外模型 API K
 
 **控制按钮与知识按安装项目限制，知识库里已有项目记录不等于安装。** Codex 的 Agent Learning 菜单名称可以全局可见；`codex-connect` 分别接线全局只读入口和当前项目连接，未接入项目只显示安装提示，不展示其他项目的知识或操作。Antigravity 的核心插件保留在项目内，全局 UI 桥只保存用户明确登记的安装位置及指纹，不加载第二套 Hooks、MCP 或知识库。换号、卸载或安装变化会使旧面板失效。普通连接到期后可在界面点击“重新连接”，不重放之前的设置或归档操作。
 
-从 1.4.68 起，Codex 全局菜单发现仅提供界面资源，项目工作连接与自动 Hook 在接入前核对当前工作区的安装身份。已接入项目的子目录沿用项目绑定，嵌套独立仓库单独接入。技能自动工作也要求本轮有效 Hook 绑定。用户明确运行的源码／CLI 按所指定的工作区使用。升级现用安装并重载连接后应用新的接入检查。
+Codex 全局菜单发现仅提供界面资源。工作连接与自动 Hook 在打开知识库前核对当前目录的安装身份。同一项目的子目录和通过 Git 双向登记核验的工作树可共用主项目安装，嵌套独立仓库需要单独接入。技能自动工作还要求本轮有效 Hook 绑定。用户明确运行的源码或 CLI 按指定工作区使用。
 
 Codex 侧栏和项目 Actions 直接运行本地界面，不启动模型回合、不自动发送聊天消息或写入模型上下文；直接 UI 的结果仅返回界面。技能启动仍经过模型工具调用。项目控制台不继承任务执行权限，当前 Hook 绑定未核实时显示未知。开启管理员会使用平台额度；**项目 token 预算由同项目的三个宿主合并计账，阶段频率及模型按项目／宿主分别设置**。在 Codex 开启不会同时开启 DSH 或 Antigravity。阶段模式使用详细设置中的阶段和 token 字段；旧次数预设适用于兼容逐案模式，刷新显示已保存设置，变更仍需确认。同一 `ALP_HOME` 的全局总保护继续限制新调用。**历史按钮仅归档默认项目资料，不调用模型、不生成或发布知识**；界面分别显示归档与后续审核。详细审批使用共用本机网页。
 
@@ -307,15 +307,18 @@ python -B scripts/learning.py --workspace "$learningProject" codex-connect --ins
 
 **原生侧栏：** 更新、接线并重载 MCP 后，在提供 MCP Apps 菜单的桌面端，从对话右侧“新建标签页”→“更多工具…”选择 **Agent Learning**（部分版本直接显示）。全局连接只声明入口，实际操作经当前对话的项目连接校验，不使用“最新对话”猜测身份。连接五分钟到期后直接点击“重新连接”。
 
-**Git 工作树**。Codex Hooks 可识别 Git 双向登记的工作树，共用主项目的安装和知识库。MCP 和侧栏依赖各工作树自己的连接配置。新增工作树或更新安装后，可以从本仓库检查并批量接线。
+**每个项目只需连接一次。** 更新安装并按上文执行 `codex-connect`，重载 Codex 连接即可。宿主按当前对话的工作目录启动 MCP 时，已核验的 Git 工作树会沿用主项目的安装、知识库和侧栏。新建工作树不需要重复接线。默认命令不遍历其他工作树，也不在分支里创建 `.codex/config.toml`。文件按当前检出核对，任务与会话按对话区分。
+
+**已有独立连接的工作树可按需合并。** 先在主项目核对 `--check` 返回的 `redundant_configs` 和 `preserved_configs`。确认前者都是旧版自动生成的配置后，再执行第二条命令。
 
 ```powershell
-python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --all-worktrees --check
-# 核对清单后，补齐主项目和已验证工作树的连接
-python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --all-worktrees
+python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --consolidate-worktrees --check
+python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --consolidate-worktrees
 ```
 
-只接一棵树时，去掉 `--all-worktrees` 并把 `--workspace` 指向该工作树。在已验证工作树内省略 `--workspace` 也会选中本树。接线后重载对应的 Codex 插件连接。无效登记会跳过并返回 `partial`，遇到非受管连接会停止写入。Hook 不会改写配置。文件核对、任务与会话仍按当前检出和对话处理。曾单独记账的会话在任务关闭且操作结束后，于下一次用户输入切换到共享项目，旧记录保留。
+合并只移除整份内容完全匹配、安装来源可验证的旧连接文件，先备份到 `CODEX_HOME/agent-learning-backups/`。带自定义内容、已停用或指向其他数据目录的工作树配置会保留。无效登记会跳过并返回 `partial`。完成后重载相关连接。主项目的工具自动批准偏好不会复制到分支。若主项目限制工具、运行副本或数据目录不匹配，或工作树已有自己的 Agent Learning 连接，自动继承会让位于本地配置。仅旧宿主需要逐个接线时才显式使用 `--all-worktrees`。
+
+曾单独记账的会话在任务关闭且操作结束后，于下一次用户输入切换到共享项目，旧记录保留。
 
 **只读检查接线：** 菜单没有出现时先运行；配置正确不等于桌面已完成渲染验收。
 

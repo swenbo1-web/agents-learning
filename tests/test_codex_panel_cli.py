@@ -16,13 +16,29 @@ class CodexPanelCliTests(unittest.TestCase):
         server.assert_called_once_with(None, None, panel_discovery=True)
         server.return_value.serve.assert_called_once_with()
 
+    def test_inherited_worker_does_not_adopt_the_host_context_or_use_checkout_as_project(self):
+        binding = {"installation": "project installation", "workspace": "primary", "checkout": "branch"}
+        with patch.dict("os.environ", {"ALP_CONTEXT_HANDLE": "unrelated"}), \
+                patch("agent_learning.codex_inheritance.inherited_binding", return_value=binding), \
+                patch("agent_learning.cli.Runtime") as runtime, patch("agent_learning.cli.Server") as server:
+            self.assertEqual(main(["serve", "--panel-discovery", "--inherit-worktrees"]), 0)
+        runtime.return_value.project.assert_called_once_with("primary")
+        self.assertEqual(server.call_args.kwargs["workspace"], "branch")
+        self.assertEqual(server.call_args.kwargs["inherited"], binding)
+        self.assertIsNone(server.call_args.kwargs["context_handle"])
+
     def test_discovery_rejects_project_or_admin_arguments_before_runtime(self):
         for arguments in (["--host", "antigravity", "serve", "--panel-discovery"],
                           ["--host", "dsh", "serve", "--panel-discovery"],
                           ["serve", "--panel-discovery", "--role", "admin"],
                           ["serve", "--panel-discovery", "--context-handle", "foreign"],
                           ["serve", "--panel-discovery", "--plugin-installation", "installation"],
-                          ["serve", "--panel-discovery", "--panel-installation", "installation"]):
+                          ["serve", "--panel-discovery", "--panel-installation", "installation"],
+                          ["serve", "--inherit-worktrees"],
+                          ["--home", "other", "serve", "--panel-discovery", "--inherit-worktrees"],
+                          ["--workspace", "other", "serve", "--panel-discovery", "--inherit-worktrees"],
+                          ["--host-instance", "other", "serve", "--panel-discovery", "--inherit-worktrees"],
+                          ["serve", "--panel-discovery", "--inherit-worktrees", "--role", "admin"]):
             with self.subTest(arguments=arguments), \
                     patch("agent_learning.cli.Runtime", side_effect=AssertionError("invalid discovery opened a database")), \
                     patch("agent_learning.cli.Server") as server, redirect_stderr(io.StringIO()):

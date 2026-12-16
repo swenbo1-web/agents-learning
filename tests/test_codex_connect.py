@@ -226,7 +226,7 @@ class CodexConnectTests(unittest.TestCase):
             return checkout
         return add
 
-    def test_linked_worktree_uses_primary_installation_with_its_own_connector(self):
+    def test_linked_worktree_uses_primary_installation_without_a_separate_connector(self):
         worktree = self.git_fixture()("linked checkout")
         worktree_path = worktree / ".codex/config.toml"
         options = {"home": self.home, "config": self.config, "codex_home": self.codex_home}
@@ -244,16 +244,14 @@ class CodexConnectTests(unittest.TestCase):
         with patch.dict(os.environ, {"ALP_HOME": str(self.root / "wrong home"),
                                      "ALP_CONFIG": str(self.root / "wrong config.json")}):
             checked = connect(self.target, worktree, check=True, codex_home=self.codex_home)
-            self.assertEqual(checked["changes_needed"], [str(worktree_path)])
+            self.assertEqual(checked["changes_needed"], [])
             self.assertFalse(worktree_path.exists())
             connected = connect(self.target, worktree, codex_home=self.codex_home)
-        self.assertEqual(connected["workspace"], str(worktree))
-        self.assertEqual(connected["changed_configs"], [str(worktree_path)])
-        fields = self.fields(worktree_path)
-        self.assertEqual(json.loads(fields[(*SERVER, "cwd")][2]), str(worktree))
-        self.assertEqual(fields[(*SERVER, "args")][2], self.fields(self.project_path)[(*SERVER, "args")][2])
-        self.assertEqual(json.loads(fields[(*ENV, "ALP_HOME")][2]), str(self.home))
-        self.assertEqual(json.loads(fields[(*ENV, "ALP_CONFIG")][2]), str(self.config))
+        self.assertEqual(connected["workspace"], str(self.workspace))
+        self.assertTrue(connected["worktree_inheritance"])
+        self.assertEqual(connected["changed_configs"], [])
+        self.assertFalse(worktree_path.parent.exists())
+        self.assertIn("--inherit-worktrees", self.fields(self.global_path)[(*SERVER, "args")][2])
         self.assertEqual(self.project_path.read_bytes(), original_project)
         self.assertEqual(self.global_path.read_bytes(), original_global)
         self.assertFalse(connect(self.target, worktree, **options)["restart_required"])
@@ -297,10 +295,15 @@ class CodexConnectTests(unittest.TestCase):
         self.assertFalse(self.connect(all_worktrees=True)["restart_required"])
         self.assertFalse(self.home.exists())
         # Use the exact native server command, cwd and environment from the new checkout.
+        tools = self.list_tools(fields, json.loads(fields[(*SERVER, "cwd")][2]))
+        self.assertTrue({"session_context", "work_memory_read"} <= tools)
+
+    def list_tools(self, fields, cwd, **overrides):
         env = dict(os.environ, CODEX_HOME=str(self.codex_home))
         env.pop("ALP_CONTEXT_HANDLE", None)
         for key in ("ALP_HOME", "ALP_CONFIG"):
             env[key] = json.loads(fields[(*ENV, key)][2])
+        env.update(overrides)
         messages = [
             {"jsonrpc": "2.0", "method": "initialize", "id": 1,
              "params": {"protocolVersion": "2025-11-25", "capabilities": {},
@@ -310,13 +313,54 @@ class CodexConnectTests(unittest.TestCase):
         ]
         response = subprocess.run([json.loads(fields[(*SERVER, "command")][2]),
                                    *json.loads(fields[(*SERVER, "args")][2])],
-                                  cwd=json.loads(fields[(*SERVER, "cwd")][2]), env=env,
+                                  cwd=cwd, env=env,
                                   input="\n".join(map(json.dumps, messages)) + "\n", encoding="utf-8",
                                   capture_output=True, check=True, timeout=30)
         tools = json.loads(response.stdout.splitlines()[-1])["result"]["tools"]
-        self.assertTrue({"session_context", "work_memory_read"} <= {tool["name"] for tool in tools})
+        return {tool["name"] for tool in tools}
 
-    def test_implicit_workspace_in_a_linked_subdirectory_checks_that_checkout_only(self):
+    def test_catalog_validates_the_actual_checkout_before_opening_data(self):
+        add = self.git_fixture()
+        self.connect()
+        linked = add("new linked branch")
+        nested, artifact = linked / "src", linked / "build/local/demo"
+        nested.mkdir()
+        artifact.mkdir(parents=True)
+        fields = self.fields(self.global_path)
+        public = {"learning_panel_open"}
+        fake, separate = self.root / "fake", nested / "separate"
+        fake.mkdir()
+        shutil.copyfile(linked / ".git", fake / ".git")
+        (separate / ".git").mkdir(parents=True)
+        for cwd in (self.root, fake, separate, artifact):
+            with self.subTest(directory=cwd):
+                self.assertEqual(self.list_tools(fields, cwd), public)
+        other = self.root / "foreign"
+        self.assertEqual(self.list_tools(fields, linked, ALP_HOME=str(other)), public)
+        self.assertFalse(other.exists())
+        self.assertEqual(self.list_tools(fields, linked, ALP_CONFIG=str(other / "config.json")), public)
+        raw = self.project_path.read_bytes()
+        for directive in (b'enabled = false', b'disabled_tools = ["task_update"]\nenabled = true',
+                          b'enabled_tools = ["session_context"]\nenabled = true'):
+            self.project_path.write_bytes(raw.replace(b"enabled = true", directive))
+            self.assertEqual(self.list_tools(fields, nested), public)
+        self.project_path.write_bytes(raw)
+        local = nested / ".codex/config.toml"
+        self.seed(local, '[mcp_servers.agent_learning]\nenabled=false\n')
+        self.assertEqual(self.list_tools(fields, nested), public)
+        self.seed(local, 'model = "local-choice"\n')
+        self.assertFalse(self.home.exists())
+        self.project_path.write_bytes(raw.replace(b"enabled = true", b"enabled = true\nstartup_timeout_sec = 30")
+            + b'\n[mcp_servers.agent_learning.tools.session_context]\napproval_mode = "approve"\n')
+        self.assertTrue(self.connect(check=True)["worktree_inheritance"])
+        tools = self.list_tools(fields, nested)
+        self.assertTrue({"session_context", "learning_status", "work_memory_read",
+                         "learning_panel_open", "learning_panel_direct_action"} <= tools)
+        self.assertFalse(any(name.startswith("admin_") for name in tools))
+        self.assertNotIn(b"approval_mode", self.global_path.read_bytes())
+        self.assertFalse((linked / ".codex").exists())
+
+    def test_implicit_workspace_in_a_linked_subdirectory_checks_only_the_primary(self):
         add = self.git_fixture()
         current, other = add("current"), add("other")
         nested = current / "src"
@@ -325,11 +369,12 @@ class CodexConnectTests(unittest.TestCase):
         path = current / ".codex/config.toml"
         with patch.object(Path, "cwd", return_value=nested):
             checked = connect(self.target, check=True, codex_home=self.codex_home)
-            self.assertEqual(checked["changes_needed"], [str(path)])
-            self.assertEqual(checked["workspace"], str(current))
+            self.assertEqual(checked["changes_needed"], [])
+            self.assertEqual(checked["workspace"], str(self.workspace))
             self.assertFalse(path.parent.exists())
             result = connect(self.target, codex_home=self.codex_home)
-            self.assertEqual(result["changed_configs"], [str(path)])
+            self.assertEqual(result["changed_configs"], [])
+            self.assertFalse(path.parent.exists())
             self.assertFalse((other / ".codex").exists())
             (linked_worktree_identity(current).git_dir / "commondir").write_bytes(b"..\n")
             with self.assertRaisesRegex(ContractError, "unverified Git checkout"):
@@ -337,6 +382,128 @@ class CodexConnectTests(unittest.TestCase):
         with patch.object(Path, "cwd", return_value=self.root):
             self.assertEqual(connect(self.target, check=True, codex_home=self.codex_home, home=self.home,
                                      config=self.config)["workspace"], str(self.workspace))
+
+    def test_consolidation_previews_and_backs_up_only_generated_files(self):
+        add = self.git_fixture()
+        old, custom = add("old"), add("custom")
+        self.connect(all_worktrees=True)
+        fresh = add("fresh")
+        path, kept = (root / ".codex/config.toml" for root in (old, custom))
+        original = path.read_bytes()
+        edited = kept.read_bytes() + b'\n[unrelated]\nkey = "keep"\n'
+        kept.write_bytes(edited)
+        primary = self.project_path.read_bytes()
+        checked = self.connect(consolidate_worktrees=True, check=True)
+        self.assertEqual(checked["redundant_configs"], [str(path)])
+        self.assertEqual(checked["preserved_configs"], [str(kept)])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse((fresh / ".codex").exists())
+        self.assertIn("--consolidate-worktrees", checked["connect_argv"])
+        result = self.connect(consolidate_worktrees=True)
+        self.assertEqual(result["changed_configs"], [str(path)])
+        self.assertFalse(path.exists())
+        self.assertFalse((fresh / ".codex").exists())
+        self.assertEqual(kept.read_bytes(), edited)
+        self.assertEqual(self.project_path.read_bytes(), primary)
+        backup = Path(result["backup_directory"])
+        self.assertEqual((backup / "0.toml").read_bytes(), original)
+        self.assertEqual(json.loads((backup / "paths.json").read_text(encoding="utf-8")), [str(path)])
+        self.assertFalse(self.connect(consolidate_worktrees=True)["restart_required"])
+        self.assertFalse(self.home.exists())
+        with self.assertRaises(ContractError):
+            self.connect(all_worktrees=True, consolidate_worktrees=True)
+
+    def test_cleanup_requires_current_host_wiring_and_never_rewrites_it(self):
+        checkout = self.git_fixture()("old checkout")
+        self.connect(all_worktrees=True)
+        path = checkout / ".codex/config.toml"
+        original = path.read_bytes()
+        legacy = self.global_path.read_bytes().replace(b', "--inherit-worktrees"', b"")
+        self.global_path.write_bytes(legacy)
+        with self.assertRaisesRegex(ContractError, "preserved"):
+            self.connect(consolidate_worktrees=True)
+        self.assertEqual(self.global_path.read_bytes(), legacy)
+        self.assertEqual(path.read_bytes(), original)
+        with patch("agent_learning.codex_connect.registered_worktrees",
+                   side_effect=AssertionError("ordinary connection enumerated branches")):
+            self.assertEqual(self.connect()["changed_configs"], [str(self.global_path)])
+        self.assertEqual(path.read_bytes(), original)
+        saved = {}
+        for parent in (self.global_path, self.project_path):
+            saved[parent] = parent.read_bytes().replace(b'enabled = true', b'enabled = true   # keep')
+            parent.write_bytes(saved[parent])
+        checked = self.connect(consolidate_worktrees=True, check=True)
+        self.assertEqual(checked["changes_needed"], [str(path)])
+        self.assertEqual(checked["worktrees"][1]["status"], "redundant")
+        result = subprocess.run(checked["connect_argv"], cwd=checkout, capture_output=True,
+                                timeout=30, check=True)
+        self.assertEqual(json.loads(result.stdout)["worktrees"][1]["status"], "inherited")
+        self.assertFalse(path.exists())
+        self.assertEqual(saved, {p: p.read_bytes() for p in saved})
+        self.assertFalse(self.home.exists())
+
+    def test_consolidation_rolls_back_when_another_registration_changes(self):
+        add = self.git_fixture()
+        first, second = add("first"), add("second")
+        self.connect(all_worktrees=True)
+        paths = [w / ".codex/config.toml" for w in (first, second)]
+        originals = {p: p.read_bytes() for p in paths}
+        unlink = Path.unlink
+        def change_registration(path, *args, **kwargs):
+            unlink(path, *args, **kwargs)
+            if path == paths[0]:
+                (linked_worktree_identity(second).git_dir / "commondir").write_bytes(b"..\n")
+        with patch.object(Path, "unlink", change_registration):
+            with self.assertRaisesRegex(ContractError, "changed during connection"):
+                self.connect(consolidate_worktrees=True)
+        self.assertEqual(originals, {p: p.read_bytes() for p in paths})
+
+    def test_consolidation_preserves_disabled_or_different_connections(self):
+        checkout = self.git_fixture()("private")
+        self.connect(all_worktrees=True)
+        path = checkout / ".codex/config.toml"
+        original = path.read_bytes()
+        for old, new in ((b"enabled = true", b"enabled = false"), (b"settings.json", b"custom.json"),
+                         (b"--panel-installation", b"--plugin-installation")):
+            edited = original.replace(old, new)
+            self.assertNotEqual(original, edited)
+            path.write_bytes(edited)
+            result = self.connect(consolidate_worktrees=True)
+            self.assertEqual(result["preserved_configs"], [str(path)])
+            self.assertEqual(path.read_bytes(), edited)
+
+    def test_consolidation_refuses_disabled_or_restricted_parent(self):
+        checkout = self.git_fixture()("legacy")
+        self.connect(all_worktrees=True)
+        path = checkout / ".codex/config.toml"
+        original = path.read_bytes()
+        for parent in (self.project_path, self.global_path):
+            raw = parent.read_bytes()
+            for directive in (b'enabled = false', b'enabled = true\ndisabled_tools = ["task_update"]'):
+                edited = raw.replace(b'enabled = true', directive)
+                parent.write_bytes(edited)
+                with self.assertRaisesRegex(ContractError, "preserved"):
+                    self.connect(consolidate_worktrees=True)
+                self.assertEqual(parent.read_bytes(), edited)
+                self.assertEqual(path.read_bytes(), original)
+            parent.write_bytes(raw)
+
+    def test_consolidation_preserves_an_edit_while_backing_up(self):
+        checkout = self.git_fixture()("edited")
+        self.connect(all_worktrees=True)
+        path = checkout / ".codex/config.toml"
+        original = path.read_bytes()
+        edited = original + b"\n# concurrent change\n"
+
+        def write(destination, raw):
+            _write_atomic(destination, raw)
+            if destination.name == "0.toml":
+                path.write_bytes(edited)
+
+        with patch("agent_learning.codex_connect._write_atomic", side_effect=write):
+            with self.assertRaisesRegex(ContractError, "changed during consolidation"):
+                self.connect(consolidate_worktrees=True)
+        self.assertEqual(path.read_bytes(), edited)
 
     def test_batch_reports_stale_registrations_and_never_creates_forged_targets(self):
         valid = self.git_fixture()("valid")

@@ -311,15 +311,18 @@ Replace `$learningProject` with your existing project's absolute path. `codex-co
 
 **Native side panel:** after updating, connecting and reloading MCP, open the conversation side panel's new-tab menu → **More tools… → Agent Learning** on supported desktop hosts (some versions show the entry directly). The global connection advertises an entrypoint; actual calls use the current thread's verified project connection. It never guesses the latest conversation. When the five-minute connection expires, click Reconnect in the panel.
 
-**Git worktrees.** Codex Hooks recognize linked worktrees with verified Git registration in both directions and share the primary checkout's installation and project knowledge. MCP and the side panel rely on each checkout's connection settings. After adding worktrees or upgrading, run these commands from this repository.
+**Connect once per project.** Upgrade the installation, run `codex-connect` as shown above and reload the connections. When the host starts MCP in the thread's working directory, Git worktrees with verified registration in both directions share the primary project's installation, knowledge and side panel. New worktrees need no separate setup. By default the command neither enumerates other worktrees nor creates a branch `.codex/config.toml`. File checks use the current checkout. Tasks and sessions stay scoped to the conversation. Independent nested repositories need their own installation.
+
+**Optional cleanup of older worktree connections.** Run the first command from this repository. Check `redundant_configs` and `preserved_configs` and run the second command only after confirming the former are generated connections.
 
 ```powershell
-python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --all-worktrees --check
-# After checking the list, connect the primary and verified linked worktrees
-python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --all-worktrees
+python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --consolidate-worktrees --check
+python -B scripts/learning.py --workspace "$learningProject" codex-connect --installation "$learningPlugin" --consolidate-worktrees
 ```
 
-For one checkout, omit `--all-worktrees` and point `--workspace` at the worktree. Running inside a verified linked worktree without `--workspace` selects that checkout. Reload the affected connections. Invalid registrations are skipped with status `partial`. Unmanaged connections stop the write. Hooks do not edit configuration. Files, tasks, and sessions stay scoped to each checkout and conversation. A previously separate session switches at its next user prompt once its task is closed and operations have stopped. Earlier records stay intact.
+Consolidation backs up matching files under `CODEX_HOME/agent-learning-backups/` before removing them. It requires a verified installation and an exact match for the entire generated file. It preserves custom, disabled and differently scoped worktree configurations. Invalid registrations are skipped with status `partial`. Reload affected connections afterward. Automatic approval preferences stay in the primary checkout. Tool restrictions, a mismatched runtime or data path, or a worktree's own Agent Learning connector prevent inheritance. Use `--all-worktrees` only for older hosts that require individual connections.
+
+A previously separate session switches at its next user prompt once its task is closed and operations have stopped. Earlier records stay intact.
 
 **Read-only connection check:** if the entry is absent, check configuration first. Correct wiring does not establish that the desktop has rendered it.
 

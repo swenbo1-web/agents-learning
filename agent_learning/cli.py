@@ -129,6 +129,7 @@ def parser():
     serve.add_argument("--plugin-installation", help="Codex项目插件安装目录；在初始化和工具调用前验证当前工作区接入")
     serve.add_argument("--panel-installation", help="Codex可视化面板对应的已验证项目安装目录")
     serve.add_argument("--panel-discovery", action="store_true", help="向Codex宿主目录声明只读UI入口；实际操作仍须当前项目的安装绑定")
+    serve.add_argument("--inherit-worktrees", action="store_true", help="仅按宿主当前目录继承经核实的 Git 主项目连接")
     panel = sub.add_parser("panel-serve", help="供原生宿主界面调用的有限JSON控制桥，不执行任意命令")
     panel.add_argument("--installation", required=True, help="当前项目的原生插件安装目录")
     codex_panel = sub.add_parser("codex-panel", help="打开当前项目的本机控制台；不发送对话或调用模型")
@@ -146,7 +147,9 @@ def parser():
     codex_connect.add_argument("--codex-home", help="Codex配置目录；默认CODEX_HOME或~/.codex")
     codex_connect.add_argument("--check", action="store_true", help="只读核对接线，不创建数据或调用模型")
     codex_connect.add_argument("--all-worktrees", action="store_true",
-                               help="同时处理安装主目录及经 Git 双向验证的关联工作树，可配合 --check 只读核对")
+                               help="旧宿主兼容模式，显式写入各工作树独立配置。通常只需连接主项目")
+    codex_connect.add_argument("--consolidate-worktrees", action="store_true",
+                               help="备份并移除完全匹配的旧工作树连接文件，保留自定义内容。配合 --check 只读预览")
     bind = sub.add_parser("session-bind", help="本地受信任入口登记宿主会话，不读取账户凭证")
     bind.add_argument("--conversation", required=True)
     bind.add_argument("--agent-id")
@@ -541,7 +544,7 @@ def main(argv=None):
                 from .codex_connect import connect
                 result = connect(args.installation, workspace=args.workspace, home=args.home, config=args.config,
                     codex_home=args.codex_home, check=args.check, repair_python=args.repair_python,
-                    all_worktrees=args.all_worktrees)
+                    all_worktrees=args.all_worktrees, consolidate_worktrees=args.consolidate_worktrees)
                 print(encode(result))
                 return 1 if result["status"] == "partial" else 0
             elif args.command == "codex-action":
@@ -592,14 +595,24 @@ def main(argv=None):
             print(encode(repair_command(args)))
             return 0
         if args.command == "serve":
+            if args.inherit_worktrees and (not args.panel_discovery or args.workspace is not None
+                                           or args.home is not None or args.host_instance != "default"):
+                raise ContractError("worktree inheritance requires host discovery and the process working directory")
             if args.panel_discovery:
                 if (args.host != "codex" or args.role != "worker" or args.panel_installation
                         or args.plugin_installation or args.context_handle):
                     raise ContractError("panel discovery requires an unbound Codex worker connection")
-                Server(None, None, panel_discovery=True).serve()
-                return 0
+                if args.inherit_worktrees:
+                    from .codex_inheritance import inherited_binding
+                    project_installation = inherited_binding(Path.cwd())
+                if not project_installation:
+                    Server(None, None, panel_discovery=True).serve()
+                    return 0
+                args.workspace = project_installation["checkout"]
+                args.panel_installation = project_installation["installation"]
+                args.panel_discovery = False
             installation = args.plugin_installation or args.panel_installation
-            if installation:
+            if installation and not project_installation:
                 if args.host != "codex" or args.role != "worker":
                     raise ContractError("project panel connections require a Codex worker")
                 if (args.plugin_installation and args.panel_installation
@@ -784,11 +797,12 @@ def main(argv=None):
         project = runtime.project(project_workspace)
         if args.command == "serve":
             handle = args.context_handle
-            if handle is None and args.host == "codex":
+            if handle is None and args.host == "codex" and not args.inherit_worktrees:
                 handle = os.environ.get("ALP_CONTEXT_HANDLE")
             Server(runtime, project, args.role, context_handle=handle, workspace=args.workspace,
                    panel_installation=args.panel_installation, panel_discovery=args.panel_discovery,
-                   plugin_installation=args.plugin_installation).serve()
+                   plugin_installation=args.plugin_installation,
+                   inherited=project_installation if args.inherit_worktrees else None).serve()
             return 0
         if args.command == "status": result = runtime.status(project)
         elif args.command == "history-prepare":

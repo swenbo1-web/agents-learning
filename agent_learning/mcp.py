@@ -260,7 +260,7 @@ class Server:
     SUPPORTED_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 
     def __init__(self, runtime, project, role="worker", context_handle=None, workspace=None,
-                 panel_installation=None, panel_discovery=False, plugin_installation=None):
+                 panel_installation=None, panel_discovery=False, plugin_installation=None, *, inherited=None):
         if role not in {"worker", "admin"}:
             raise ContractError("invalid server role")
         if type(panel_discovery) is not bool or panel_discovery and (
@@ -270,6 +270,9 @@ class Server:
             raise ContractError("panel discovery cannot bind a project installation or context")
         if runtime is None and not panel_discovery:
             raise ContractError("a project runtime is required")
+        if inherited is not None and (not panel_installation or panel_discovery or context_handle is not None
+                                      or runtime.host != "codex" or role != "worker"):
+            raise ContractError("inherited worktree connections require an unbound Codex project worker")
         if plugin_installation is not None and (runtime.host != "codex" or role != "worker"):
             raise ContractError("plugin installation connections require a Codex worker")
         if (plugin_installation is not None and panel_installation is not None
@@ -281,6 +284,7 @@ class Server:
         self.context_handle = context_handle
         # 仅受信启动入口可以提供工作区；模型参数不能选择任意外部checkout。
         self.workspace = workspace
+        self.inherited = inherited
         self.plugin_installation = (plugin_installation or panel_installation
                                     if not panel_discovery and runtime.host == "codex" and role == "worker"
                                     else plugin_installation)
@@ -318,6 +322,11 @@ class Server:
         return self.direct_panel is not None and self.direct_panel.eligible()
 
     def _plugin_binding(self):
+        if self.inherited is not None:
+            from .codex_inheritance import inherited_binding
+            if inherited_binding(Path.cwd()) != self.inherited:
+                raise ContractError("project_not_installed_or_changed")
+            return self.inherited
         from .project_admission import require_project_installation
         from .release import RELEASE_DIRECTORY
         source = Path(__file__).resolve().parent.parent
@@ -445,12 +454,12 @@ class Server:
         if name not in self.tools:
             raise ProtocolError(-32602, "unknown tool")
         validate(args, self.tools[name][1])
+        if (self.inherited is not None or name not in PANEL_TOOL_NAMES) and not self._plugin_eligible():
+            raise ContractError("project_not_installed_or_changed")
         if name in DIRECT_PANEL_TOOL_NAMES:
             return self._direct_panel_call(name, args, request_meta)
         if name in {"learning_panel", "learning_panel_action"}:
             return self._panel_call(name, args)
-        if not self._plugin_eligible():
-            raise ContractError("project_not_installed_or_changed")
         p, r = self.project, self.runtime
         if name in {"candidate_reference_read", "candidate_reference_feedback"}:
             from .candidate_references import read as candidate_read, feedback as candidate_feedback
@@ -643,7 +652,7 @@ class Server:
                 result = {"tools": []}
                 worker_eligible = self._plugin_eligible()
                 for name, (description, contract) in self.tools.items():
-                    if name not in PANEL_TOOL_NAMES and not worker_eligible:
+                    if not worker_eligible and (self.inherited is not None or name not in PANEL_TOOL_NAMES):
                         continue
                     if name in PANEL_TOOL_NAMES - DIRECT_PANEL_TOOL_NAMES and not self._panel_eligible():
                         continue
@@ -670,7 +679,8 @@ class Server:
                   and (self.panel_discovery or self.panel is not None
                        and (self.panel_ui_supported or self._direct_panel_eligible()))):
                 from .panel_ui import DIRECT_COMPAT_RESOURCE_URI, DIRECT_RESOURCE_URI, MIME_TYPE, RESOURCE_URI, resource_content
-                if not self._panel_eligible() and not self.panel_discovery:
+                if (not self.panel_discovery and (not self._panel_eligible()
+                        or self.inherited is not None and not self._plugin_eligible())):
                     if method == "resources/read":
                         raise ProtocolError(-32602, "panel resource is unavailable")
                     result = {"resources": []}
