@@ -20,6 +20,7 @@ WORK_LIMIT = 256
 DEEP_WORK_LIMIT = 20_000
 _WORK_BATCH = 64
 OUTPUT_LIMIT = 512
+TOOL_RECEIPT_LIMIT = 512
 
 
 def _formal(db, project, examples, since, until):
@@ -300,7 +301,7 @@ def _context(db, project, since, until, examples):
             if kind == "file_update":
                 warning = card.get("file_warning")
                 state = card.get("file_state_digest")
-                if warning in ("identity_missing", "unverified"):
+                if warning in ("identity_missing", "outside_workspace", "unverified"):
                     file_evidence[warning] += 1
                 elif warning is None and isinstance(state, str) and re.fullmatch(r"[0-9a-f]{64}", state):
                     file_evidence["verified_metadata"] += 1
@@ -334,6 +335,64 @@ def _context(db, project, since, until, examples):
                 {"kind": kind, "item_id": identity, "repeats": n,
                  **({"file_state_counts": dict(file_examples[identity])} if kind == "file_update" else {})}
                 for (kind, identity), n in repeated.most_common(examples)]}
+
+
+def _tool_receipts(db, project, since, until):
+    """Sample recent Pre callbacks and classify their current, bound operation.
+
+    An operation can get a late Post after a Stop. Do not infer success,
+    failure or a missing callback from the outcome column alone.
+    """
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='events' "
+                      "AND name='events_project_type'").fetchone():
+        return {"available": False, "checked": None, "by_status": {}, "truncated": True}
+    rows = db.execute("""
+        WITH recent AS (
+            SELECT rowid AS seq,id,project,conversation,operation,agent,assignment_id,task_id,
+                   task_revision,task_write_version,execution_epoch,outcome,created
+            FROM events INDEXED BY events_project_type
+            WHERE project=? AND type='PreToolUse' ORDER BY rowid DESC LIMIT ?
+        )
+        SELECT e.id,e.operation,e.created,e.outcome,o.decision,o.state,o.observation,o.conflict,
+               last.id,last.type,last.outcome
+        FROM recent e LEFT JOIN operations o
+          ON o.project=e.project AND o.id=e.operation AND o.conversation=e.conversation
+          AND o.agent IS e.agent AND o.assignment_id IS e.assignment_id AND o.task_id IS e.task_id
+          AND o.task_revision IS e.task_revision AND o.task_write_version IS e.task_write_version
+          AND o.execution_epoch IS e.execution_epoch
+        LEFT JOIN events last
+          ON last.id=o.last_event AND last.project=o.project AND last.operation=o.id
+          AND last.conversation=o.conversation AND last.agent IS o.agent AND last.assignment_id IS o.assignment_id
+          AND last.task_id IS o.task_id AND last.task_revision IS o.task_revision
+          AND last.task_write_version IS o.task_write_version AND last.execution_epoch IS o.execution_epoch
+        ORDER BY e.seq DESC""", (project, TOOL_RECEIPT_LIMIT + 1))
+    seen, counts = set(), Counter()
+    truncated = False
+    for i, row in enumerate(rows):
+        if i == TOOL_RECEIPT_LIMIT:
+            truncated = True
+            break
+        pre, operation, created, outcome, decision, state, observation, conflict, last, kind, result = row
+        if type(created) not in (int, float):
+            truncated = True
+            continue
+        if not since <= created <= until or (operation and operation in seen):
+            continue
+        seen.add(operation)
+        status = "unlinked"
+        if conflict or "conflict" in (outcome, result, state, observation):
+            status = "conflict"
+        elif outcome == "denied" or decision == "denied":
+            status = "denied"
+        elif decision in ("allowed", "observed") and "invalidated" not in (outcome, result):
+            if kind == "PreToolUse" and last == pre:
+                status = {"started": "awaiting_post", "unknown": "missing_post_unknown"}.get(state, status)
+            elif kind == "PostToolUse":
+                status = (state if state == observation == result and state in
+                          ("succeeded", "failed", "running", "call_completed") else "post_unknown")
+        counts[status] += 1
+    return {"available": True, "sample": "latest_retained_pre", "limit": TOOL_RECEIPT_LIMIT,
+            "checked": sum(counts.values()), "by_status": dict(counts), "truncated": truncated}
 
 
 def _usage(db, project, since, until):
@@ -370,6 +429,7 @@ def project_quality(db, project, *, now=None, deep_work=False, deadline=None, ex
         return {"project_id": project, "read_only": True, "as_of": until, "window_days": WINDOW_DAYS,
                 "semantic_verification": False, "formal": formal, "review_priority": priority,
                 "candidates": _candidates(db, project, examples),
+                "tool_receipts": _tool_receipts(db, project, since, until),
                 "context": _context(db, project, since, until, examples), "usage": _usage(db, project, since, until),
                 "work": _work(db, project, DEEP_WORK_LIMIT if deep_work else WORK_LIMIT, deadline, examples)}
     finally:

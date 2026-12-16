@@ -25,6 +25,19 @@ def pending_source_risk(item):
     return (item.get("_pending_source_risk") is True and item.get("_source_risk_kind") in SOURCE_RISK_KINDS)
 
 
+def outside_workspace_only(item):
+    """Classify only a fully enumerated set of out-of-scope file checks."""
+    observation = item.get("file_observation") or {}
+    files = item.get("files") or []
+    if not files or item.get("files_count", len(files)) != len(files) or item.get("file_projection_incomplete"):
+        return False
+    if observation and (observation.get("reason") != "file_state_unverified"
+                        or not observation.get("total_count") == observation.get("checked_count") == len(files)):
+        return False
+    return all(f.get("checkout_key") and f.get("current_version", {}).get("status") == "outside_workspace"
+               for f in files)
+
+
 def identity_receipt(token):
     """Parse only intact, bounded display receipts. They carry no file authority."""
     match = _IDENTITY_RECEIPT.fullmatch(token) if isinstance(token, str) else None
@@ -455,7 +468,7 @@ def join_recheck(identity, item, card, delivered, lines, available):
 
 
 class FileNoticeGate:
-    def __init__(self, runtime, project, conversation, agent, scope, delivery, *, workspace=None):
+    def __init__(self, runtime, project, conversation, agent, scope, delivery, *, workspace=None, fresh_query=None):
         from .work_files import checkout_key
         self.r, self.project, self.conversation, self.agent = runtime, project, conversation, agent or ""
         self.scope, self.delivery = scope, delivery
@@ -464,6 +477,8 @@ class FileNoticeGate:
         self._pathless_update_keys = None
         self._resolved_pathless_updates = []
         self._resolved_uncertainties = []
+        self.file_rotation = None
+        self.fresh_query = fresh_query.casefold() if fresh_query is not None else None
 
     def _index_scope(self):
         """File-index frequency is not proof of persistent model coverage."""
@@ -711,6 +726,29 @@ class FileNoticeGate:
         except sqlite3.Error:
             return False
 
+    def repeated_outside_warning(self, item, card, receipt, task, context_epoch):
+        """A manifest edit in this checkout cannot change a foreign file's visibility."""
+        if (self.r.host != "codex" or self.agent or not task or not task.get("id")
+                or not receipt or not receipt[2] or ":unverified:" not in receipt[2]
+                or card.get("files") or card.get("related_memories") or not outside_workspace_only(item)
+                or item.get("type") != "file_change" or item.get("state") != "unknown"
+                or item.get("validation_level") != "tool_observed" or not item.get("_same_exposed_source")
+                or item.get("_unseen_file_paths") or item.get("_source_risk_kind")):
+            return False
+        from .runtime import digest
+        # The receipt already identifies the exact card, source version, and
+        # every changed checkout/path. A new task, epoch or fuller card wins.
+        token = "outside:" + digest([self.r.host_scope, self.r.session_epoch(), self.r.host_epoch(),
+            self.observer_checkout, task["id"], task.get("revision"), context_epoch, receipt[2]])
+        item["_uncertainty_token"] = token
+        try:
+            previous = self.r.db.execute("SELECT uncertainty_token FROM work_file_check_schedule "
+                "WHERE project=? AND conversation=? AND agent=? AND memory_id=?",
+                (self.project, self.conversation, self.agent, item["memory_id"])).fetchone()
+            return bool(previous and previous[0] == token)
+        except sqlite3.Error:
+            return False
+
     def record_update(self, receipt):
         if receipt is None:
             return
@@ -757,6 +795,9 @@ class FileNoticeGate:
             pass
 
     def record_resolved_updates(self):
+        if self.file_rotation is not None:
+            self.file_rotation.commit(automatic=True)
+            self.file_rotation = None
         if not self._resolved_pathless_updates and not self._resolved_uncertainties:
             return
         try:

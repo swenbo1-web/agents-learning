@@ -53,6 +53,8 @@ def _project(db, project, now, deadline, deep_work, examples):
         result.update(awaiting_stop=stages, events=volume, status="ok")
         if result["work"]["deadline_reached"]:
             result.update(status="partial", reason="work_query_budget_exceeded")
+        elif not result["tool_receipts"]["available"]:
+            result.update(status="partial", reason="tool_receipts_index_unavailable")
         return result
     except sqlite3.OperationalError as exc:
         message = str(exc).lower()
@@ -86,11 +88,13 @@ def _page_summary(reports):
                         "evidence_checked", "evidence_with_findings", "with_findings")),
         ("work", ("total", "checked", "with_findings")),
         ("context", ("outputs", "persistent_exact_repeats", "repeat_chars", "malformed")),
+        ("tool_receipts", ("checked",)),
         ("events", ("rows", "payload_bytes", "tool_payload_bytes")),
     ):
         totals[section] = {key: sum(r[section][key] for r in ready) if ready and
                            all(r[section].get(key) is not None for r in ready) else None for key in fields}
     for section, fields in (("review_priority", ("by_reason",)),
+                            ("tool_receipts", ("by_status",)),
                             ("context", ("cards_by_kind", "repeats_by_kind", "repeat_chars_by_kind",
                                          "file_updates_by_evidence", "file_update_repeats_by_state",
                                          "file_update_repeat_chars_by_state"))):

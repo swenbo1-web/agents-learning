@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
-import math
 from pathlib import Path
 import re
 import sqlite3
@@ -24,17 +23,11 @@ WORK_READ_FILE_CHECK_LIMIT = 64
 WORK_EXPOSURE_FILE_CHECK_LIMIT = 32
 WORK_EXPOSURE_OWNER_LIMIT = 100
 WORK_EXPOSURE_CALLBACK_FILE_LIMIT = 256
-WORK_CHECK_RANK_REBASE = 10**9
 BACKGROUND_SUMMARY_AGE = 30 * 86400
 
 
 def _file_focus_key(item):
     return item["checkout_key"] + ":" + item["relative_path"]
-
-
-def _file_check_rank(value):
-    """An invalid optional rank is due now; finite old ranks retain order."""
-    return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else 0
 
 
 def _body_projection(row):
@@ -731,24 +724,31 @@ def _identity_reminder(item, row, stored, unresolved, scope, *, focus_id, focus_
                    for path in unresolved)
 
 
+def _passive_foreign_write(row, item, focus_id, observer, paths, query):
+    """Neither an inherited prompt nor a topic match reopens an unrelated old checkout."""
+    from .work_notice_delivery import outside_workspace_only
+    return (focus_id and observer and query is not None and not item.get("source_changed")
+            and _passive_old_gap(item, row, focus_id) and not item.get("file_projection_incomplete")
+            and row["workspace_key"] != observer and outside_workspace_only(item)
+            and all(f["checkout_key"] == row["workspace_key"] and _file_focus_key(f) not in paths
+                    and not _file_named(f["relative_path"], query) for f in item["files"]))
+
+
 def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_summary=False,
-                            task=None, observer=None, previous_checkout=None):
+                            task=None, observer=None, previous_checkout=None, fresh_query=None):
     """Keep passive file changes pending for a task that actually uses the source."""
-    from .work_notice_delivery import file_notice, SOURCE_RISK_KINDS
+    from .work_notice_delivery import file_notice, outside_workspace_only, SOURCE_RISK_KINDS
     if not task_id:
         return False
     # Leaving a checkout does not establish a file change. A manual expansion
     # of the warning also cannot turn it into a change in the new checkout.
-    observation = item.get("file_observation") or {}
     files = item.get("files") or []
     outside = (item.get("type") == "file_change" and item.get("state") == "unknown"
         and item.get("validation_level") == "tool_observed" and row["task_id"]
         and not item.get("source_changed") and item.get("_source_risk_kind") not in SOURCE_RISK_KINDS
         and not any(item.get(k) for k in ("candidate_reference_risk", "published_knowledge_risk",
                                           "pending_counterexample_count", "file_state_restored"))
-        and observation.get("reason") == "file_state_unverified"
-        and observation.get("total_count") == observation.get("checked_count") == len(files) > 0
-        and all(f.get("current_version", {}).get("status") == "outside_workspace" for f in files))
+        and outside_workspace_only(item))
     if row["task_id"] == task_id:
         # A task can continue in a second worktree. Defer only automatic
         # observations verified in their own former primary. Losing a linked
@@ -772,6 +772,10 @@ def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_
         prior_id = _shown_task_id(row)
     except (ValueError, TypeError):
         return False
+    if outside and observer and row["task_id"] != task_id:
+        # Loss of a linked root still needs a real availability warning.
+        return _passive_foreign_write(row, item, task_id, observer, focus_paths,
+                                      fresh_query if fresh_query is not None else query)
     if not outside and (not prior_id or prior_id == task_id):
         return False
     for file in item["files"]:
@@ -1732,8 +1736,8 @@ class WorkMemoryMixin:
                     (project, conversation, agent_id or "", item["memory_id"], item["revision"], item["source_version"],
                      context_epoch, _exposure_task_key(task_state), delivery, method, now, file_state))
                 prior = schedule["uncertainty_token"] if schedule else None
-                # A new display or explicit read supersedes a pathless summary reminder.
-                token = item.get("_uncertainty_token") or (None if str(prior).startswith("summary:") else prior)
+                # A new display or explicit read supersedes a pathless recheck.
+                token = item.get("_uncertainty_token") or (None if str(prior).startswith(("summary:", "outside:")) else prior)
                 if method == "hook" and delivery == "persistent" and not agent_id and item.get("_uncertainty_token"):
                     from .work_notice_delivery import merge_identity_receipt
                     token = merge_identity_receipt(prior, token, observer)
@@ -1762,54 +1766,20 @@ class WorkMemoryMixin:
                               _notice_gate=None, _focus_paths=(), _focus_query="", context_epoch=None):
         from .work_notice_delivery import mark_file_transition, canonical_file_states, pending_source_risk
         result, risks, ordinary = [], [], []
-        # Scheduling observations commit on direct calls. An outer context
-        # delivery transaction still owns and may roll back the whole round.
-        with _write_snapshot(self):
+        from .work_file_rotation import FileCheckRotation
+        # Hook recall must stay read-only, including schedule maintenance.
+        # A direct check without a delivery transaction owns its own writer.
+        snapshot = _snapshot if _notice_gate is not None else _write_snapshot
+        with snapshot(self):
             owner = (project, conversation, agent_id or "")
-            failed_owners = set(getattr(self, "_work_file_schedule_failures", ()))
-            cursors = getattr(self, "_work_file_check_fallback", {})
             rows = self.db.execute("SELECT m.*,x.source_version AS shown_version,x.file_state AS shown_file_state,"
                                    "x.task_key AS shown_task,x.method AS shown_method,x.delivery AS shown_delivery "
                                    "FROM work_exposures x "
                                    "JOIN work_memories m ON m.project=x.project AND m.id=x.memory_id "
                                    "WHERE x.project=? AND x.conversation=? AND x.agent=? ORDER BY x.created DESC LIMIT ?",
                                    (project, conversation, agent_id or "", WORK_EXPOSURE_OWNER_LIMIT)).fetchall()
-            rebase_failed = False
-            try:
-                ids = [row["id"] for row in rows]
-                marks = ",".join("?" for _ in ids)
-                schedule = {row["memory_id"]: dict(row) for row in self.db.execute(
-                    "SELECT memory_id,last_checked,primary_checkout,file_states,uncertainty_token FROM work_file_check_schedule "
-                    "WHERE project=? AND conversation=? AND agent=? AND memory_id IN (" + marks + ")",
-                    (project, conversation, agent_id or "", *ids))} if ids else {}
-                ranks = {row["id"]: _file_check_rank(schedule.get(row["id"], {}).get("last_checked", 0)) for row in rows}
-                rows = sorted(rows, key=lambda row: ranks[row["id"]])
-                if any(value.get("last_checked", 0) != _file_check_rank(value.get("last_checked", 0))
-                       or _file_check_rank(value.get("last_checked", 0)) >= WORK_CHECK_RANK_REBASE for value in schedule.values()):
-                    # Rebase only the retained owner's bounded set, preserving
-                    # order. Huge finite ranks then become due after at most
-                    # one pass, and ordinary counters never lose float precision.
-                    self.db.execute("SAVEPOINT work_file_check_rebase")
-                    try:
-                        for rank, row in enumerate(rows):
-                            self.db.execute("INSERT INTO work_file_check_schedule(project,conversation,agent,memory_id,last_checked) "
-                                "VALUES(?,?,?,?,?) ON CONFLICT(project,conversation,agent,memory_id) DO UPDATE SET last_checked=excluded.last_checked",
-                                (project, conversation, agent_id or "", row["id"], rank))
-                    except sqlite3.Error:
-                        self.db.execute("ROLLBACK TO work_file_check_rebase")
-                        rebase_failed = True
-                    finally:
-                        self.db.execute("RELEASE work_file_check_rebase")
-                    for rank, row in enumerate(rows):
-                        schedule.setdefault(row["id"], {})["last_checked"] = rank
-                persistent = owner not in failed_owners and not rebase_failed
-                if not persistent:
-                    start = cursors.get(owner, 0) % max(1, len(rows))
-                    rows = rows[start:] + rows[:start]
-            except sqlite3.Error:
-                schedule, persistent = {}, False
-                start = cursors.get(owner, 0) % max(1, len(rows))
-                rows = rows[start:] + rows[:start]
+            rotation = FileCheckRotation(self, owner)
+            schedule = rotation.load(rows)
             # Source validity is checked for the retained owner before file
             # rotation or result limits. Cache only this SQLite snapshot;
             # final delivery independently revalidates the selected items.
@@ -1822,9 +1792,6 @@ class WorkMemoryMixin:
             roots = file_workspace_roots(self, project, workspace) if workspace else []
             primary = next((root["checkout_key"] for root in roots if root.get("primary")), None)
             versions = {}
-            checked_rows = 0
-            rotation_failed, rotation_succeeded = rebase_failed, False
-            rotation_rank = max([0, *(_file_check_rank(value.get("last_checked", 0)) for value in schedule.values())])
             task = self.task(project, conversation)
             focus_id = (task.get("id") if task and not agent_id and _notice_gate is not None
                         and _notice_gate.delivery == "persistent" else None)
@@ -1873,25 +1840,8 @@ class WorkMemoryMixin:
                 elif len(states) < len(fallback):
                     item["file_observation"] = {"complete": False, "checked_count": len(states),
                         "total_count": len(fallback), "reason": "file_identity_unavailable"}
-                if not persistent and item.get("file_observation"):
-                    item["file_observation"].update(complete=False, reason="file_check_schedule_unavailable")
                 if can_check and old_files:
-                    checked_rows += 1
-                    self.db.execute("SAVEPOINT work_file_check_rotation")
-                    try:
-                        self.db.execute("INSERT INTO work_file_check_schedule(project,conversation,agent,memory_id,last_checked) "
-                            "VALUES(?,?,?,?,?) ON CONFLICT(project,conversation,agent,memory_id) DO UPDATE SET last_checked=excluded.last_checked",
-                            (project, conversation, agent_id or "", row["id"], rotation_rank + 1))
-                        rotation_rank += 1
-                        rotation_succeeded = True
-                    except sqlite3.Error:
-                        self.db.execute("ROLLBACK TO work_file_check_rotation")
-                        persistent = False
-                        rotation_failed = True
-                        if item.get("file_observation"):
-                            item["file_observation"].update(complete=False, reason="file_check_schedule_unavailable")
-                    finally:
-                        self.db.execute("RELEASE work_file_check_rotation")
+                    rotation.checked.append(row["id"])
                 mark_file_transition(item, old_files)
                 prior = stored.get("uncertainty_token")
                 if _notice_gate is not None and item.get("file_observation"):
@@ -1918,6 +1868,7 @@ class WorkMemoryMixin:
                                 and prior == _notice_gate.summary_uncertainty_token(item))
                     if _unrelated_prior_notice(row, item, focus_id, _focus_paths, focus_query,
                                                repeated_summary=repeated, task=task, observer=primary,
+                                               fresh_query=_notice_gate.fresh_query if focus_id else None,
                                                previous_checkout=stored.get("primary_checkout")):
                         # The original baseline remains pending. Independent
                         # query/file recall can still select this source.
@@ -1930,13 +1881,10 @@ class WorkMemoryMixin:
                             or (pending and len(risks) >= risk_slots and len(ordinary) >= limit - risk_slots)
                             or (limit == 1 and risks)):
                         break
-            if not persistent:
-                cursors[owner] = cursors.get(owner, 0) + max(1, checked_rows)
-                self._work_file_check_fallback = dict(list(cursors.items())[-100:])
-                failed_owners.add(owner)
-            if rotation_succeeded and not rotation_failed:
-                failed_owners.discard(owner)
-            self._work_file_schedule_failures = set(list(failed_owners)[-100:])
+            if _notice_gate is None:
+                rotation.commit()
+            else:
+                _notice_gate.file_rotation = rotation
         if ordinary and risks and limit > 1:
             selected = risks[:risk_slots]
             return selected + ordinary[:limit - len(selected)]
@@ -1997,10 +1945,15 @@ class WorkMemoryMixin:
             reader = (conversation, agent_id, task.get("id"), task.get("revision"), task.get("assignment_id"))
             row_gate = None
             if _notice_gate is not None and _notice_gate.delivery == "persistent":
+                focus_paths = {_file_focus_key(link) for link in links}
                 def row_gate(row):
                     item = self._work_item(project, row, workspace=workspace,
-                        file_paths=[_file_focus_key(link) for link in links[:3]])
+                        file_paths=[_file_focus_key(link) for link in links[:3]], _include_source_risk=True)
                     _notice_gate.annotate(item)
+                    if (not agent_id and item.get("_same_exposed_source") and item.get("file_state_unverified")
+                            and _passive_foreign_write(row, item, task.get("id"), observer, focus_paths,
+                                                       _notice_gate.fresh_query)):
+                        return False
                     return not _work_source_recheck(item) and not _notice_gate.deferred(item)
             rows = []
             for link in links[:3]:

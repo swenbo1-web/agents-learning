@@ -105,7 +105,9 @@ def describe(output, *, work_delivered=()):
                 # or a fingerprint pretending that unknown metadata matched.
                 identity_missing = (isinstance(observation, dict) and
                                     observation.get("reason") == "file_identity_unavailable")
-                card["file_warning"] = "identity_missing" if identity_missing else "unverified"
+                from .work_notice_delivery import outside_workspace_only
+                card["file_warning"] = ("identity_missing" if identity_missing else
+                                        "outside_workspace" if outside_workspace_only(work_item or {}) else "unverified")
             try:
                 state = _file_state_digest(value, work_item)
             except (ValueError, TypeError, KeyError, AttributeError, RecursionError):

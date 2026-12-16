@@ -479,9 +479,10 @@ class KnowledgeContextMixin:
         candidate_items = []
         candidate_context_failed = False
         work_context_failed = False
-        from .work_notice_delivery import FileNoticeGate
+        from .work_notice_delivery import FileNoticeGate, outside_workspace_only
         work_notices = FileNoticeGate(self, project, conversation, agent_id, delivery_scope, delivery,
-                                      workspace=workspace)
+                                      workspace=workspace,
+                                      fresh_query=(query if _query_available and not continuation else ""))
         if (work_settings.get("enabled", True) and work_settings.get("automatic_context", True)
                 and work_settings.get("max_context_chars", 600)):
             # 文件触发独立于故障队列；工作历史只给索引，不能转成解法或执行许可。
@@ -1001,8 +1002,12 @@ class KnowledgeContextMixin:
                             card["reference_role"] = "source_update"
                             card["recheck"] = "来源或文件已变，使用前重新核对。"
                             if work_item.get("file_state_unverified") and not work_item.get("source_changed"):
-                                card["title"] = "关联文件当前无法核实"
-                                card["recheck"] = "文件无法核实，先重新核对可用性和范围。"
+                                if outside_workspace_only(work_item):
+                                    card["title"] = "关联文件在当前工作树范围外"
+                                    card["recheck"] = "引用前核对原工作树，文件是否存在未知。"
+                                else:
+                                    card["title"] = "关联文件当前无法核实"
+                                    card["recheck"] = "文件无法核实，先重新核对可用性和范围。"
                             elif (work_item.get("file_state_changed") and not work_item.get("source_changed")
                                   and not work_item.get("file_state_metadata_changed")):
                                 card["title"] = "关联文件观察状态变化"
@@ -1169,7 +1174,8 @@ class KnowledgeContextMixin:
                                 work_item.get("_changed_file_paths", work_item["file_state"])):
                             continue  # An omitted/clipped path cannot acknowledge a file fact.
                         update_receipt = notices.update_receipt(work_item, card)
-                        if notices.update_repeated(update_receipt):
+                        if (notices.update_repeated(update_receipt) or notices.repeated_outside_warning(
+                                work_item, card, update_receipt, task_state, work_context_epoch)):
                             continue
                         if not work_delivered:
                             lines.append(work_header)
