@@ -119,6 +119,22 @@ def _fits(packet, limit):
     return len(review_instruction(packet)) <= limit
 
 
+def _explain_text_results(packet, limit):
+    """Optional reviewer metadata must not displace evidence or force pagination."""
+    marked = []
+    for event in packet.get("events", []):
+        body = event.get("payload")
+        if (event.get("type") == "PostToolUse" and event.get("outcome") == "unknown"
+                and event.get("health") == "valid" and isinstance(body, dict)
+                and body.get("tool_name") == "Bash" and isinstance(body.get("tool_response"), str)
+                and not body.get("receipt_only")):
+            event["result_basis"] = "text_only_no_exit_status"
+            marked.append(event)
+    if marked and not _fits(packet, limit):
+        for event in marked:
+            event.pop("result_basis")
+
+
 def _has_invalidated_source(item):
     return any(event.get("source_issue") == "source_invalidated" for event in item["evidence"])
 
@@ -422,6 +438,7 @@ class ReviewPacketMixin:
         if isinstance(diagnostic, dict) and "visible" in diagnostic:
             diagnostic["visible"] = {"knowledge": len(packet["related_knowledge"]),
                                      "candidates": len(packet["related_candidates"])}
+        _explain_text_results(packet, limit)
         return packet
 
     def _review_target(self, project, problem_id):

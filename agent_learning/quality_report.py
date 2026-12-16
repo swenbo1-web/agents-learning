@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import json
+import math
 import re
 import sqlite3
 import time
@@ -11,6 +12,7 @@ from . import knowledge_health
 from .knowledge_output import reference_status
 from .quality_priority import review_priority
 from .review_evidence import available_event_sql
+from .tool_receipts import RECEIPT_COLUMNS, RECEIPT_JOIN, interval_seconds, receipt_status
 
 
 WINDOW_DAYS = 30
@@ -347,54 +349,53 @@ def _tool_receipts(db, project, since, until):
     """
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='events' "
                       "AND name='events_project_type'").fetchone():
-        return {"available": False, "checked": None, "by_status": {}, "truncated": True}
-    rows = db.execute("""
+        return {"available": False, "checked": None, "by_status": {}, "post_unknown_by_tool": {},
+                "intervals": None, "truncated": True}
+    rows = db.execute(f"""
         WITH recent AS (
             SELECT rowid AS seq,id,project,conversation,operation,agent,assignment_id,task_id,
                    task_revision,task_write_version,execution_epoch,outcome,created
             FROM events INDEXED BY events_project_type
             WHERE project=? AND type='PreToolUse' ORDER BY rowid DESC LIMIT ?
         )
-        SELECT e.id,e.operation,e.created,e.outcome,o.decision,o.state,o.observation,o.conflict,
-               last.id,last.type,last.outcome
-        FROM recent e LEFT JOIN operations o
-          ON o.project=e.project AND o.id=e.operation AND o.conversation=e.conversation
-          AND o.agent IS e.agent AND o.assignment_id IS e.assignment_id AND o.task_id IS e.task_id
-          AND o.task_revision IS e.task_revision AND o.task_write_version IS e.task_write_version
-          AND o.execution_epoch IS e.execution_epoch
-        LEFT JOIN events last
-          ON last.id=o.last_event AND last.project=o.project AND last.operation=o.id
-          AND last.conversation=o.conversation AND last.agent IS o.agent AND last.assignment_id IS o.assignment_id
-          AND last.task_id IS o.task_id AND last.task_revision IS o.task_revision
-          AND last.task_write_version IS o.task_write_version AND last.execution_epoch IS o.execution_epoch
+        SELECT e.operation,e.created,last.created,o.tool_name,{RECEIPT_COLUMNS}
+        FROM recent e {RECEIPT_JOIN}
         ORDER BY e.seq DESC""", (project, TOOL_RECEIPT_LIMIT + 1))
-    seen, counts = set(), Counter()
+    seen, counts, unknown_tools = set(), Counter(), Counter()
+    intervals = {"paired_ge_60s": 0, "awaiting_ge_60s": 0, "invalid_clock": 0,
+                 "max_pre_to_post_s": None, "max_awaiting_s": None}
     truncated = False
     for i, row in enumerate(rows):
         if i == TOOL_RECEIPT_LIMIT:
             truncated = True
             break
-        pre, operation, created, outcome, decision, state, observation, conflict, last, kind, result = row
-        if type(created) not in (int, float):
+        operation, created, last_time, tool, *binding = row
+        if type(created) not in (int, float) or not math.isfinite(created):
             truncated = True
             continue
         if not since <= created <= until or (operation and operation in seen):
             continue
         seen.add(operation)
-        status = "unlinked"
-        if conflict or "conflict" in (outcome, result, state, observation):
-            status = "conflict"
-        elif outcome == "denied" or decision == "denied":
-            status = "denied"
-        elif decision in ("allowed", "observed") and "invalidated" not in (outcome, result):
-            if kind == "PreToolUse" and last == pre:
-                status = {"started": "awaiting_post", "unknown": "missing_post_unknown"}.get(state, status)
-            elif kind == "PostToolUse":
-                status = (state if state == observation == result and state in
-                          ("succeeded", "failed", "running", "call_completed") else "post_unknown")
+        status = receipt_status(*binding)
         counts[status] += 1
+        if status == "post_unknown":
+            # Custom tool names can contain project or account identifiers.
+            unknown_tools[tool if tool in ("Bash", "apply_patch", "view_image") else "other"] += 1
+        # A callback interval includes scheduling and host delivery. It cannot
+        # tell us how long the command ran, or whether a pending call failed.
+        waiting = status == "awaiting_post"
+        if waiting or status in ("succeeded", "failed", "running", "call_completed", "post_unknown"):
+            seconds = interval_seconds(created, until if waiting else last_time, until)
+            if seconds is None:
+                intervals["invalid_clock"] += 1
+                continue
+            key = "max_awaiting_s" if waiting else "max_pre_to_post_s"
+            intervals[key] = max(intervals[key] or 0, round(seconds, 3))
+            if seconds >= 60:
+                intervals["awaiting_ge_60s" if waiting else "paired_ge_60s"] += 1
     return {"available": True, "sample": "latest_retained_pre", "limit": TOOL_RECEIPT_LIMIT,
-            "checked": sum(counts.values()), "by_status": dict(counts), "truncated": truncated}
+            "checked": sum(counts.values()), "by_status": dict(counts), "truncated": truncated,
+            "post_unknown_by_tool": dict(unknown_tools), "intervals": intervals}
 
 
 def _task_continuity(db, project, since, until, examples):

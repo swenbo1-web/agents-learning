@@ -95,7 +95,7 @@ def _page_summary(reports):
         totals[section] = {key: sum(r[section][key] for r in ready) if ready and
                            all(r[section].get(key) is not None for r in ready) else None for key in fields}
     for section, fields in (("review_priority", ("by_reason",)),
-                            ("tool_receipts", ("by_status",)),
+                            ("tool_receipts", ("by_status", "post_unknown_by_tool")),
                             ("context", ("cards_by_kind", "repeats_by_kind", "repeat_chars_by_kind",
                                          "file_updates_by_evidence", "file_update_repeats_by_state",
                                          "file_update_repeat_chars_by_state"))):
@@ -105,6 +105,13 @@ def _page_summary(reports):
                 counts.update(report[section][field])
             totals[section][field] = dict(counts)
         totals[section]["truncated"] = len(ready) < len(reports) or any(r[section]["truncated"] for r in ready)
+    timings = [r["tool_receipts"]["intervals"] for r in ready if r["tool_receipts"]["available"]]
+    totals["tool_receipts"]["intervals"] = None
+    if timings:
+        totals["tool_receipts"]["intervals"] = {
+            **{key: sum(t[key] for t in timings) for key in ("paired_ge_60s", "awaiting_ge_60s", "invalid_clock")},
+            **{key: max((t[key] for t in timings if t[key] is not None), default=None)
+               for key in ("max_pre_to_post_s", "max_awaiting_s")}}
     return totals
 
 

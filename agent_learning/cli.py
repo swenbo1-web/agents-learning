@@ -251,6 +251,10 @@ def parser():
     quality.add_argument("--after", help="从上一页 next_after 之后继续")
     quality.add_argument("--examples", type=int, default=5, help="每类最多列出的记录数，0–100，默认 5")
     quality.add_argument("--deep-work", action="store_true", help="每项目核对最多 20000 条工作历史来源，保留查询时限")
+    commands = sub.add_parser("codex-command-report", help="只读核对 Codex 单轮原生命令退出码和 Hook 回执")
+    commands.add_argument("--conversation", required=True, help="当前工作区的 Codex 原生对话 ID")
+    commands.add_argument("--turn-id", required=True, help="只核对这一轮的命令")
+    commands.add_argument("--codex-cli", required=True, help="本机受信 Codex 可执行文件的绝对路径")
     recovery = sub.add_parser("phase-recovery-plan", help="只读核对 Codex 跨对话派发未归属的交付回执")
     recovery.add_argument("--conversation", help="仅核对指定原生对话 ID")
     recovery.add_argument("--phase-id", help="仅核对一个阶段")
@@ -585,6 +589,13 @@ def main(argv=None):
     runtime = None
     project_installation = None
     try:
+        if args.command == "codex-command-report":
+            from .codex_command_report import command_report
+            if args.host != "codex" or args.host_instance != "default":
+                raise ContractError("codex-command-report requires the default Codex host")
+            result = command_report(args.home, args.workspace, args.conversation, args.turn_id, args.codex_cli)
+            print(encode(result))
+            return 0
         if args.command == "quality-report":
             from .quality_inspection import inspect_quality
             result = inspect_quality(args.home, args.workspace, all_projects=args.all_projects, deep_work=args.deep_work,

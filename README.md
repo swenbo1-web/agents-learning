@@ -1386,6 +1386,20 @@ python -B scripts/learning.py --workspace "D:\Projects\your-project" quality-rep
 - 多条文件操作记录遇到相同的文件不可用状态时，只在本次输出内合并提醒。检出位置、全部路径、状态和证据须一致，每张卡最多列出四个来源。只给实际展示的来源和路径登记回执，后续恢复与独立来源风险仍会提示。
 - `awaiting_stop` 单列当前和历史周期。Codex 跨对话派发可能缺少用户提示事件。只有能核对主代理同轮、同一次任务交付操作的前后回执、任务版本变化和完整 Stop 时，才会补充交付关联。复用旧子代理不会变更原派发归属，`session_context` 在父任务已变更时提示重新派发。
 
+**一轮命令到底执行成功了吗？** 先看 `quality-report` 的 `tool_receipts`。其中 `post_unknown_by_tool` 按 Bash、apply_patch、view_image 和其他工具汇总收到回执但结果未知的操作。`intervals` 分开显示等待至少 60 秒的操作和已配对但间隔至少 60 秒的操作，以及最长等待与最长配对间隔。60 秒只用于分组。间隔包含调度和回传时间，不能当作命令耗时。
+
+Codex 的 [Hook](https://learn.chatgpt.com/docs/hooks) 有时只传回命令打印的文本，即便里面写着 `Exit code: 0` 也保留 `unknown`。审核材料有剩余空间时会给这类 Bash 回执标明 `text_only_no_exit_status`。需要核对真实结果时，从仓库根目录执行下面的只读命令。使用对话实际所在的工作树、原生对话 ID 和轮次 ID，并指定自己信任的 Codex 二进制文件。自定义数据目录仍需沿用原来的 `--home`。
+
+```powershell
+$codex = (Get-Command codex.exe -CommandType Application | Select-Object -First 1).Source
+python -B scripts/learning.py --workspace "D:\Projects\your-project" codex-command-report --conversation "<thread-id>" --turn-id "<turn-id>" --codex-cli "$codex"
+```
+
+- 命令只在显式执行时启动本地 [Codex App Server](https://learn.chatgpt.com/docs/app-server)，按默认实例的插件账号周期、项目和指定轮次核对主对话 Bash 操作。按操作 ID 对齐最近 2,048 条会话事件和最多 512 个宿主条目。宿主须支持 `thread/items/list`。只请求指定轮次的条目，不恢复对话、不执行命令、不调用模型。宿主返回的命令和输出正文不会写入报告或知识库。
+- `resolved_post_unknown` 仅统计宿主终态和整数退出码一致的文本回执。`native_terminal_without_post` 单列宿主已有终态但插件仍在等待或已收口缺回执的情况。`long_intervals` 分列宿主命令耗时和回执间隔，单位为毫秒。`later_same_command_successes` 只统计同一任务版本和执行轮次内，同目录、同输入命令失败后再次成功的观察，不代表问题已经解决。
+- `without_native_by_hook` 按回执状态统计未匹配到宿主命令的操作。若出现 `missing_post_unknown`，先核对宿主是否在执行前拒绝了操作，勿据此自动重试。`unmatched_native_by_cwd` 则把未匹配到插件操作的命令按对话目录内、目录外和目录未知分组。只比较路径文字，不读取命令所在目录。其他工作树也可能属于同一项目，目录差异本身不足以判定漏采。
+- `native_failure_examples` 提供最多 10 条失败命令的操作摘要、退出码和耗时。`disagreements` 记录双方终态相反的数量。遇到 `partial`、未匹配或状态不明确时先核查来源。报告不会补造回执、修改原始状态或提高知识证据等级。
+
 **Codex Hook 报数据库繁忙时**，先看报错阶段。`runtime_unavailable` 搭配 `handle_hook/database_busy` 表示插件无法确认事件保存和策略检查结果。请先核对宿主工具回执，避免重复执行有副作用的操作。`event_recorded` 搭配 `SessionStart`、`UserPromptSubmit` 或 `PreToolUse` 的 `context/database_busy` 表示事件已保存，本次没有返回未核验的上下文。执行保护开启时，工具前置检查仍拦截。
 
 三端的常规实时 Hook 在同一次回调内共用约 4.5 秒的 SQLite 写锁等待窗口，事件登记和回执只使用剩余时间。无竞争时不会主动等待。中断回调不延长等待，DSH 补交采集回执的窗口为 0.7 秒。等待超限不会自动重跑工具。

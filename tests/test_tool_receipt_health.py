@@ -103,6 +103,42 @@ class ToolReceiptHealthTests(unittest.TestCase):
         self.r.db.execute("UPDATE events SET outcome='invalidated' WHERE type='PostToolUse'")
         self.assertEqual(self.report()["by_status"], {"unlinked": 1})
 
+    def test_callback_time_is_not_execution_time_and_late_posts_replace_waits(self):
+        self.hook("UserPromptSubmit", turn_id="current", prompt="PRIVATE")
+        self.call("slow")
+        now = time.time()
+        self.r.db.execute("UPDATE events SET created=? WHERE type='PreToolUse'", (now - 184,))
+        pending = self.report()
+        self.assertEqual(pending["by_status"], {"awaiting_post": 1})
+        self.assertEqual(pending["intervals"]["awaiting_ge_60s"], 1)
+        self.assertIsNone(pending["intervals"]["max_pre_to_post_s"])
+        self.hook("Stop", turn_id="current", last_assistant_message="PRIVATE")
+        self.assertEqual(self.report()["intervals"]["awaiting_ge_60s"], 0)
+        self.hook("PostToolUse", turn_id="current", tool_name="Bash", tool_use_id="slow",
+                  tool_response="Exit code: 0\nWall time: 69.093 seconds\nOutput:\nPRIVATE")
+        self.r.db.execute("UPDATE events SET created=? WHERE type='PostToolUse'", (now,))
+        arrived = self.report()
+        self.assertEqual(arrived["by_status"], {"post_unknown": 1})
+        self.assertEqual(arrived["post_unknown_by_tool"], {"Bash": 1})
+        self.assertEqual(arrived["intervals"]["max_pre_to_post_s"], 184)
+        self.assertEqual(arrived["intervals"]["paired_ge_60s"], 1)
+        self.assertEqual(arrived["intervals"]["awaiting_ge_60s"], 0)
+        self.assertIsNone(arrived["intervals"]["max_awaiting_s"])
+
+    def test_clock_reversal_private_tool_and_page_rollup(self):
+        for name in ("PRIVATE", "view_image", "apply_patch"):
+            self.hook("PreToolUse", tool_name=name, tool_use_id=name, tool_input={})
+            self.hook("PostToolUse", tool_name=name, tool_use_id=name, tool_response="PRIVATE")
+        self.r.db.execute("UPDATE events SET created=0 WHERE type='PostToolUse'")
+        result = self.report()
+        self.assertEqual(result["post_unknown_by_tool"], {"other": 1, "view_image": 1, "apply_patch": 1})
+        self.assertEqual(result["intervals"]["invalid_clock"], 3)
+        self.assertIsNone(result["intervals"]["max_pre_to_post_s"])
+        report = inspect_quality(self.workspace.parent / "state", all_projects=True)
+        page = report["page_summary"]["tool_receipts"]
+        self.assertEqual(page["intervals"], result["intervals"])
+        self.assertEqual(page["post_unknown_by_tool"], result["post_unknown_by_tool"])
+
     def test_sampling_does_not_scan_history_or_read_payloads(self):
         with self.r.transaction():
             self.r.db.executemany("INSERT INTO events(id,project,conversation,type,outcome,payload,created) "

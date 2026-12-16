@@ -132,6 +132,35 @@ class PhaseToolEvidenceTests(unittest.TestCase):
     def test_call_completed_observation_is_visible_but_cannot_become_tool_success(self):
         self.assert_non_success({"isError": False}, "call_completed")
 
+    def test_codex_text_result_reaches_reviewer_with_explicit_evidence_boundary(self):
+        fields = {"turn_id": self.parent_turn, "tool_use_id": "plain", "tool_name": "Bash",
+                  "tool_input": {"command": "synthetic-check"}}
+        self.hook("PreToolUse", **fields)
+        output = "Exit code: 0\nTERM_DIAG_ALPHA reported by the command"
+        self.hook("PostToolUse", **fields, tool_response=output)
+        self.tool("structured", "TERM_DIAG_ALPHA recorded", tool_name="Bash")
+        packet = self.packet(self.finish())
+        events = {event["outcome"]: event for event in self.selected_tools(packet)}
+        plain = events["unknown"]
+        self.assertEqual(plain["result_basis"], "text_only_no_exit_status")
+        self.assertEqual(plain["payload"]["tool_response"], output)
+        self.assertFalse(plain["current_tool_success"])
+        self.assertNotIn("result_basis", events["succeeded"])
+        frozen = self.r.db.execute("SELECT packet FROM phase_review_batches WHERE state='pending'").fetchone()
+        self.assertIsNotNone(frozen)
+        self.assertIn("text_only_no_exit_status", frozen[0])
+        from agent_learning.review_packet import _explain_text_results, review_instruction
+        tight = json.loads(json.dumps(packet))
+        for item in tight["events"]:
+            item.pop("result_basis", None)
+        original = review_instruction(tight)
+        _explain_text_results(tight, len(original))
+        self.assertEqual(review_instruction(tight), original)
+        with self.assertRaises(ContractError):
+            self.r.submit_candidate(self.p, **self.candidate(packet, [plain["id"]]))
+        stored = self.r.db.execute("SELECT payload FROM events WHERE id=?", (plain["id"],)).fetchone()
+        self.assertNotIn("result_basis", json.loads(stored[0]))
+
     def assert_non_success(self, response, expected):
         observed = self.tool("incomplete-result", "TERM_DIAG_ALPHA was reported", response=response)
         self.assertEqual(observed["outcome"], expected)
