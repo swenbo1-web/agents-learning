@@ -250,6 +250,25 @@ def file_notice(item):
             and isinstance(item.get("file_state"), dict) and bool(item["file_state"]))
 
 
+def _single_write_target(item):
+    files = item.get("files", ())
+    return (item.get("type") == "file_change" and item.get("state") == "unknown"
+            and item.get("validation_level") == "tool_observed" and item.get("files_count") == len(files) == 1
+            and files[0].get("relation") == "write_target")
+
+
+def _visible_write_recheck(item, card):
+    """An exact, visible recheck can shorten wording but never acknowledge a change."""
+    return (card.get("reference_status") == "file_recheck" and card.get("read_required") is True
+            and card.get("memory_id") == item["memory_id"] and card.get("revision") == item["revision"]
+            and card.get("file_version_changed") and not card.get("source_files_unverified")
+            and len(card.get("files", ())) == 1 and card["files"][0].get("version_changed") is True
+            and _single_write_target(item) and not item.get("_notice_members")
+            and item.get("completion") == "complete" and not item.get("_source_risk_kind")
+            and not item.get("pending_counterexample_count") and not item.get("file_projection_incomplete")
+            and item["files"][0].get("current_version", {}).get("status") == "stat_observed")
+
+
 def coalesce(items):
     """Identical changed-file facts share a warning; keep each visible ID.
 
@@ -705,12 +724,9 @@ class FileNoticeGate:
                                            fallback, self.observer_checkout)
         mark_file_transition(item, baseline)
         item.pop("_prior_file_version", None)
-        files = item.get("files", ())
         if (item["_same_exposed_source"] and previous["method"] == "hook"
                 and previous["delivery"] == "persistent" and len(baseline) == 1
-                and item.get("type") == "file_change" and item.get("state") == "unknown"
-                and item.get("validation_level") == "tool_observed" and item.get("files_count") == len(files) == 1
-                and files[0].get("relation") == "write_target"
+                and _single_write_target(item)
                 and (item.get("file_observation") or {}).get("complete") and file_notice(item)):
             item["_prior_file_version"] = baseline
         return item
@@ -723,7 +739,21 @@ class FileNoticeGate:
                              for member in item.get("_notice_members", ()))
                 or not card.get("file_version_changed") or len(files) != 1
                 or files[0].get("relation") != "write_target" or files[0].get("version_changed") is not True
-                or visible_file_keys(card) != prior.keys() or not self.covered_paths(prior)):
+                or visible_file_keys(card) != prior.keys()):
+            return card
+        if self.delivery != "persistent":
+            return card
+        try:
+            scope = self._index_scope()
+            if scope is None:
+                return card
+            path, version = next(iter(prior.items()))
+            key = self._version_key(path, version)
+            # A single memory's recheck says nothing about other members.
+            recheck = self._recheck_key(item, key) if len(item.get("_notice_members", ())) <= 1 else None
+            if not self._covered(key, scope, time.time(), recheck):
+                return card
+        except sqlite3.Error:
             return card
         # The top-level flags apply unambiguously to the single visible path.
         # Keep the original identity, evidence, read contract and coverage.
@@ -817,6 +847,14 @@ class FileNoticeGate:
         from .runtime import digest
         return "version:" + digest(path) + ":" + digest(version)
 
+    @staticmethod
+    def _recheck_key(item, key):
+        from .runtime import digest
+        # Same deletion prefix as version receipts, distinct from the exact
+        # key used to suppress an already delivered transition.
+        return key + ":recheck:" + digest(
+            [item["memory_id"], item["revision"], item["source_version"]])
+
     def _version_keys(self, item):
         return {path: self._version_key(path, version) for path, version in self._version_facts(item).items()}
 
@@ -833,10 +871,14 @@ class FileNoticeGate:
         except sqlite3.Error:
             return set()
 
-    def _covered(self, key, scope, now):
-        row = self.r.db.execute("SELECT created FROM work_notice_delivery WHERE project=? AND scope=? AND path_key=?",
-                                (self.project, scope, key)).fetchone()
-        return bool(row and type(row[0]) in (int, float) and math.isfinite(row[0]) and row[0] <= now)
+    def _covered(self, key, scope, now, recheck=None):
+        if recheck is None:
+            rows = self.r.db.execute("SELECT created FROM work_notice_delivery WHERE project=? AND scope=? AND path_key=?",
+                                     (self.project, scope, key))
+        else:
+            rows = self.r.db.execute("SELECT created FROM work_notice_delivery WHERE project=? AND scope=? AND path_key IN (?,?)",
+                                     (self.project, scope, key, recheck))
+        return any(type(row[0]) in (int, float) and math.isfinite(row[0]) and row[0] <= now for row in rows)
 
     def record(self, item, card=None):
         if self.delivery != "persistent":
@@ -866,6 +908,9 @@ class FileNoticeGate:
                                       (self.project, version_scope, prefix + "%"))
                     if path in versions:
                         self._record_keys([versions[path]], version_scope)
+                    elif len(observed) == 1 and _visible_write_recheck(item, card):
+                        key = self._version_key(path, item["file_state"][path])
+                        self._record_keys([self._recheck_key(item, key)], version_scope)
         except sqlite3.Error:
             pass  # Optional cache failure keeps normal warnings available.
 

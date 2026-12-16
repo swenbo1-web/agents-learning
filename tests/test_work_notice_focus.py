@@ -179,6 +179,53 @@ class WorkNoticeFocusTests(unittest.TestCase):
         self.assertTrue(card["file_version_changed"])
         self.assertIn("recheck", card)
 
+    def test_visible_file_recheck_after_compact_shortens_only_the_next_real_change(self):
+        source = self.observed_write("alpha.py")
+        self.change("alpha.py", "first revision")
+        first, = self.context()
+        self.assertEqual(self.context(31, compact=True, tool_only=False), [])
+        index, = self.context(32, path="alpha.py")
+        self.assertEqual(index["reference_status"], "file_recheck")
+        self.assertEqual(index["files"][0]["path"], "alpha.py")
+        self.assertEqual(self.context(33, path="alpha.py"), [])
+        self.change("alpha.py", "new revision after the file recheck")
+        changed, = self.context(34)
+        self.assertEqual(changed["memory_id"], source["memory_id"])
+        self.assertEqual(changed["files"], [{"path": "alpha.py"}])
+        self.assertIn("复核", changed["title"])
+        self.assertLess(len(encode(changed)), len(encode(first)) - 60)
+        for field in ("state", "validation_level", "reference_role", "file_version_changed",
+                      "file_state_changed", "read_required"):
+            self.assertEqual(changed[field], first[field])
+        self.assertEqual(self.context(65), [])
+        (self.workspace / "alpha.py").unlink()
+        missing, = self.context(66)
+        self.assertTrue(missing["source_files_unverified"])
+        self.assertIn("recheck", missing)
+
+    def test_hidden_file_recheck_cannot_shorten_the_next_notice(self):
+        self.observed_write("alpha.py")
+        self.change("alpha.py", "first revision")
+        self.context()
+        self.context(31, compact=True, tool_only=False)
+        with patch.dict(self.r.config["work_memory"], max_context_chars=128):
+            self.assertEqual(self.context(32, path="alpha.py"), [])
+        self.change("alpha.py", "different revision after hidden recheck")
+        self.assertIn("recheck", self.context(33)[0])
+
+    def test_recheck_familiarity_ends_at_the_next_compaction(self):
+        self.observed_write("alpha.py")
+        self.change("alpha.py", "first revision")
+        self.context()
+        self.context(31, compact=True, tool_only=False)
+        index, = self.context(32, path="alpha.py")
+        self.assertEqual(index["reference_status"], "file_recheck")
+        self.context(33, compact=True, tool_only=False)
+        self.change("alpha.py", "new revision in another compacted context")
+        notice, = self.context(64)
+        self.assertIn("recheck", notice)
+        self.assertTrue(notice["file_version_changed"])
+
     def test_grouped_repeated_writes_keep_all_source_ids_and_manual_boundaries(self):
         first = self.observed_write("alpha.py")
         self.change("alpha.py", "first edit")

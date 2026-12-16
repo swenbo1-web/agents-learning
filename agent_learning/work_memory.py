@@ -25,6 +25,7 @@ WORK_EXPOSURE_FILE_CHECK_LIMIT = 32
 WORK_EXPOSURE_OWNER_LIMIT = 100
 WORK_EXPOSURE_CALLBACK_FILE_LIMIT = 256
 WORK_CHECK_RANK_REBASE = 10**9
+BACKGROUND_SUMMARY_AGE = 30 * 86400
 
 
 def _file_focus_key(item):
@@ -422,6 +423,25 @@ def _work_priority(body):
             "file_change": 1}.get(kind, 0)
 
 
+# A later summarization job does not make its evidence recent. Only derived
+# summaries need the source lookup; ordinary events carry the capture time.
+_BACKGROUND_SQL = """CASE
+    WHEN m.event_id IS NOT NULL AND m.created>? THEN 0
+    WHEN m.conversation=? AND m.agent IS ? AND m.task_id=? AND m.task_revision=?
+        AND json_extract(m.body,'$.assignment_id') IS ? THEN 0
+    WHEN json_extract(m.body,'$.type') NOT IN ('public_summary','work_summary') THEN 0
+    WHEN m.created<=? THEN 1
+    ELSE NOT EXISTS (
+        SELECT 1 FROM work_memory_sources s JOIN events e ON e.project=s.project AND e.id=s.event_id
+        WHERE s.project=m.project AND s.memory_id=m.id AND e.created>?)
+    END AS history_only"""
+
+
+def _history_pointer(item):
+    # Public titles can contain the first line of the old answer verbatim.
+    item.update(reference_status="historical", title="早期工作记录，需核对现状", summary="")
+
+
 def _request_history_topic(query):
     """Recognize an explicit request for prior wording, not the history feature."""
     if not re.search(r"(?:之前|以前|先前|上次|当时).{0,40}(?:提问|问题|要求|需求|原话|问过|说过)|"
@@ -544,6 +564,7 @@ def _work_conclusion_upgrade_eligible(item, query, max_chars):
     files = item.get("files", [])
     return (type(max_chars) is int and 80 < max_chars <= 240
             and query is not None and item.get("reference_role") != "task_handoff"
+            and item.get("reference_status") != "historical"
             and item.get("state") in {"reported", "model_reported", "succeeded"}
             and item.get("automatic_eligible", True)
             and not item.get("source_changed") and not item.get("file_state_changed")
@@ -1310,7 +1331,7 @@ class WorkMemoryMixin:
 
     def _work_search_rows(self, project, query, *, file_path=None, workspace=None, limit=5,
                           conversation=None, agent_id=None, task_state=None, exclude_event_id=None,
-                          automatic=False, handoff=False, _row_gate=None):
+                          automatic=False, handoff=False, _row_gate=None, _reader=None):
         from .knowledge_index import normalized_query_plan, _MAX_QUERY_CHARS
         from .runtime import ContractError
         query_limit = _MAX_QUERY_CHARS if automatic else 8000
@@ -1337,6 +1358,7 @@ class WorkMemoryMixin:
             params.extend((exclude_event_id, exclude_event_id))
         joins = ""
         plan = normalized_query_plan(query)
+        specific = plan["named_query"]["specific"] if automatic else ()
         if file_path is not None:
             if workspace is None:
                 raise ContractError("file search requires a workspace")
@@ -1352,7 +1374,13 @@ class WorkMemoryMixin:
                 return []
             joins = " JOIN work_memory_fts f ON f.project=m.project AND f.id=m.id "
             clauses.append("work_memory_fts MATCH ?")
-            params.append(" OR ".join('"' + word.replace('"', '""') + '"' for word in selected))
+            expression = " OR ".join('"' + word.replace('"', '""') + '"' for word in selected)
+            if specific:
+                # These identifiers are mandatory at the final relevance
+                # gate. Recent generic matches must not crowd them out.
+                required = " AND ".join('"' + word.replace('"', '""') + '"' for word in specific)
+                expression = f"({expression}) AND {required}"
+            params.append(expression)
         if conversation is not None:
             clauses.append("m.conversation=? AND m.agent IS ?")
             params.extend((conversation, agent_id))
@@ -1362,8 +1390,17 @@ class WorkMemoryMixin:
             if isinstance(task_state, dict) and task_state.get("assignment_id"):
                 clauses.append("json_extract(m.body,'$.assignment_id')=?")
                 params.append(task_state["assignment_id"])
-        ordering = " ORDER BY bm25(work_memory_fts),m.created DESC,m.id DESC" if joins else " ORDER BY m.created DESC,m.id DESC"
-        select = "SELECT m.* FROM work_memories m" + joins + " WHERE " + " AND ".join(clauses)
+        columns, rank = "m.*", ""
+        if automatic and _reader is not None:
+            # Rank before the bounded pool is cut. Short old answers and
+            # regenerated summaries must not crowd out current evidence.
+            cutoff = time.time() - BACKGROUND_SUMMARY_AGE
+            columns += "," + _BACKGROUND_SQL
+            params = [cutoff, *_reader, cutoff, cutoff, *params]
+            if joins or file_path is not None:
+                rank = "history_only,"
+        ordering = " ORDER BY " + rank + ("bm25(work_memory_fts)," if joins else "") + "m.created DESC,m.id DESC"
+        select = "SELECT " + columns + " FROM work_memories m" + joins + " WHERE " + " AND ".join(clauses)
         pool_limit = min(100 if automatic else 200, limit * 10)
         rows = self.db.execute(select + ordering + " LIMIT ?", (*params, pool_limit)).fetchall()
         history_topic = _request_history_topic(query) if automatic and not handoff else None
@@ -1384,6 +1421,10 @@ class WorkMemoryMixin:
                                     + " LIMIT ?", (*params, pool_limit)).fetchall()
             found = {row["id"] for row in rows}
             rows.extend(row for row in other if row["id"] not in found)
+        if automatic and _reader is not None and file_path is None and not specific:
+            # A general topic cannot use an old answer, even as a pointer.
+            # Drop it before parsing, scoring or checking any file links.
+            rows = [row for row in rows if not row["history_only"]]
         if (query.strip() or automatic or file_path is not None) and not handoff:
             selected = plan["terms"][:64]
             from .knowledge_index import match_terms
@@ -1404,7 +1445,7 @@ class WorkMemoryMixin:
                 return (exact, bool(matches), content_role, useful, matches, _work_priority(body),
                         row["created"], row["id"])
             rows = sorted(rows, key=score, reverse=True)
-        selected_rows, counts, requests = [], {}, []
+        selected_rows, counts, requests, history = [], {}, [], []
         query_gate = automatic and query.strip() and file_path is None
         request_anchors = set(plan["exact_anchors"]) if query_gate and history_topic is None else set()
         if query_gate:
@@ -1449,6 +1490,9 @@ class WorkMemoryMixin:
                 if body.get("type") == "user_request" and history_topic is None and not _constraint_request(body["summary"]):
                     requests.append(row)
                     continue
+            if automatic and _reader is not None and row["history_only"]:
+                history.append(row)
+                continue
             parent = body.get("public_message_id", row["id"])
             if _row_gate is not None and not _row_gate(row):
                 continue
@@ -1470,6 +1514,12 @@ class WorkMemoryMixin:
                 selected_rows.append(row)
                 if len(selected_rows) == limit:
                     break
+        # One exact lookup hint only when no current evidence survived. Do
+        # not spend the normal recall slots on old model decisions.
+        if not selected_rows:
+            for row in history:
+                if _row_gate is None or _row_gate(row):
+                    return [row]
         return selected_rows
 
     def work_search(self, project, query="", *, file_path=None, workspace=None, limit=5, max_chars=3000):
@@ -1941,6 +1991,10 @@ class WorkMemoryMixin:
                         links = [dict(row, task_affinity="context_only") for row in hints] + links
             if file_only and not links:
                 return result[:limit]
+            # Only a known task revision and its own worker may retain an
+            # older conclusion. Progress writes do not change that identity.
+            task = task_state if isinstance(task_state, dict) else {}
+            reader = (conversation, agent_id, task.get("id"), task.get("revision"), task.get("assignment_id"))
             row_gate = None
             if _notice_gate is not None and _notice_gate.delivery == "persistent":
                 def row_gate(row):
@@ -1952,13 +2006,17 @@ class WorkMemoryMixin:
             for link in links[:3]:
                 rows.extend(self._work_search_rows(project, query[:8000],
                     file_path=str(Path(root_paths[link["checkout_key"]]) / link["relative_path"]), workspace=workspace, limit=limit,
-                    exclude_event_id=exclude_event_id, automatic=True, _row_gate=row_gate))
+                    exclude_event_id=exclude_event_id, automatic=True, _row_gate=row_gate, _reader=reader))
             if not links and not handoff_only and (query.strip() or allow_unfocused_history):
                 # 缺少当前请求时不猜历史焦点。空查询只恢复本会话；跨会话
                 # 资料必须通过实际问题召回或明确文件关联，不能仅按新近程度。
                 rows = self._work_search_rows(project, query, limit=limit,
                     conversation=None if query.strip() else conversation, agent_id=agent_id, task_state=task_state,
-                    exclude_event_id=exclude_event_id, automatic=True, _row_gate=row_gate)
+                    exclude_event_id=exclude_event_id, automatic=True, _row_gate=row_gate, _reader=reader)
+            # All linked files share one fallback, even when each path has
+            # its own lookup. An old pointer cannot reserve a handoff slot.
+            current_rows = [row for row in rows if not row["history_only"]]
+            rows = current_rows or rows[:1]
             # A query that cannot represent every identity is not a blank query.
             # Its compact-only lane never infers files or falls back to other
             # conversations. Reserve one healthy current-task handoff so ordinary
@@ -1966,7 +2024,7 @@ class WorkMemoryMixin:
             # A usable query keeps its best match first; a one-item budget has
             # no extra slot to reserve for background.
             handoff_scopes = {}
-            query_match_first = bool(query.strip() and rows and not handoff_only)
+            query_match_first = bool(query.strip() and current_rows and not handoff_only)
             if compact and not file_only and not (limit == 1 and query_match_first):
                 handoffs = self._work_search_rows(project, "", workspace=workspace, limit=20,
                     conversation=conversation, agent_id=agent_id, task_state=task_state,
@@ -2025,6 +2083,8 @@ class WorkMemoryMixin:
                     item["summary"] = select_handoff_preview(body.get("summary", ""))
                     item["_handoff_scope"] = handoff_scope
                     item["reference_role"] = "task_handoff"
+                elif row["history_only"] and not _work_source_recheck(item):
+                    _history_pointer(item)
                 if any(link.get("task_affinity") == "context_only" for link in links):
                     item["task_affinity"] = "context_only"
                 if item["memory_id"] in seen:
@@ -2055,7 +2115,7 @@ class WorkMemoryMixin:
                     continue
                 if (compact and not agent_id and delivery == "persistent" and len(result) < 2
                         and not (links or handoff_only or handoff_scope or file_changed or file_unseen)
-                        and previous and self._work_handoff_usable(item)):
+                        and previous and item.get("reference_status") != "historical" and self._work_handoff_usable(item)):
                     from .compact_progress import repeated_background
                     if repeated_background(previous, item, body, task_state, context_epoch, first=not result):
                         item["_previous_background_at"] = previous["created"]
@@ -2374,7 +2434,9 @@ class WorkMemoryMixin:
                         and not _work_version_applicable(body, applicability_query or item.get("_preview_query"),
                                                          workspace, handoff=current.get("reference_role") == "task_handoff")):
                     continue
-                if _work_conclusion_upgrade_eligible(current, item.get("_preview_query"), conclusion_max_chars):
+                if item.get("reference_status") == "historical":
+                    _history_pointer(current)
+                elif _work_conclusion_upgrade_eligible(current, item.get("_preview_query"), conclusion_max_chars):
                     expanded = _work_conclusion_preview(body.get("summary", ""), item["_preview_query"],
                                                         conclusion_max_chars)
                     if expanded and len(expanded) > 80:

@@ -994,6 +994,9 @@ class KnowledgeContextMixin:
                         elif file_recheck and not protocol_only_file_summary(work_item) and not work_item.get("_file_receipt_preview"):
                             card.pop("summary", None)
                             card.update(title="历史文件资料，需复核", reference_status="file_recheck")
+                        elif work_item.get("reference_status") == "historical":
+                            card.pop("summary", None)
+                            card["reference_status"] = "historical"
                         files = work_item.get("files", [])
                         if (work_item.get("file_observation", {}).get("reason") == "file_identity_unavailable"
                                 and not work_item.get("_changed_file_paths") and not work_item.get("source_changed")):
