@@ -24,6 +24,9 @@ _CONSTRAINT = re.compile(
 _NEXT = re.compile(
     r"下一步|接下来|后续(?:需要|需|将|计划|工作|步骤)|"
     r"\b(?:next\s+steps?|follow[ -]up|to[ -]do|todo)\b|\bnext\s*:", re.I)
+_NO_OPEN_ITEM = re.compile(
+    r"(?:没有|[暂已并]?无)(?:任何)?(?:待办|未完成|未解决|阻塞|待验证|下一步)|"
+    r"\b(?:no|nothing)\s+(?:pending|remaining|unresolved|unfinished|next steps?|follow[ -]up)\b", re.I)
 _CONDITIONAL = re.compile(
     r"仅在|仅当|只有|除非|未经|前提|条件|"
     r"\b(?:if|unless|until|before|after|without|provided|except|only)\b", re.I)
@@ -52,6 +55,11 @@ def _priority(text):
     if _NEXT.search(text):
         return 1
     return 2
+
+
+def needs_recovery(text):
+    """Ignore explicit closures for ranking only. Delivered quotes stay intact."""
+    return bool(text and _priority(_NO_OPEN_ITEM.sub(" ", text)) < 2)
 
 
 def carries_handoff_details(text):

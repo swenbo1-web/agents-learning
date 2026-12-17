@@ -11,6 +11,9 @@ import re
 from .solution_scope import active_solution_focus
 
 
+BACKGROUND_SUMMARY_AGE = 30 * 86400
+
+
 _EXCLUSION_SCAN_LIMIT = 65_536
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)")
 _QUOTE = re.compile(r" {0,3}>")
@@ -153,6 +156,44 @@ _CONSTRAINT = re.compile(r"必须|禁止|不要|不得|保持|保留|仅限|只�
 def has_constraint(text):
     """Shared with work-history selection so mixed status cannot hide a constraint."""
     return bool(_CONSTRAINT.search(text))
+
+
+_TEST_SUBJECT = re.compile(r"测试|回归|用例|验收|检查|验证|\b(?:tests?|checks?|regression|validation|pytest)\b", re.I)
+_TEST_OUTCOME = re.compile(
+    r"(?<!\d)\d{1,9}(?:\s{0,4}/\s{0,4}\d{1,9})?(?:\s{0,4}[项个条])?(?:\s{0,4}(?:测试|用例|检查|回归))?"
+    r"\s{0,4}(?:全部|均|已)?(?:通过|失败|跳过)|(?:通过|失败|跳过)\s{0,4}[:：]?\s{0,4}\d{1,9}\s{0,4}项|"
+    r"\b\d{1,9}\s+(?:(?:tests?|checks?)\s+)?(?:passed|failed|skipped)\b|"
+    r"\bpassing (?:tests?|checks?)\s*[:=]?\s{0,4}\d{1,9}/\d{1,9}\b", re.I)
+_STAGE_STATUS = re.compile(
+    r"(?:阶段|本批|首批|本轮|交付|发版|发布|部署|安装|验证|验收).{0,20}(?:状态|进度|回执|结果|报告|未完成)|"
+    r"\b(?:stage|phase|batch|delivery|release|deployment|installation)\b.{0,24}"
+    r"\b(?:status|progress|report|results?)\b", re.I)
+_STAGE_RESULT = re.compile(
+    r"(?:已|尚未|仍未)(?:完成|验收|交付|打包)|(?:交付|验收|打包)(?:已完成|未完成|通过)|"
+    r"\b(?:completed|accepted|delivered|packaged|pending delivery)\b", re.I)
+_REUSABLE_METHOD = re.compile(
+    r"修复(?:方式|方法|步骤)|解决(?:办法|方法)|正确做法|前置条件|(?:应|需|需要)(?:指定|提供|使用|遵循)|"
+    r"\b(?:workaround|mitigation|instructions?|prerequisites?)\b", re.I)
+_RULE_TITLE = re.compile(r"规则|规范|约定|约束|方法|原则|机制|方案$|\b(?:policy|rules?|constraints?|procedure)\b", re.I)
+
+
+def report_expiry(body, created, *, evidence=()):
+    """Use the revision and latest supporting observation, never a date in prose."""
+    if body.get("validation_level") != "reported" or not isinstance(created, (float, int)) or created <= 0:
+        return None
+    title, content = body.get("title"), body.get("content")
+    if not isinstance(title, str) or not isinstance(content, str):
+        return None
+    text = title + "\n" + content
+    if not ((_TEST_SUBJECT.search(text) and _TEST_OUTCOME.search(text)) or
+            (_STAGE_STATUS.search(title) and (_STATE_CLAIM.search(content) or _STAGE_RESULT.search(content)))):
+        return None
+    if _RULE_TITLE.search(title) or _GUIDANCE.search(text) or has_constraint(text) or _REUSABLE_METHOD.search(text):
+        return None
+    # Delayed review or publication does not renew a past test result.
+    latest = max((event["created"] for event in evidence
+                  if isinstance(event.get("created"), (int, float)) and event["created"] > 0), default=created)
+    return min(created, latest) + BACKGROUND_SUMMARY_AGE
 
 
 # Cache markers share the context's task, host and compaction boundaries.

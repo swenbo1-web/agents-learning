@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -37,7 +38,7 @@ class AutomaticActionRelevanceTests(unittest.TestCase):
     def candidate(self, title, content, *, runtime=None, project=None):
         runtime, project = runtime or self.r, project or self.p
         self.serial += 1
-        conversation = "source-" + str(self.serial)
+        conversation = runtime.host_conversation("source-" + str(self.serial))
         task = runtime.task_update(project, conversation, title, new_task=True)
         with runtime.transaction():
             event, _ = runtime._event(project, conversation, "Stop", {"last_assistant_message": content},
@@ -66,6 +67,159 @@ class AutomaticActionRelevanceTests(unittest.TestCase):
     def automatic_ids(self, query=None):
         return [item["knowledge_id"] for item in self.r.search(
             self.p, self.QUERY if query is None else query, _automatic=True)["items"]]
+
+    def test_old_report_is_a_pointer_after_recovery_but_can_still_be_read(self):
+        title = "薄壁曲面首批候选验证状态"
+        result = "全量回归 810 项中 809 通过、1 跳过。尚未打包安装。"
+        with patch("time.time", return_value=time.time() - 45 * 86400):
+            prior = self.publish(title, result)
+        self.r.task_update(self.p, "reader", "薄壁曲面独立测量，核对边界")
+        text = self.r._context(self.p, "reader", compact=True, workspace=self.workspace)
+        self.assertIn(prior, text)
+        self.assertIn('"reference_status":"historical_scope"', text)
+        self.assertNotIn("809 通过", text)
+        self.assertNotIn(title, text)
+        self.assertNotIn("尚未打包", text)
+        self.assertEqual(self.r.read(self.p, prior)["content"], result)
+
+    def test_cross_host_recall_keeps_a_relevant_measurement_rule_without_a_past_assignment(self):
+        for host in ("codex", "dsh", "antigravity"):
+            with self.subTest(host=host):
+                r, p = (self.r, self.p) if host == "codex" else self.runtime(host)
+                with patch("time.time", return_value=time.time() - 45 * 86400):
+                    candidate = self.candidate("薄壁曲面候选验证状态", "薄壁曲面全量回归 810 项中 809 通过、1 跳过。",
+                                               runtime=r, project=p)
+                    old = r.publish(p, candidate)["knowledge_id"]
+                direction = self.work("薄壁曲面不要影响其他模块，你做新分支推进。", kind="UserPromptSubmit",
+                                      runtime=r, project=p)
+                rule = self.work("薄壁曲面独立测量必须保留登记坐标系。", runtime=r, project=p)
+                chat = r.host_conversation("reader")
+                goal = "薄壁曲面独立测量"
+                r.task_update(p, chat, goal)
+                # A normal AG invocation uses fresh context, without a compaction event.
+                options = ({"delivery": "ephemeral", "query": goal} if host == "antigravity"
+                           else {"compact": True})
+                text = r._context(p, chat, workspace=self.workspace, **options)
+                self.assertLessEqual(len(text), r.config["injection_max_chars"])
+                self.assertIn(rule, text)
+                self.assertIn("保留登记坐标系", text)
+                self.assertIn(old, text)
+                self.assertNotIn("809 通过", text)
+                self.assertNotIn(direction, text)
+                self.assertEqual("已登记任务目标" in text, host != "antigravity")
+
+    def test_report_age_is_rechecked_without_a_new_publication(self):
+        now = time.time()
+        with patch("time.time", return_value=now):
+            ident = self.publish("edgefocus test report", "810 tests passed and 3 skipped.")
+            self.r.task_update(self.p, "reader", "edgefocus")
+            self.assertIn("810 tests passed", self.r._context(self.p, "reader", "edgefocus"))
+        with patch("time.time", return_value=now + 30 * 86400):
+            text = self.r._context(self.p, "reader", "edgefocus", compact=True)
+        self.assertIn(ident, text)
+        self.assertNotIn("810 tests passed", text)
+        self.assertIn("historical_scope", text)
+
+    def test_expiring_top_result_refills_one_cached_slot_once(self):
+        now = time.time()
+        with patch("time.time", return_value=now - 29 * 86400):
+            old = self.publish("edgemap edgemap edgemap test report", "edgemap 8210 tests passed, 1 skipped.")
+        current = self.publish("edge geometry", "edgemap processing must preserve axis orientation.")
+        def first():
+            return self.r.search(self.p, "edgemap", limit=1, _automatic=True)["items"][0]["knowledge_id"]
+        with patch("time.time", return_value=now):
+            self.assertEqual(first(), old)
+        with patch("time.time", return_value=now + 86400 - 1):
+            with patch("agent_learning.knowledge_index.lexical_rows", side_effect=AssertionError("early expiry")):
+                self.assertEqual(first(), old)
+        with patch("time.time", return_value=now + 86400):
+            self.assertEqual(first(), current)
+            with patch("agent_learning.knowledge_index.lexical_rows", side_effect=AssertionError("cache miss")):
+                self.assertEqual(first(), current)
+
+    def test_historical_candidate_cannot_spend_an_unfinished_handoffs_budget(self):
+        with patch("time.time", return_value=time.time() - 46 * 86400):
+            ident = self.candidate("edgefocus: 1260 tests passed", "edgefocus: 1260 tests passed and 402 skipped.")
+        refs.configure(self.r, self.p, True, 0)
+        task = self.r.task_update(self.p, "reader", "edgefocus")
+        handle = self.r.register_context(self.p, "reader")["context_handle"]
+        with self.r.transaction():
+            event, _ = self.r._event(self.p, "reader", "Stop", {
+                "last_assistant_message": "Pending: review raw tolerances and recalculate the coordinate frame."},
+                task_id=task["id"], task_revision=task["revision"], outcome="reported")
+            saved = self.r._work_capture_event(self.p, event["id"], self.workspace)
+        text = self.r._context(self.p, "reader", "edgefocus", compact=True, workspace=self.workspace,
+                               context_handle=handle)
+        self.assertIn(saved["memory_id"], text)
+        self.assertIn("review raw tolerances", text)
+        self.assertNotIn(ident, text)
+        self.assertFalse(self.r.db.execute("SELECT 1 FROM candidate_reference_exposures WHERE candidate_id=?",
+                                           (ident,)).fetchall())
+
+    def test_prior_stage_status_does_not_displace_guidance_or_fresh_measurements(self):
+        with patch("time.time", return_value=time.time() - 45 * 86400):
+            old = self.publish("edgefocus 阶段交付状态", "旧包已推送，尚未安装。")
+            rule = self.publish("edgefocus 边界约束", "测量必须保留登记坐标系。上次回归 149 项通过。")
+        recent = self.publish("edgefocus 测试结果", "最新回归 327 项通过。")
+        top = self.r.search(self.p, "edgefocus", limit=2, _automatic=True)["items"]
+        self.assertEqual({item["knowledge_id"] for item in top}, {rule, recent})
+        self.assertIn(old, self.automatic_ids("edgefocus"))
+        text = self.r._context(self.p, "reader", "edgefocus", compact=True)
+        self.assertIn("必须保留登记坐标系", text)
+        self.assertIn("327 项通过", text)
+        self.assertNotIn("旧包已推送", text)
+
+    def test_prior_candidate_score_is_neutralized_even_on_revalidation(self):
+        with patch("time.time", return_value=time.time() - 45 * 86400):
+            ident = self.candidate("edgefocus 802 tests passed", "802 tests passed, 2 skipped.")
+        refs.configure(self.r, self.p, True, 0)
+        original = refs.search(self.r, self.p, "edgefocus")[0]
+        self.assertEqual(original["candidate_id"], ident)
+        self.assertIn("802", original["title"])
+        auto = refs.search(self.r, self.p, "edgefocus", delivery="persistent")[0]
+        self.assertEqual(auto.get("reference_status"), "historical_scope")
+        current = refs.revalidate(self.r, self.p, original, query="edgefocus")
+        self.assertEqual(current.get("reference_status"), "historical_scope")
+        self.r.task_update(self.p, "reader", "edgefocus")
+        handle = self.r.register_context(self.p, "reader")["context_handle"]
+        text = self.r._context(self.p, "reader", "edgefocus", context_handle=handle, compact=True)
+        self.assertIn(ident, text)
+        self.assertNotIn("802 tests", text)
+
+    def test_late_review_and_publication_do_not_renew_a_test_result(self):
+        with patch("time.time", return_value=time.time() - 42 * 86400):
+            ident = self.candidate("thinwall regression", "thinwall: 467 tests passed.")
+        self.r.db.execute("UPDATE candidates SET created=? WHERE id=?", (time.time(), ident))
+        refs.configure(self.r, self.p, True, 0)
+        item = refs.search(self.r, self.p, "thinwall", delivery="ephemeral")[0]
+        self.assertEqual(item["reference_status"], "historical_scope")
+        publication = self.r.publish(self.p, ident)["knowledge_id"]
+        text = self.r._context(self.p, "reader", "thinwall", delivery="ephemeral")
+        self.assertIn(publication, text)
+        self.assertIn("historical_scope", text)
+        self.assertNotIn("467 tests", text)
+
+    def test_snapshot_gate_preserves_guards_and_never_supersedes_a_risk(self):
+        from agent_learning.automatic_relevance import report_expiry
+        from agent_learning.knowledge_output import reference_status
+        created = time.time() - 48 * 86400
+        result = {"validation_level": "reported", "title": "边界验证报告", "content": "回归 802 项通过。"}
+        until = report_expiry(result, created)
+        self.assertEqual(reference_status(result, report_until=until), "historical_scope")
+        self.assertEqual(reference_status(dict(result, source_files_changed=True), report_until=until), "file_recheck")
+        self.assertEqual(reference_status(dict(result, pending_counterexample_count=1), report_until=until), "source_recheck")
+        for content in ("回归 802 项通过。必须校验坐标系。", "网格为 802 个顶点。",
+                        "修复方法是按原文件版本拆分。回归测试 53 项通过。",
+                        "Workaround: pin the profile to the caller. 15 tests passed.",
+                        "Keep all test artefacts until the verification has passed.", "检测 81" + " " * 12000 + "边界"):
+            self.assertIsNone(report_expiry(dict(result, content=content), created))
+        for title in ("测量规则", "版本兼容机制", "edgefocus policy"):
+            self.assertIsNone(report_expiry(dict(result, title=title), created))
+        for title, content in (("薄壁曲面阶段交付报告", "已完成首批交付，仍待二轮验收。"),
+                               ("桥面精度阶段验收状态", "目前已完成，尚未打包。"),
+                               ("Widget test report", "Passing checks 506/510, deployment is pending.")):
+            self.assertIsNotNone(report_expiry(dict(result, title=title, content=content), created))
+        self.assertIsNone(report_expiry(dict(result, validation_level="tool_success", current_tool_success=True), created))
 
     def test_generic_chinese_action_rejects_old_status_but_preserves_installation_guide(self):
         old = self.publish()

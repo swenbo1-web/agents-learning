@@ -286,7 +286,7 @@ class KnowledgeContextMixin:
         from .knowledge_index import normalized_query_plan, _MAX_QUERY_CHARS
         from .solution_scope import (ambiguous_solution_ids, conflicting_recipe,
                                      optional_edition_conflicts, scope_conflict)
-        from .automatic_relevance import AWAITING_GOAL, GOAL_READY, automatic_query_focus, coordination_only
+        from .automatic_relevance import AWAITING_GOAL, GOAL_READY, automatic_query_focus, coordination_only, report_expiry
         from .knowledge_output import (_summary, _shrink_summary, automatic_source_usable,
                                        reference_status, reference_title, SCOPED_REFERENCES)
         from .work_memory import _prompt_text
@@ -606,11 +606,17 @@ class KnowledgeContextMixin:
             def append_complete(note):
                 if len(note) <= remaining():
                     lines.append(note)
+            goal_line = None
             if not tool_only:
                 if agent_id:
                     append_complete("子 Agent 继承固定任务边界；session_context 可读取任务，不能覆盖父任务。")
                 if task:
+                    task_start = len(lines)
                     append_complete(f"[Agent Learning] task={task['id']} revision={task['revision']} write_version={task.get('write_version', 'unknown')} status={task['status']}; 当前要求优先，任务上报不签发权限。")
+                    if (len(lines) > task_start and compact and active_goal and not queued_fault
+                            and (raw or {}).get("source") != "clear" and effective_plan["automatic_safe"]
+                            and effective == goal == task["goal"].strip() and len(goal) <= 180):
+                        goal_line = len(lines)
                 if self.config["enforce_task_policy"]:
                     append_complete("执行保护：" + self.execution_status(project, conversation)["reason"])
             # After a mid-turn reload Codex may deliver only tool events.
@@ -666,7 +672,8 @@ class KnowledgeContextMixin:
                 if not item.get("match", {}).get("auto_eligible", False):
                     continue
                 # 提交时核active与来源版本，避免快照后的撤销或冲突继续进入自动摘要。
-                active = self.db.execute("SELECT COALESCE(v.version,0) FROM active a LEFT JOIN knowledge_source_versions v "
+                active = self.db.execute("SELECT COALESCE(v.version,0),k.created FROM active a "
+                    "JOIN knowledge k USING(project,id,revision) LEFT JOIN knowledge_source_versions v "
                     "ON v.project=a.project AND v.knowledge_id=a.id AND v.revision=a.revision "
                     "WHERE a.project=? AND a.id=? AND a.revision=?", (project, item["knowledge_id"], item["revision"])).fetchone()
                 if not active:
@@ -704,7 +711,8 @@ class KnowledgeContextMixin:
                 from .work_files import knowledge_file_observation, file_observation_state
                 observation = knowledge_file_observation(self, project, item, workspace)
                 file_state = file_observation_state(observation)
-                recheck = reference_status({**item, **file_state})
+                until = report_expiry(item, active["created"], evidence=item["evidence"])
+                recheck = reference_status({**item, **file_state}, report_until=until)
                 if recheck in SCOPED_REFERENCES:
                     # One optional historical index per recall. Existing source
                     # and file risk notifications do not use this allowance.
@@ -763,6 +771,10 @@ class KnowledgeContextMixin:
                                 reference_status=recheck)
                     for field in ("applicability", "limitations", "metadata"):
                         card.pop(field, None)
+                    if recheck == "historical_scope":
+                        for field in ("matched_terms", "category", "knowledge_kind", "problem_changed",
+                                      "current_tool_success", "retrieval_method", "semantic_score"):
+                            card.pop(field, None)
                 for field in ("content_summary", "title"):
                     while len(encode(card)) > available and len(card[field]) > 24:
                         limit = max(24, len(card[field]) // 2)
@@ -886,6 +898,13 @@ class KnowledgeContextMixin:
                         if not item:
                             continue
                         if validated:
+                            # A historical pointer is expendable. A validated
+                            # next step must still fit in the shared work pool.
+                            from .work_handoff import needs_recovery
+                            if (compact and item.get("reference_status") == "historical_scope"
+                                    and any(work.get("reference_role") == "task_handoff"
+                                            and needs_recovery(work.get("summary")) for work in validated)):
+                                continue
                             withheld = optional_edition_conflicts(current_solutions, validated, effective, item)
                             if ("candidate", item["candidate_id"]) in withheld:
                                 continue
@@ -1279,6 +1298,12 @@ class KnowledgeContextMixin:
                                 retryable=retryable, delivered_cards=len(delivered),
                                 delivery_pending=bool(eligible and not delivered),
                                 delivered_work_indices=len(work_delivered))
+            # Quote the complete registered goal only in spare space. Never
+            # displace a warning, an unresolved handoff or a current solution.
+            if goal_line is not None:
+                note = "[Agent Learning] 已登记任务目标 " + encode(clean(goal))
+                if len(note) <= remaining():
+                    lines.insert(goal_line, note)
             output = "\n".join(lines)
         # Cache failures cannot roll back notification acknowledgements or
         # authoritative exposure bookkeeping for the complete rendered output.

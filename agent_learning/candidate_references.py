@@ -322,7 +322,7 @@ def held_equivalent(runtime, project, body, *, include_held=True, compare_varian
     return None
 
 
-def assess(runtime, project, candidate_id, *, _ancestors=(), _respect_policy=True, _evaluation=None):
+def assess(runtime, project, candidate_id, *, _ancestors=(), _respect_policy=True, _evaluation=None, _automatic=False):
     """Read one current snapshot. Eligible means usable as a clue, not correct."""
     error, clean, digest, _ = _helpers()
     if not isinstance(candidate_id, str) or not candidate_id or len(candidate_id) > 200:
@@ -335,7 +335,7 @@ def assess(runtime, project, candidate_id, *, _ancestors=(), _respect_policy=Tru
     if blocked:
         return {"candidate_id": candidate_id, "eligible": False, "reason": blocked,
                 "reference_version": digest([project, candidate_id, blocked]), "body_digest": ""}
-    memo_key = (candidate_id, MAX_ANCESTORS - len(_ancestors), _respect_policy)
+    memo_key = (candidate_id, MAX_ANCESTORS - len(_ancestors), _respect_policy, _automatic)
     if memo_key in evaluation.memo:
         return dict(evaluation.memo[memo_key])
     if not evaluation.take("candidates"):
@@ -492,6 +492,11 @@ def assess(runtime, project, candidate_id, *, _ancestors=(), _respect_policy=Tru
         "source_health": "valid" if reason is None else "blocked", "evidence_count": len(refs),
         "source_event_refs": list(dict.fromkeys(refs)),
         "missing_verification": "Not published or independently accepted; verify against the current task and environment."}
+    if _automatic and reason is None:
+        from .automatic_relevance import report_expiry
+        until = report_expiry(body, row["created"], evidence=events)
+        if until is not None and until <= time.time():
+            result["reference_status"] = "historical_scope"
     redirect = _redirect(runtime, project, candidate_id)
     if redirect:
         result["redirect"] = redirect
@@ -587,7 +592,7 @@ def search(runtime, project, query, limit=1, context_handle=None, *, delivery=No
     for index, (identity, info) in enumerate(ranked):
         if lookahead_end is not None and index >= lookahead_end:
             break
-        item = assess(runtime, project, identity, _evaluation=evaluation)
+        item = assess(runtime, project, identity, _evaluation=evaluation, _automatic=delivery is not None)
         if evaluation.exhausted:
             break
         if item["eligible"]:
@@ -693,7 +698,7 @@ def _environment_check(runtime, project, item, workspace, *, query="", automatic
 def revalidate(runtime, project, item, context_handle=None, *, workspace=None, query=""):
     if context_handle is not None:
         _access(runtime, project, context_handle)
-    current = assess(runtime, project, item["candidate_id"])
+    current = assess(runtime, project, item["candidate_id"], _automatic=bool(query))
     if not current["eligible"] or current["reference_version"] != item.get("reference_version"):
         return None
     if not _environment_check(runtime, project, current, workspace, query=query, automatic=bool(query)):

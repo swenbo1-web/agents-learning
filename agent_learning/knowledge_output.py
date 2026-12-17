@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 
 _HISTORICAL_SCOPE = re.compile(
@@ -89,7 +90,7 @@ def reference_title(status, *, candidate=False):
     return "待定历史资料，需复核" if candidate else "历史资料，需复核"
 
 
-def reference_status(item):
+def reference_status(item, *, report_until=None):
     """Use observed risks and explicit scope, never age alone, for safe previews."""
     from .source_caveats import context_caveat
     if (item.get("source_health", "valid") != "valid" or ("sources" in item and not item["sources"])
@@ -105,6 +106,8 @@ def reference_status(item):
     if item.get("validation_level", "reported") == "reported" and (
             _PHASE_SCOPE.search(applicability) or _HISTORICAL_SCOPE.search(applicability)
             or _HISTORICAL_SCOPE.search(_text(item.get("limitations")))):
+        return "historical_scope"
+    if report_until is not None and report_until <= time.time():
         return "historical_scope"
     return None
 

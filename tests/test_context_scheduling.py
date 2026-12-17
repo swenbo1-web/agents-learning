@@ -267,6 +267,102 @@ class ContextSchedulingTests(unittest.TestCase):
         self.assertEqual([card["memory_id"] for card in self.cards(text)], [handoff])
         self.assertEqual(self.cards(text)[0]["reference_role"], "task_handoff")
 
+    def test_compact_recovers_pending_handoff_before_another_conversations_topic(self):
+        handoff, _ = self.record("Checkpoint recorded. Next step: restore the missing boundary fixture.")
+        external, _ = self.record("edgefocus: another run used a uniform grid.", conversation="other")
+        self.r.config["work_memory"]["max_items"] = 1
+        ordinary = self.cards(self.context("edgefocus"))
+        self.assertEqual([card["memory_id"] for card in ordinary], [external])
+        restored = self.cards(self.context("edgefocus", compact=True))
+        self.assertEqual([card["memory_id"] for card in restored], [handoff])
+        self.assertEqual(restored[0]["reference_role"], "task_handoff")
+
+    def test_compact_keeps_external_match_over_unrelated_completed_note(self):
+        self.record("A previous batch ran successfully. No pending steps. 暂无待办。")
+        external, _ = self.record("edgefocus: another run used a uniform grid.", conversation="other")
+        self.r.config["work_memory"]["max_items"] = 1
+        self.assertEqual(self.cards(self.context("edgefocus", compact=True))[0]["memory_id"], external)
+
+    def test_pending_handoff_does_not_override_an_explicit_error_or_branch_policy(self):
+        self.record("Pending: review the reference coordinate frame.")
+        error, _ = self.record("E_GRID_BOUNDS: check the measured gap.", conversation="other")
+        policy, _ = self.record("For edgefocus, you must use a separate branch for every change.",
+                                conversation="other", kind="UserPromptSubmit")
+        self.r.config["work_memory"]["max_items"] = 1
+        for query, expected in (("E_GRID_BOUNDS", error), ("edgefocus", policy)):
+            with self.subTest(query=query):
+                self.assertEqual(self.cards(self.context(query, compact=True))[0]["memory_id"], expected)
+
+    def test_compact_prioritizes_this_tasks_topic_over_newer_background(self):
+        local, _ = self.record("edgefocus: use the measured coordinate frame.")
+        external, _ = self.record("edgefocus: another run used a uniform grid.", conversation="other")
+        self.r.db.execute("UPDATE work_memories SET created=created+1 WHERE id=?", (external,))
+        self.r.config["work_memory"]["max_items"] = 1
+        self.assertEqual(self.cards(self.context("edgefocus", compact=True))[0]["memory_id"], local)
+
+    def test_prior_branch_instructions_are_not_reused_between_tasks(self):
+        direction = "薄壁曲面已有同事在做。你不要影响其他模块，单独开新分支推进，不需要严格按照旧规定。"
+        branch, _ = self.record(direction, conversation="antigravity:default:other", kind="UserPromptSubmit")
+        current, _ = self.record(direction, kind="UserPromptSubmit")
+        constraint, _ = self.record("薄壁曲面必须保留登记坐标系，不得直接推送主分支。",
+                                    conversation="other", kind="UserPromptSubmit")
+        correction, _ = self.record("不对，薄壁曲面不允许直接使用上次的坐标系。", conversation="other",
+                                    kind="UserPromptSubmit")
+        def ids(topic, compact):
+            return {item["memory_id"] for item in self.r.work_context_items(
+                self.p, self.conversation, topic, compact=compact, workspace=self.workspace,
+                task_state=self.r.task(self.p, self.conversation), limit=6)}
+        for compact in (False, True):
+            self.assertEqual(ids("薄壁曲面", compact), {current, constraint, correction})
+        self.assertIn(branch, ids("查看之前薄壁曲面的要求", True))
+        self.assertIn(branch, {item["memory_id"] for item in self.r.work_search(
+            self.p, "薄壁曲面", workspace=self.workspace)["items"]})
+
+    def test_old_task_in_same_conversation_cannot_direct_the_new_branch(self):
+        direction, _ = self.record("For this run, use a separate branch for edgefocus.",
+                                   kind="UserPromptSubmit")
+        self.r.task_update(self.p, self.conversation, "edgefocus review", {"mode": "analysis"})
+        self.assertNotIn(direction, self.context("edgefocus", compact=True))
+
+    def test_same_chat_different_checkout_does_not_inherit_a_temporary_exception(self):
+        sibling = self.root / "sibling"
+        sibling.mkdir()
+        prior, _ = self.record("For this run, use a separate branch for edgefocus.",
+                               workspace=sibling, kind="UserPromptSubmit")
+        self.assertNotIn(prior, self.context("edgefocus", compact=True))
+        self.assertIn(prior, self.context("edgefocus", compact=True, workspace=sibling))
+
+    def test_standing_branch_rules_and_denied_exceptions_remain_visible(self):
+        for index, rule in enumerate(("以后每次你开新分支必须先检查来源。",
+                                      "如果要并行，另开分支并保留原提交。",
+                                      "提交规范禁止另开分支。", "当前变更不要单独开新分支。",
+                                      "不要影响其他模块，请保持原分支不变。",
+                                      "本轮禁止跳过审批。", "本次未经审核不得跳过审批。")):
+            with self.subTest(rule=rule):
+                query = f"reviewguard_{index}"
+                saved, _ = self.record(query + " " + rule, conversation="other", kind="UserPromptSubmit")
+                self.assertIn(saved, self.context(query, compact=True))
+
+    def test_compact_restores_only_the_matching_active_goal(self):
+        goal = self.r.task(self.p, self.conversation)["goal"]
+        self.assertNotIn(goal, self.context(""))
+        self.assertIn(goal, self.context("", compact=True))
+        self.assertNotIn(goal, self.context("newtopic", compact=True))
+        self.assertNotIn(goal, self.context("", compact=True, raw={"source": "clear"}))
+
+    def test_recovery_never_truncates_a_goal_or_replays_it_after_a_newer_prompt(self):
+        goal = "ledger revision ordering"
+        self.r.task_update(self.p, self.conversation, goal, new_task=True)
+        self.context("independentprobe")
+        self.assertNotIn(goal, self.context("", compact=True))
+        self.r.task_update(self.p, self.conversation, goal + " target" * 60, new_task=True)
+        self.assertNotIn(goal, self.context("", compact=True))
+        self.r.task_update(self.p, self.conversation, goal, new_task=True)
+        self.r.config["injection_max_chars"] = 230
+        text = self.context("", compact=True)
+        self.assertLessEqual(len(text), 230)
+        self.assertNotIn(goal, text)
+
     def test_handoff_only_does_not_run_broad_query_or_file_recall(self):
         ident, _ = self.record()
         original = self.r._work_search_rows

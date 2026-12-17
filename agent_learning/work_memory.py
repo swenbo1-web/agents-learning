@@ -7,8 +7,9 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from .automatic_relevance import has_constraint as _constraint_request
+from typing import NamedTuple
 
+from .automatic_relevance import BACKGROUND_SUMMARY_AGE, has_constraint as _constraint_request
 from .context_handle_redaction import context_handle_value_spans
 from .review_evidence import available_event_sql
 from .work_files import checkout_key, checkout_root, file_links_from_payload, normalize_file_target, current_file_version
@@ -23,7 +24,6 @@ WORK_READ_FILE_CHECK_LIMIT = 64
 WORK_EXPOSURE_FILE_CHECK_LIMIT = 32
 WORK_EXPOSURE_OWNER_LIMIT = 100
 WORK_EXPOSURE_CALLBACK_FILE_LIMIT = 256
-BACKGROUND_SUMMARY_AGE = 30 * 86400
 
 
 def _file_focus_key(item):
@@ -414,6 +414,37 @@ def _work_priority(body):
         return 4
     return {"public_summary": 3, "work_summary": 3, "verification": 2, "tool_failure": 2,
             "file_change": 1}.get(kind, 0)
+
+
+# A one-off division of labour is not a project rule. Restrict this to
+# positive directions, not prohibitions on branching or routine Git advice.
+_TEMPORARY_ASSIGNMENT = re.compile(
+    r"(?:你(?:这边)?(?:来|去)?|单独|另外|本轮|这次|本次)(?:请|先|再)?"
+    r"(?:新?建|创建|开|另开|做|用|切到)(?:一?[个条])?(?:新|独立)(?:的)?分支|"
+    r"(?:另开|另建|单独建|单独开)(?:一?[个条])?分支|"
+    r"(?:这次|这轮|本轮|本次|你这边)(?:请|你|先|就|可以|暂时){0,3}(?:只负责|负责推进|单独推进|不用遵守|跳过审批)|"
+    r"(?:你)?不要(?:影响|干扰)(?:其他|其它)(?:执行者|模块|同事|人的工作).{0,64}"
+    r"(?:另行|独立推进|单独推进)|"
+    r"\b(?:for this (?:run|task|turn|round)|this time),?\s+(?:you (?:can |should )?)?(?:please )?"
+    r"(?:(?:use|create|start|work (?:in|on)) (?:a |an )?(?:new|separate|independent) (?:branch|worktree)|"
+    r"skip (?:the )?review|work independently|only handle)\b", re.I)
+_STANDING_INSTRUCTION = re.compile(
+    r"今后|以后|每次|每个任务|一律|始终|长期|如果|仅当|除非|"
+    r"(?:不得|不要|不能|禁止|不准|不许|不允许|请勿|切勿|别)[^，,。；;\n]{0,24}(?:另|单独|独立)(?:开|建|新建|创建|推进)|"
+    r"\b(?:always|every time|for every|whenever|if|unless|only when|standing policy)\b", re.I)
+
+
+class _WorkReader(NamedTuple):
+    binding: tuple
+    checkout: str | None
+    compact: bool
+
+    def owns(self, row, body):
+        _, agent, task, revision, assignment = self.binding
+        return bool(self.checkout and row["workspace_key"] == self.checkout
+                    and task and revision is not None and (not agent or assignment)
+                    and (row["conversation"], row["agent"], row["task_id"], row["task_revision"],
+                         body.get("assignment_id")) == self.binding)
 
 
 # A later summarization job does not make its evidence recent. Only derived
@@ -1406,7 +1437,7 @@ class WorkMemoryMixin:
             # regenerated summaries must not crowd out current evidence.
             cutoff = time.time() - BACKGROUND_SUMMARY_AGE
             columns += "," + _BACKGROUND_SQL
-            params = [cutoff, *_reader, cutoff, cutoff, *params]
+            params = [cutoff, *_reader.binding, cutoff, cutoff, *params]
             if joins or file_path is not None:
                 rank = "history_only,"
         ordering = " ORDER BY " + rank + ("bm25(work_memory_fts)," if joins else "") + "m.created DESC,m.id DESC"
@@ -1452,7 +1483,10 @@ class WorkMemoryMixin:
                 useful = _work_priority(body) if automatic else 0
                 if automatic and history_topic is not None:
                     useful = 5 if body.get("type") in {"user_request", "user_correction"} else useful
-                return (exact, bool(matches), content_role, useful, matches, _work_priority(body),
+                # On recovery prefer the current task among topic matches.
+                # Explicit history, corrections and constraints retain precedence.
+                local = bool(_reader and _reader.compact and history_topic is None and _reader.owns(row, body))
+                return (exact, bool(matches), content_role, useful >= 4, local, useful, matches, _work_priority(body),
                         row["created"], row["id"])
             rows = sorted(rows, key=score, reverse=True)
         selected_rows, counts, requests, history = [], {}, [], []
@@ -1472,9 +1506,13 @@ class WorkMemoryMixin:
                 continue
             if automatic and _work_prompt_metadata(body):
                 continue  # Legacy envelope-only projections remain accessible through explicit history reads.
-            if (automatic and body.get("type") == "user_request" and history_topic is None
-                    and not _request_has_context(body.get("summary", ""))):
-                continue
+            if automatic and body.get("type") == "user_request" and history_topic is None:
+                text = body.get("summary", "")
+                if not _request_has_context(text):
+                    continue
+                if (_reader and not _reader.owns(row, body) and _TEMPORARY_ASSIGNMENT.search(text)
+                        and not _STANDING_INSTRUCTION.search(text)):
+                    continue
             if query_gate:
                 declared = None if handoff else work_declaration(body)
                 if declared and scope_conflict(declared, plan["named_query"]):
@@ -1948,7 +1986,8 @@ class WorkMemoryMixin:
             # Only a known task revision and its own worker may retain an
             # older conclusion. Progress writes do not change that identity.
             task = task_state if isinstance(task_state, dict) else {}
-            reader = (conversation, agent_id, task.get("id"), task.get("revision"), task.get("assignment_id"))
+            binding = (conversation, agent_id, task.get("id"), task.get("revision"), task.get("assignment_id"))
+            reader = _WorkReader(binding, observer, compact and not links)
             row_gate = None
             if _notice_gate is not None and _notice_gate.delivery == "persistent":
                 focus_paths = {_file_focus_key(link) for link in links}
@@ -1980,11 +2019,19 @@ class WorkMemoryMixin:
             # Its compact-only lane never infers files or falls back to other
             # conversations. Reserve one healthy current-task handoff so ordinary
             # matches cannot fill every slot before phase recovery is considered.
-            # A usable query keeps its best match first; a one-item budget has
-            # no extra slot to reserve for background.
             handoff_scopes = {}
             query_match_first = bool(query.strip() and current_rows and not handoff_only)
-            if compact and not file_only and not (limit == 1 and query_match_first):
+            # Only background from outside the active task may yield its
+            # first slot to a pending handoff. Keep explicit file lookups,
+            # corrections, constraints and requested history in front.
+            background = False
+            if reader.compact and query_match_first and observer and task.get("id"):
+                from .knowledge_index import _exact_anchors, _specific_anchor
+                lead = _body_projection(rows[0])
+                background = (_work_priority(lead) < 4 and _request_history_topic(query) is None
+                              and not reader.owns(rows[0], lead)
+                              and not any(_specific_anchor(anchor) for anchor in _exact_anchors(query)))
+            if compact and not file_only and (limit > 1 or not query_match_first or background):
                 handoffs = self._work_search_rows(project, "", workspace=workspace, limit=20,
                     conversation=conversation, agent_id=agent_id, task_state=task_state,
                     exclude_event_id=exclude_event_id, automatic=True, handoff=True)
@@ -1992,6 +2039,10 @@ class WorkMemoryMixin:
                     item = self._work_item(project, row, workspace=workspace)
                     if not self._work_handoff_usable(item):
                         continue
+                    if background:
+                        from .work_handoff import needs_recovery, select_handoff_preview
+                        preview = select_handoff_preview(_body_projection(row).get("summary", ""))
+                        query_match_first = not needs_recovery(preview)
                     handoff_scopes[row["id"]] = {
                         "workspace_key": checkout_key(workspace), "conversation": conversation,
                         "agent": agent_id, "task_id": task_state["id"],

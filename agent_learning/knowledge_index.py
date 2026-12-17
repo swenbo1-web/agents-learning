@@ -5,8 +5,10 @@ import json
 import hashlib
 import re
 import sqlite3
+import time
 from .query_language import LANGUAGE_VERSION, canonical_text, recall_terms, matched_labels
-from .automatic_relevance import automatic_action_plan, automatic_state_exclusion, generic_action_overlap
+from .automatic_relevance import (BACKGROUND_SUMMARY_AGE, automatic_action_plan, automatic_state_exclusion,
+                                  generic_action_overlap, report_expiry)
 from .semantic_retrieval import SemanticRetrievalMixin
 from .knowledge_topics import focused_settings, topic_body
 from .solution_scope import (active_solution_focus, edition_anchor, named_query, reordered_issue, requested_edition,
@@ -44,7 +46,7 @@ _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
 _MATCH_POLICY_VERSION = 26
-_RANK_POLICY_VERSION = 5
+_RANK_POLICY_VERSION = 6
 _RECHECK_LOOKAHEAD = 8
 _RECALL_POLICY_VERSION = 1
 _TOOL_FIELDS = {"exit_code", "return_code", "returncode", "is_error", "tool_response", "tool_name"}
@@ -592,6 +594,12 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
             if cached:
                 try:
                     references = json.loads(cached["body"])
+                    # A cached top-k may hide a better result after a test report
+                    # becomes historical without any database change.
+                    if _automatic and isinstance(references, dict):
+                        until = references.get("until")
+                        references = (references.get("items") if isinstance(until, (int, float))
+                                      and time.time() < until else None)
                     if (not isinstance(references, list) or len(references) > limit or any(
                             not isinstance(ref, dict) or set(ref) != {"knowledge_id", "revision"}
                             or not isinstance(ref["knowledge_id"], str)
@@ -643,13 +651,19 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
             recall = {"pages": 0, "examined": 0, "scan_limit_reached": False}
             page_state = {}
             from_cache = references is not None
+            age_boundary = time.time() - BACKGROUND_SUMMARY_AGE
             def lexical_order(row):
                 values = analyze(row)
                 exact = all(anchor in values[2] for anchor in plan["exact_anchors"])
                 # Break topical ties before limiting the more expensive evidence
                 # lookups. Historical references still qualify on their own.
-                historical = (_automatic and len(values) > 4
-                              and reference_status(values[4]["body"]) in SCOPED_REFERENCES)
+                historical = False
+                if _automatic and len(values) > 4:
+                    body = values[4]["body"]
+                    # Fresh revisions have no known age risk until evidence is
+                    # loaded. Avoid rescanning the whole lexical pool for scores.
+                    until = report_expiry(body, row["created"]) if row["created"] <= age_boundary else None
+                    historical = reference_status(body, report_until=until) in SCOPED_REFERENCES
                 # When coverage ties, prefer the requested edition before
                 # applying the limit. Keep all variants available for inspection.
                 preferred = preference is not None and requested_edition(values[4]["body"], preference)
@@ -670,6 +684,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
             # 正文及来源都在同一快照读取，禁止通过 read() 跳转到刚发布的新修订。
             items = []
             deferred = []
+            expires = None
             lookahead_end = None
             seen = set()
             # Refill only when rejected records would otherwise crowd out useful
@@ -737,10 +752,13 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                         explanation["auto_eligible"] = False
                     if item is not None and (not _automatic or explanation["auto_eligible"]):
                         item["match"] = explanation
-                        if (relevant and reference_status(item)) or (not relevant and deferred):
+                        until = report_expiry(item, row["created"], evidence=item["evidence"]) if _automatic else None
+                        if (relevant and reference_status(item, report_until=until)) or (not relevant and deferred):
                             deferred.append(item)
                         else:
                             items.append(item)
+                            if until is not None and (expires is None or until < expires):
+                                expires = until
                 if len(items) >= limit:
                     break
                 # Preserve normal fast-path costs. Only search a bounded extra
@@ -761,6 +779,8 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                         rows = sorted((item for item in next_page if item["id"] not in seen), key=lexical_order)
             items.extend(deferred[:limit - len(items)])
             references = [{"knowledge_id": item["knowledge_id"], "revision": item["revision"]} for item in items]
+            if expires is not None and len(references) == limit:
+                references = {"until": expires, "items": references}
             if owns_snapshot:
                 self.db.execute("COMMIT")
         except BaseException:
