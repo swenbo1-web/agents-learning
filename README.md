@@ -823,7 +823,9 @@ python -B scripts/learning.py install "$learningPlugin" --host antigravity --upg
 
 enforce 不返回自动 `allow`，不设置 `permissionOverrides`；仍需要已有 `execution-approve` 入口签发当前任务的精确许可，规则中的工具名和参数字段必须与原生调用一致。Antigravity 的审批等会话操作需在 CLI 子命令前加 `--host antigravity`；`--conversation` 填原生 `conversationId`，CLI 自行添加宿主命名空间。`ask` 会遵循宿主已有审批设置；宿主 Deny 合成、超时、进程被终止和坏 JSON 的实际行为尚未完成真实宿主验收，因此当前不能承诺所有故障都被宿主硬阻断。
 
-编号回退、复用或矛盾输入没有可靠轨迹 ID 时，不猜新执行身份。通过受信终端重置指定原生会话：
+侧栏能打开只说明界面可用。当前聊天没有 Hook 绑定时，先检查项目插件、工作区信任与 Hook 加载。项目近期采集可能来自其他聊天。原生入口兼容本地绝对路径与编码后的本地文件 URI，拒绝远程文件地址。入口失败时，标准错误只给出事件名和固定分类，不包含对话正文或本机路径。
+
+如果步骤编号回退导致轨迹身份不明，插件停止为该会话签发上下文，不再使用旧句柄或旧故障查询。先确认项目 Hook 已恢复，再新开对话，或在旧对话空闲时通过受信终端重置指定原生会话。重置不能修复未加载的插件。使用自定义知识目录时，须在子命令前指定原来的 `--home`。
 
 ```powershell
 python -B scripts/learning.py --workspace "D:\Projects\my-project" antigravity-session-reset --conversation "原生conversationId"

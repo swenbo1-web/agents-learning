@@ -11,6 +11,10 @@ import sys
 MAX_INPUT_BYTES = 2 * 1024 * 1024
 EVENTS = {"PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse", "Stop"}
 MODES = {"observe", "enforce"}
+INPUT_ERRORS = {"antigravity_absolute_workspace_required", "antigravity_installed_workspace_not_mounted",
+                "antigravity_workspace_paths_required", "antigravity_conversation_required",
+                "antigravity_invalid_initialNumSteps", "antigravity_invalid_invocationNum",
+                "antigravity_tool_call_required", "antigravity_invalid_stepIdx"}
 
 
 def _emit(value):
@@ -20,11 +24,11 @@ def _emit(value):
 
 def _failure(event, mode, code):
     # 固定故障分类，不回传异常、JSON、路径或潜在凭据。
-    if event == "Stop":
-        try:
-            sys.stderr.write("Agent Learning [Antigravity Stop]: " + code + "\n")
-        except OSError:
-            pass
+    try:
+        label = event if event in EVENTS else "unknown"
+        sys.stderr.write(f"Agent Learning [Antigravity {label}]: {code}\n")
+    except OSError:
+        pass
     if event == "PreToolUse" and mode != "observe":
         _emit({"decision": "deny", "reason": "Agent Learning [" + code + "]: execution checks could not be confirmed."})
     else:
@@ -87,12 +91,16 @@ def main(arguments=None):
         return 0
     try:
         from agent_learning.antigravity import AntigravityAdapter
-        from agent_learning.runtime import Runtime
-        runtime = Runtime(home=values["--home"], host="antigravity")
+        from agent_learning.runtime import Runtime, ContractError
         try:
-            output = AntigravityAdapter(runtime, values["--workspace"], mode).handle(event, raw)
-        finally:
-            runtime.close()
+            runtime = Runtime(home=values["--home"], host="antigravity")
+            try:
+                output = AntigravityAdapter(runtime, values["--workspace"], mode).handle(event, raw)
+            finally:
+                runtime.close()
+        except ContractError as exc:
+            _failure(event, mode, str(exc) if str(exc) in INPUT_ERRORS else "runtime_unavailable")
+            return 0
         if not isinstance(output, dict):
             _failure(event, mode, "response_invalid")
         else:

@@ -68,6 +68,14 @@
   Object.assign(strings.en, {inputTitle:"Recent public input",inputAvailable:"Public input was recorded.",inputPartial:"Only part of the public input was retained.",inputMissing:"Public input was unavailable.",inputUnknown:"Public input capture is unverified.",inputWindowBound:"The invocation's response window was checked; stage completion remains unverified.",inputWindowUnknown:"The response window remains unverified.",captureWindowLimited:"Recent capture records exceeded this status window; current coverage remains unverified."});
   Object.assign(strings["zh-CN"], {inputTitle:"近期公开输入",inputAvailable:"公开输入已记录。",inputPartial:"仅保留部分公开输入。",inputMissing:"未取得公开输入。",inputUnknown:"公开输入采集尚未核对。",inputWindowBound:"该次调用的回复归属窗口已核对；不表示阶段完成。",inputWindowUnknown:"回复归属窗口尚未核对。",captureWindowLimited:"近期采集记录超出本次检查范围，当前覆盖尚未核对。"});
   let language = navigator.language.toLowerCase().startsWith("zh") ? "zh-CN" : "en";
+  Object.assign(strings.en, {
+    bindingMissing:"No Hook binding recorded for this chat in the current session. After a turn, check the workspace plugin, Hooks and folder trust if this persists.",
+    bindingBlocked:"This chat's step history is ambiguous. Recall is paused. Check workspace Hooks first, then use a new chat or the trusted antigravity-session-reset command. Reset invalidates old approvals."
+  });
+  Object.assign(strings["zh-CN"], {
+    bindingMissing:"当前会话尚无本次连接的 Hook 绑定记录。若对话后仍未绑定，请检查项目插件、Hook 和工作区信任。",
+    bindingBlocked:"当前会话的步骤编号存在冲突，已暂停知识注入。先核对项目 Hook，再新开对话或在受信终端执行 antigravity-session-reset。重置会使旧许可失效。"
+  });
   Object.assign(strings.en, {reconnect:"Reconnect",connectionLost:"The connection request did not finish. Reconnect to check the current project; the previous action will not be replayed.",actionUncertain:"The action result is unconfirmed. Reconnect and check the current state before deciding what to do next. The action is not retried automatically."});
   Object.assign(strings["zh-CN"], {reconnect:"重新连接",connectionLost:"本次连接请求未完成。可重新连接核对当前项目，不会重放刚才的操作。",actionUncertain:"刚才的操作结果尚未确认。请重新连接并核对当前状态，再决定后续操作；不会自动重试。"});
   Object.assign(strings.en, {renewingRead:"Refreshing the local read connection…"});
@@ -134,6 +142,8 @@
     const readiness = summary.administrator_readiness;
     if (readiness?.provider === "antigravity" && readiness.launcher_available === false) lines.push(t("cliMissing"));
     else if (readiness?.provider === "antigravity" && readiness.launcher_available === true) lines.push(t(readiness.capability_checked === true ? readiness.capability_ready === true ? "cliProtocol" : "cliUnsupported" : "cliFound"));
+    if (summary.conversation_status === "trajectory_identity_ambiguous") lines.push(t("bindingBlocked"));
+    else if (summary.conversation_status === "binding_unobserved") lines.push(t("bindingMissing"));
     const capture = summary.host_capture;
     if (capture?.version === 1 && capture.host_scope === summary.host_scope && capture.scope === "project_recent_capture") {
       const key = capture.scan_limited === true ? "captureWindowLimited" : capture.state === "unavailable" ? "captureUnavailable" : capture.state !== "observed" ? "captureUnknown" : capture.reason === "native_error" ? "captureNativeError" : capture.public_delivery === "complete" ? "captureComplete" : ({available:"captureResponse",partial:"captureResponsePartial"})[capture.public_response] || ({partial:"capturePartial",unavailable:"captureMissing"})[capture.public_delivery] || "captureUnknown";

@@ -282,6 +282,51 @@ class AntigravityAdapterTests(unittest.TestCase):
         self.assertEqual(event["outcome"], "unknown")
         self.assertEqual(self.r.db.execute("SELECT COUNT(*) FROM events WHERE type='PostToolUse'").fetchone()[0], 0)
 
+    def test_encoded_local_workspace_matches_only_installed_root(self):
+        folder = self.workspace / "一起看 %20"
+        folder.mkdir()
+        uri = folder.as_uri().replace(":", "%3A").replace("file%3A", "file:")
+        adapter = AntigravityAdapter(self.r, folder)
+        raw = self.event(conversationId="uri-chat", workspacePaths=[uri], invocationNum=0, initialNumSteps=1)
+        self.assertIn("context_handle=", json.dumps(adapter.handle("PreInvocation", raw)))
+        def associated(target):
+            return adapter._tool_workspace({"args": {"AbsolutePath": target}}, [folder])
+        self.assertTrue(associated(uri + "/README.md"))
+        self.assertFalse(associated(self.workspace.as_uri() + "/outside.txt"))
+        self.assertFalse(associated("file://server/share/secret"))
+        self.assertFalse(associated(uri + "/%2e%2e/secret"))
+        for invalid in [self.workspace.as_uri(), "file://server/share", uri + "?x", uri + "#x",
+                        uri + "/%2e%2e", uri + "%00", uri + "%ff", "file:relative"]:
+            with self.subTest(invalid=invalid), self.assertRaises(ContractError):
+                adapter.handle("PreInvocation", dict(raw, workspacePaths=[invalid]))
+
+    def test_ambiguous_resume_cannot_reuse_handle_or_pending_fault(self):
+        from agent_learning.antigravity_health import conversation_status
+        def state():
+            return conversation_status(self.r, self.p, "native-chat")
+        self.assertEqual(state(), "binding_unobserved")
+        self.invocation(0, 100)
+        self.assertEqual(state(), "binding_recorded")
+        handle = self.r.registered_context_handle(self.p, self.c)
+        other = self.r.register_context(self.p, self.r.host_conversation("other"))["context_handle"]
+        self.tool("PostToolUse", 100, error="compiler error")
+        with patch.object(self.r, "_context", side_effect=AssertionError("must not recall")):
+            self.assertEqual(self.invocation(1, 10), {})
+            self.assertEqual(self.invocation(1, 10), {})
+            self.assertEqual(self.invocation(2, 101), {})
+        self.assertEqual(state(), "trajectory_identity_ambiguous")
+        self.assertEqual(conversation_status(self.r, self.p, "other"), "binding_unobserved")
+        with self.assertRaises(ContractError):
+            self.r.access_context(self.p, handle)
+        self.r.access_context(self.p, other)
+        self.assertFalse(self.r.db.execute("SELECT 1 FROM antigravity_receipts WHERE state='pending'").fetchone())
+        reset_session(self.r, self.workspace, "native-chat")
+        self.assertEqual(state(), "binding_unobserved")
+        self.invocation(3, 102)
+        self.assertEqual(state(), "binding_recorded")
+        self.assertNotEqual(handle, self.r.registered_context_handle(self.p, self.c))
+        self.assertEqual(self.r.task(self.p, self.c)["status"], "paused")
+
     def test_trajectory_regression_latches_ambiguity_and_denies(self):
         self.enforce()
         self.approve()
@@ -593,7 +638,9 @@ class AntigravityDispatcherTests(unittest.TestCase):
         self.assertFalse(created)
 
     def test_observe_invalid_json_is_native_empty_response(self):
-        output, created = self.dispatch(b"broken JSON", "PostToolUse", "observe")
+        with contextlib.redirect_stderr(io.StringIO()) as diagnostic:
+            output, created = self.dispatch(b"broken JSON", "PostToolUse", "observe")
+        self.assertEqual(diagnostic.getvalue(), "Agent Learning [Antigravity PostToolUse]: input_invalid\n")
         self.assertEqual(output, {})
         self.assertFalse(created)
 

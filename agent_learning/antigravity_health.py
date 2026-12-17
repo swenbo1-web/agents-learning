@@ -159,6 +159,25 @@ def _input_status(runtime, project, row):
     return view
 
 
+def conversation_status(runtime, project, native):
+    """An advisory for this sidecar only. Never infer access from a UI ID."""
+    from .runtime import ContractError
+    if runtime.host != "antigravity" or not isinstance(native, str) or len(native) > 200 or "\0" in native:
+        return "unknown"
+    try:
+        conversation = runtime.host_conversation(native)
+        row = runtime.db.execute(
+            "SELECT t.ambiguous, a.created FROM antigravity_trajectories t "
+            "LEFT JOIN context_access a ON a.project=t.project AND a.conversation=t.conversation "
+            "AND a.agent='' AND a.host_epoch=? WHERE t.project=? AND t.conversation=?",
+            (runtime.session_epoch(), project, conversation)).fetchone()
+        if row and row["ambiguous"]:
+            return "trajectory_identity_ambiguous"
+        return "binding_recorded" if row and row["created"] is not None else "binding_unobserved"
+    except (ContractError, sqlite3.Error):
+        return "unknown"
+
+
 def capture_status(runtime, project):
     """Observe the latest current conversation without replay or text access.
 

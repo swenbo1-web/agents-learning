@@ -380,6 +380,14 @@ class AntigravityInstallTests(unittest.TestCase):
         write_json(self.home / "config.json", {})
         event = {"conversationId": "原生中文会话", "workspacePaths": [str(self.workspace)],
                  "modelName": "离线测试模型", "invocationNum": 0, "initialNumSteps": 0}
+        invalid = subprocess.run(shlex.split(observe["PreInvocation"][0]["command"]),
+            input=json.dumps(dict(event, workspacePaths=["file://remote/private"])).encode(),
+            cwd=self.root, env=environment, capture_output=True, timeout=15)
+        self.assertEqual(json.loads(invalid.stdout), {})
+        self.assertIn(b"antigravity_absolute_workspace_required", invalid.stderr)
+        self.assertNotIn(b"private", invalid.stderr)
+        # Same URI form as an Antigravity project resource on Windows.
+        event["workspacePaths"] = [self.workspace.as_uri().replace(":/", "%3A/").replace("file%3A", "file:")]
         invoked = subprocess.run(shlex.split(observe["PreInvocation"][0]["command"]),
             input=json.dumps(event, ensure_ascii=False).encode("utf-8"), cwd=self.root,
             env=environment, capture_output=True, timeout=15)
@@ -389,6 +397,7 @@ class AntigravityInstallTests(unittest.TestCase):
         handle_match = re.search(r"context_handle=([^;\s]+)", text)
         self.assertIsNotNone(handle_match, "the exported hook must deliver a usable session identity")
         handle = handle_match.group(1)
+        event["workspacePaths"] = [str(self.workspace)]
         post = subprocess.run(shlex.split(observe["PostInvocation"][0]["command"]),
             input=json.dumps(event, ensure_ascii=False).encode("utf-8"), cwd=self.root,
             env=environment, capture_output=True, timeout=15)

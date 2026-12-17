@@ -149,7 +149,7 @@ class PanelControl:
             self.reason = "project_panel_not_installed"
             return False
 
-    def _read_overview(self, context_handle=None, *, debug=False):
+    def _read_overview(self, context_handle=None, *, debug=False, conversation_id=None):
         """Share one read snapshot within this response, never across requests."""
         from .admin_control import control_summary
         owned = not self.runtime.db.in_transaction
@@ -162,6 +162,9 @@ class PanelControl:
                 raise ContractError("panel_context_expired")
             state = control_summary(self.runtime, self.project)
             summary = self._summary(state)
+            if self.runtime.host == "antigravity" and conversation_id:
+                from .antigravity_health import conversation_status
+                summary["conversation_status"] = conversation_status(self.runtime, self.project, conversation_id)
             return {"summary": summary,
                     **({"diagnostics": self._debug(context_handle, state=state,
                          capture=summary.get("host_capture"))} if debug else {})}
@@ -340,7 +343,7 @@ class PanelControl:
                                   "context_handle": context_handle, "conversation_id": conversation_id,
                                   "ui_session_id": ui_session_id,
                                   "native_conversation": context["conversation_id"] if context else None}
-        return {"visible": True, "summary": self._summary(), "capability": capability,
+        return {"visible": True, **self._read_overview(conversation_id=conversation_id), "capability": capability,
                 **({"scope": "project"} if self.project_ui else {})}
 
     def _verify(self, capability, context_handle, workspace, conversation_id, ui_session_id=None):
@@ -403,7 +406,8 @@ class PanelControl:
         if action not in ACTIONS:
             raise ContractError("unsupported panel action")
         if action in {"status", "debug"}:
-            return {"visible": True, **self._read_overview(context_handle, debug=action == "debug"),
+            return {"visible": True, **self._read_overview(context_handle, debug=action == "debug",
+                                                         conversation_id=conversation_id),
                     **({"scope": "project"} if self.project_ui else {})}
         if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 200:
             raise ContractError("panel request identity is required")
@@ -455,7 +459,7 @@ class PanelControl:
                 "preparation": status.get("preparation"), "changes": status.get("changes"),
                 "archived_cases": counts.get("cases", 0), "reviewed_cases": counts.get("reviewed_cases", 0),
                 "published_knowledge": counts.get("published_candidates", 0), "review_requested": False}
-        result["summary"] = self._summary()
+        result["summary"] = self._read_overview(conversation_id=conversation_id)["summary"]
         self.requests[key]["result"] = result
         return result
 

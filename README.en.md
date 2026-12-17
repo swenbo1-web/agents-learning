@@ -818,7 +818,9 @@ python -B scripts/learning.py --workspace "D:\Projects\my-project" --host antigr
 
 Pass the raw native `conversationId`, not the database's prefixed identity. The CLI adds the Antigravity host namespace. Rule tool names and argument fields must match the actual native call; Codex rule examples are not interchangeable.
 
-When counters regress, repeat or conflict without a reliable trajectory ID, the adapter does not invent a new execution identity. Reset a specific native conversation from a trusted terminal:
+The sidecar can open even if workspace Hooks have not loaded. When a chat has no recorded binding, check the workspace plugin, folder trust and Hook loading. Recent project capture may belong to another chat. Native workspace inputs accept absolute paths and encoded local file URIs. Remote file authorities are rejected. Dispatcher errors on stderr use fixed event and reason codes without conversation text or local paths.
+
+When step counters regress, an ambiguous conversation cannot receive a new handle or reuse a pending error query. Check Hook loading first. Then open a new chat or reset the specific idle conversation from a trusted terminal. A reset cannot load an inactive plugin. For a custom knowledge directory, include the original `--home` before the subcommand.
 
 ```powershell
 python -B scripts/learning.py --workspace "D:\Projects\my-project" antigravity-session-reset --conversation "native-conversation-id"

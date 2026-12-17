@@ -1076,9 +1076,8 @@ class AntigravityTranscriptTests(unittest.TestCase):
                           (self.p, self.c))
         with patch.object(self.r, "_context", return_value="") as context:
             self.invoke(1, lastUserInput="native public request")
-        self.assertEqual(context.call_args.kwargs["query"], "")
-        self.assertIs(context.call_args.kwargs["_query_available"], False)
-        self.assertIsNone(context.call_args.kwargs["_source_event_id"])
+        context.assert_not_called()
+        self.assertIsNone(self.r.registered_context_handle(self.p, self.c))
 
 
 class AntigravityFullTranscriptTests(AntigravityTranscriptTests):

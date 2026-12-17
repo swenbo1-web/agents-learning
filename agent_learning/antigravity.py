@@ -147,6 +147,37 @@ def _path_key(value):
     return os.path.normcase(str(value))
 
 
+def _local_uri(value):
+    """Decode once. Do not resolve remote authorities or UNC aliases."""
+    from urllib.parse import unquote, urlsplit
+    parsed = urlsplit(value)
+    decoded = unquote(parsed.path, errors="strict")
+    if (parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}
+            or parsed.query or parsed.fragment or not decoded.startswith("/")
+            or decoded.startswith("//") or "\\" in decoded or "\0" in decoded
+            or ".." in decoded.split("/")):
+        raise ValueError
+    if os.name == "nt" and decoded[2:3] == ":":
+        decoded = decoded[1:]
+    path = Path(decoded)
+    if not path.is_absolute():
+        raise ValueError
+    return path
+
+
+def _mounted_workspace(value):
+    if not isinstance(value, str) or not value.lower().startswith("file:"):
+        return _absolute(value)
+    try:
+        from .install_update import safe_path
+        path = safe_path(_local_uri(value))
+        if not path.is_dir():
+            raise ValueError
+        return path
+    except (ContractError, OSError, ValueError, RuntimeError):
+        raise ContractError("antigravity_absolute_workspace_required") from None
+
+
 def _within(path, root):
     try:
         path.relative_to(root)
@@ -204,7 +235,7 @@ class AntigravityAdapter:
         paths = raw.get("workspacePaths")
         if not isinstance(paths, list) or not 1 <= len(paths) <= 64:
             raise ContractError("antigravity_workspace_paths_required")
-        mounted = list(dict.fromkeys(_absolute(item) for item in paths))
+        mounted = list(dict.fromkeys(_mounted_workspace(item) for item in paths))
         if _path_key(self.workspace) not in {_path_key(item) for item in mounted}:
             raise ContractError("antigravity_installed_workspace_not_mounted")
         project = self.runtime.project(self.workspace)
@@ -262,9 +293,12 @@ class AntigravityAdapter:
             if not isinstance(value, str) or not value.strip() or "\0" in value:
                 return False
             try:
-                path = Path(value)
-                path = (path if path.is_absolute() else self.workspace / path).resolve()
-            except (ValueError, OSError, RuntimeError):
+                if value.lower().startswith("file:"):
+                    path = _local_uri(value).resolve()
+                else:
+                    path = Path(value)
+                    path = (path if path.is_absolute() else self.workspace / path).resolve()
+            except (ContractError, ValueError, OSError, RuntimeError):
                 return False
             paths.append(path)
         if paths and any(not _within(path, self.workspace) for path in paths):
@@ -1235,6 +1269,10 @@ class AntigravityAdapter:
             epoch = self._epoch()
             # 在缓存查找前处理计数回退，旧 PreInvocation 不能绕过轨迹失效。
             trajectory = self._trajectory(project, conversation, observed)
+            if trajectory["ambiguous"] and event == "PreInvocation":
+                # Also invalidate handles issued by older releases before a
+                # replay or an account boundary can short-circuit this call.
+                r.db.execute("DELETE FROM context_access WHERE project=? AND conversation=?", (project, conversation))
             if event in {"PreInvocation", "PostInvocation", "Stop"}:
                 observed["capture_coverage"]["trajectory_identity"] = (
                     "ambiguous" if trajectory["ambiguous"] else "current")
@@ -1285,6 +1323,8 @@ class AntigravityAdapter:
                     return {"decision": "ask", "reason": "Agent Learning: execution checks passed; retain host approval."}
                 if old["state"] == "complete":
                     if event == "PreInvocation":
+                        if trajectory["ambiguous"]:
+                            return {}
                         receipt_signature, _, _ = self._receipt_signatures(project, conversation, event)
                         if old["task_signature"] != receipt_signature:
                             return {}
@@ -1335,10 +1375,17 @@ class AntigravityAdapter:
         work_refresh = None
         if event == "PreInvocation":
             self._public_input(project, conversation, observed, event_key, phase_guard)
-            source_event_id = None
-            if not trajectory["ambiguous"]:
-                source_event_id = self._capture_prompt(
-                    project, conversation, observed, generation, epoch, phase_guard, mounted)
+            if trajectory["ambiguous"]:
+                # Retain diagnostic coverage, but never bind a new handle or
+                # turn an old pending error into a query on an unknown branch.
+                with r.transaction():
+                    phase_guard()
+                    r.db.execute("UPDATE antigravity_receipts SET state='complete',output='{}' "
+                                 "WHERE project=? AND conversation=? AND event_key=?",
+                                 (project, conversation, event_key))
+                return {}
+            source_event_id = self._capture_prompt(
+                project, conversation, observed, generation, epoch, phase_guard, mounted)
             access = r.register_context(project, conversation, expected_epoch=epoch, _phase_guard=phase_guard)
             fault = r.db.execute("SELECT signature,query FROM antigravity_faults WHERE project=? AND conversation=? AND host_epoch=? AND state='pending' "
                                  "ORDER BY created LIMIT 1", (project, conversation, epoch)).fetchone()
@@ -1350,7 +1397,7 @@ class AntigravityAdapter:
             # but cannot become a new query or inherit an old continuation.
             query = fault["query"] if fault and fault["query"].strip() else (
                 observed.get("lastUserInput", "") if complete_input else "")
-            if complete_input and query.strip() and not fault and len(mounted) == 1 and not trajectory["ambiguous"]:
+            if complete_input and query.strip() and not fault and len(mounted) == 1:
                 from .antigravity_work_context import AntigravityWorkRefresh
                 prompt_scope = observed.get("_history_boundary") or source_event_id or digest(query)
                 work_refresh = AntigravityWorkRefresh(r, project, conversation,

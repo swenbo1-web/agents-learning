@@ -60,7 +60,16 @@ async function reconnect(){const before=requests.length;const queries=sdkQueries
  if(scenario==='initial_context_missing') {currentUris=[];window.sidecar.conversationId=null;}
  if(scenario==='late_initial_sdk_rejection')reader=()=>new Promise((_,reject)=>{rejectInitialRead=reject;});
  runInNewContext(script,context);
- if(scenario==='initial_uninstalled'){
+ if(scenario==='chat_binding'){
+   await flush();
+   reply(requests[0],valid('current-cap',{...snapshot(),conversation_status:'trajectory_identity_ambiguous'}));
+   await flush();assert.match(elements.admin.textContent,/antigravity-session-reset/);
+   await click('refresh');reply(requests.at(-1),valid('current-cap',{...snapshot(),conversation_status:'binding_unobserved'}));
+   await flush();assert.match(elements.admin.textContent,/No Hook binding/);
+   assert.doesNotMatch(elements.admin.textContent,/antigravity-session-reset/);
+   await click('refresh');reply(requests.at(-1),valid('current-cap',{...snapshot(),conversation_status:'binding_recorded'}));
+   await flush();assert.doesNotMatch(elements.admin.textContent,/No Hook binding|antigravity-session-reset/);
+ }else if(scenario==='initial_uninstalled'){
    await flush();assert.equal(requests.length,1);reply(requests[0],{visible:false,reason:'workspace_not_bound'});await flush();assert.equal(elements.panel.hidden,true);assert.equal(elements.reconnect.hidden,false);
  }else if(scenario==='initial_connection_failure'){
    await flush();assert.equal(requests.length,1);requests[0].reject(new Error('initial connection unavailable'));await flush();assert.equal(elements.panel.hidden,true);assert.equal(elements.reconnect.hidden,false);assert.equal(requests.length,1);
@@ -174,6 +183,9 @@ class AntigravityPanelRecoveryTests(unittest.TestCase):
 
     def test_debug_failure_can_reconnect_without_replaying(self):
         self.scenario("debug_failure_reconnect")
+
+    def test_conversation_warning_follows_current_binding_after_refresh(self):
+        self.scenario("chat_binding")
 
     def test_invisible_action_can_reconnect_without_replaying(self):
         self.scenario("invisible_action_reconnect")
