@@ -122,7 +122,7 @@ WORKER_TOOLS = [
         "context_handle": CONTEXT_HANDLE,
         "limit": parameter({"type": "integer", "minimum": 1, "maximum": 10}, "Maximum index items, subject to budget.", default=5),
         "max_chars": parameter({"type": "integer", "minimum": 512, "maximum": 20000}, "Response JSON character budget, not tokens.", default=3000)})),
-    ("work_memory_read", "Inspect the recorded summary or evidence of a work-history entry identified by memory_id. Requires a verified context. Returns revision, section, pagination and source/file checks. A completed read can return already_read. Continue with the same section and revision using next_offset. Start at offset 0 after a revision change. Records exposure and read progress. file_check.complete=false means unknown file state. Verify current files separately if needed.", schema({
+    ("work_memory_read", "Read missing summary text or evidence by memory_id in a verified context. Reuse a displayed summary if read_required=false. Returns revision, section, pagination and source/file checks. Completed reads can return already_read. Continue with next_offset, same section and revision. Restart at offset 0 on revision change. Records exposure and read progress. If file_check.complete=false, file state is unknown. Verify current files as needed.", schema({
         "memory_id": parameter(NONEMPTY, "memory_id from work search/injection, not a knowledge_id or event ID."),
         "context_handle": CONTEXT_HANDLE,
         "expected_revision": parameter({"type": "integer", "minimum": 1}, "Copy this memory's returned revision; required when offset>0."),

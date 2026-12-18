@@ -31,6 +31,10 @@ class AntigravityWorkRefresh:
     def shorten(self, scope, item, card):
         from .runtime import digest, encode
 
+        # A complete short user instruction is already compact. A title-only
+        # refresh could cut off a condition and invite another summary read.
+        if item.get("_complete_request_label") and card.get("read_required") is False:
+            return card
         # Live recovery bypasses this lane. A verified user step can omit an
         # exact old failure that already had a completed delivery in that step.
         observed_failure = observed_tool_failure(item) and bool(card.get("summary"))

@@ -45,7 +45,7 @@ _MAX_QUERY_CHARS = 65536
 _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
-_MATCH_POLICY_VERSION = 26
+_MATCH_POLICY_VERSION = 27
 _RANK_POLICY_VERSION = 6
 _RECHECK_LOOKAHEAD = 8
 _RECALL_POLICY_VERSION = 1
@@ -192,10 +192,11 @@ def normalized_query_plan(query):
     automatic_safe = (diagnostics["identity_scan_complete"] and not diagnostics["identity_limit_exceeded"]
                       and (bool(anchors) or not diagnostics["input_truncated"]))
     diagnostics["automatic_safe"] = automatic_safe
+    named = _named_query(scanned, anchors)
     return {"terms": selected, "meaningful": meaningful,
-            "named_query": _named_query(scanned, anchors),
+            "named_query": named,
             "focused_settings": focused_settings(query, _GENERIC_TOOL_NAMES),
-            "automatic_intent": automatic_action_plan(scanned),
+            "automatic_intent": automatic_action_plan(scanned, specific=bool(named["specific"])),
             "recall_terms": recall_terms(selected, terms), "language_version": LANGUAGE_VERSION,
             "exact_anchors": anchors, "automatic_safe": automatic_safe,
             "query_diagnostics": diagnostics,

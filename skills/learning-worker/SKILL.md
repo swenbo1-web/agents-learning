@@ -16,7 +16,7 @@ description: "在已接入 Agent Learning 的项目中登记实质任务、按�
 ## 按需查阅
 
 - 优先用当前已有的相关材料。按适用条件、修订和来源健康判断，`reported` 表示来源陈述。当前任务确实需要更多信息时，用 `knowledge_search` 找正式知识或 `work_memory_search` 找工作历史。
-- 索引不足以判断时才打开正文。`read_required` 提示索引的范围。用 `knowledge_read` 或 `work_memory_read` 展开，续页沿用 `section`、`expected_revision` 和 `next_offset`。同一已读版本可复用，遇到来源变化、冲突或文件未完整核验时，先核对与当前决定有关的资料。
+- 完整展示的用户摘要（`read_required=false`）可直接复用。索引不足以判断时才用 `knowledge_read` 或 `work_memory_read` 展开，续页沿用 `section`、`expected_revision` 和 `next_offset`。同一已读版本可复用，遇到来源变化、冲突或文件未完整核验时，先核对与当前决定有关的资料。
 - 已启用的待定候选只提供线索。按卡片的 `candidate_id` 和 `reference_version` 用 `candidate_reference_read` 展开，版本变化后读取最新状态，发布后按返回映射查正式知识。
 
 ## 关键结果

@@ -409,7 +409,7 @@ const WORKER_TOOL_SPECS = [
   },
   {
     "name": "work_memory_read",
-    "description": "Inspect the recorded summary or evidence of a work-history entry identified by memory_id. Requires a verified context. Returns revision, section, pagination and source/file checks. A completed read can return already_read. Continue with the same section and revision using next_offset. Start at offset 0 after a revision change. Records exposure and read progress. file_check.complete=false means unknown file state. Verify current files separately if needed.",
+    "description": "Read missing summary text or evidence by memory_id in a verified context. Reuse a displayed summary if read_required=false. Returns revision, section, pagination and source/file checks. Completed reads can return already_read. Continue with next_offset, same section and revision. Restart at offset 0 on revision change. Records exposure and read progress. If file_check.complete=false, file state is unknown. Verify current files as needed.",
     "parameters": {
       "type": "object",
       "properties": {

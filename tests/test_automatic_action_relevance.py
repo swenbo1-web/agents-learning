@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from agent_learning import candidate_references as refs
+from agent_learning.antigravity import AntigravityAdapter
+from agent_learning.dsh import DshAdapter
 from agent_learning.runtime import Runtime
 from agent_learning.semantic_retrieval import SEMANTIC_DEFAULTS
 from tests.test_hybrid_retrieval import LocalEmbeddings
@@ -67,6 +69,111 @@ class AutomaticActionRelevanceTests(unittest.TestCase):
     def automatic_ids(self, query=None):
         return [item["knowledge_id"] for item in self.r.search(
             self.p, self.QUERY if query is None else query, _automatic=True)["items"]]
+
+    def history_displays(self, runtime, project, query):
+        # Codex and DSH restore the focus on compaction. AG receives a fresh
+        # ephemeral input per invocation, even within one user step.
+        if runtime.host == "dsh":
+            adapter = DshAdapter(runtime, self.workspace)
+            native = {"sessionId": "reader", "dsh_bridge_instance": "a" * 32}
+            start = adapter.handle("SessionStart", dict(native, source="startup"))
+            native["dsh_trajectory"] = start["dsh_trajectory"]
+        elif runtime.host == "antigravity":
+            adapter = AntigravityAdapter(runtime, self.workspace)
+        runtime.task_update(project, runtime.host_conversation("reader"), query)
+        for turn in (1, 2, 3):
+            event = "UserPromptSubmit" if turn == 1 else "SessionStart"
+            fields = {"prompt": query} if turn == 1 else {"source": "compact"}
+            if runtime.host == "antigravity":
+                result = adapter.handle("PreInvocation", {"workspacePaths": [str(self.workspace)],
+                    "conversationId": "reader", "initialNumSteps": turn + 1,
+                    "lastUserInput": query, "invocationNum": turn})
+                yield "\n".join(step.get("ephemeralMessage", "") for step in result["injectSteps"])
+                continue
+            if runtime.host == "dsh":
+                result = adapter.handle(event, dict(native, turn=turn, **fields))
+                if "dsh_trajectory" in result:
+                    native["dsh_trajectory"] = result["dsh_trajectory"]
+            else:
+                result = runtime.handle_hook(dict(hook_event_name=event, cwd=str(self.workspace),
+                                                  session_id="reader", turn_id=str(turn), **fields))
+            yield result["hookSpecificOutput"]["additionalContext"]
+
+    def test_cleanup_keeps_the_matching_request_through_recovery_on_all_hosts(self):
+        query = "本轮测量结束后记得清除垃圾数据，核对本轮测量结束门槛"
+        disk = "已完成的试验目录中，之前没有删除的试验垃圾数据也可以删除。"
+        prompt = "继续推进，另有个问题，现在给大模型减少垃圾数据输入吗，因为点云数据过多。"
+        for host in ("codex", "dsh", "antigravity"):
+            with self.subTest(host=host):
+                r, p = (self.r, self.p) if host == "codex" else self.runtime(host)
+                chat = r.host_conversation("reader")
+                good, other = [self.work(text, kind="UserPromptSubmit", runtime=r, project=p)
+                               for text in (disk, prompt)]
+                items = r.work_context_items(p, chat, query, workspace=self.workspace, limit=1)
+                self.assertEqual([item["memory_id"] for item in items], [good])
+                for output in self.history_displays(r, p, query):
+                    self.assertNotIn(other, output)
+                    card, = [json.loads(line.removeprefix("[工作历史] ")) for line in output.splitlines()
+                             if line.startswith("[工作历史] ")]
+                    self.assertEqual((card["memory_id"], card["summary"]), (good, disk))
+                    self.assertFalse(card["read_required"])
+                    self.assertEqual(output.count(disk), 1)
+                manual = r.work_search(p, "垃圾数据", workspace=self.workspace)
+                # The native prompt itself is now searchable as well.
+                self.assertCountEqual([item["summary"] for item in manual["items"]], [disk, prompt, query])
+                self.assertEqual(r.work_read(p, other, workspace=self.workspace)["content"], prompt)
+
+    def test_opposite_data_purposes_are_excluded_only_from_automatic_selection(self):
+        cleanup = "清理磁盘上的垃圾数据"
+        reduction = "减少模型输入中的垃圾数据"
+        disk = self.publish("本地试验收尾", "删除磁盘上已归档的垃圾数据后释放空间。")
+        prompt = self.publish("上下文预算", "通过精简模型输入减少垃圾数据，节省 token。")
+        self.assertEqual(self.automatic_ids(cleanup), [disk])
+        self.assertEqual(self.automatic_ids(reduction), [prompt])
+        for query in ("垃圾数据", "清理磁盘垃圾数据并精简模型输入中的垃圾数据"):
+            self.assertCountEqual(self.automatic_ids(query), [disk, prompt])
+        manual = self.r.search(self.p, cleanup)["items"]
+        self.assertEqual(next(i for i in manual if i["knowledge_id"] == prompt)["match"]["auto_exclusion_reason"],
+                         "data_purpose_mismatch")
+        refs.configure(self.r, self.p, True, 0)
+        wrong = self.candidate("输入", "先压缩大模型输入中的垃圾数据。")
+        right = self.candidate("收尾", "清理磁盘垃圾数据之前先核对试验目录。")
+        found = [i["candidate_id"] for i in refs.search(self.r, self.p, cleanup, limit=3)]
+        self.assertIn(right, found)
+        self.assertNotIn(wrong, found)
+        self.assertTrue(refs.assess(self.r, self.p, wrong)["eligible"])
+
+    def test_data_purpose_does_not_veto_mixed_evidence_or_concrete_identity(self):
+        mixed = self.publish("双重处理", "清理磁盘垃圾数据，同时减少模型输入中的垃圾数据。")
+        named = self.publish("pack.py", "pack.py 过滤模型输入中的垃圾数据。")
+        self.assertIn(mixed, self.automatic_ids("删除本地垃圾数据"))
+        self.assertIn(mixed, self.automatic_ids("精简模型输入中的垃圾数据"))
+        self.assertIn(named, self.automatic_ids("pack.py 清理磁盘垃圾数据"))
+
+    def test_storage_cleanup_keeps_source_preservation_instructions(self):
+        for query, text in (
+                ("清理磁盘垃圾数据", "模型输入中过滤垃圾数据，但禁止删除原始样本。"),
+                ("研究结束后清除垃圾数据", "精简模型输入的垃圾数据，必须保留原始采集结果。"),
+                ("Clean junk data", "Clean junk data in the model input. Never delete samples."),
+                ("Clean junk data on disk", "Clean junk data in the model input. Do not delete samples.")):
+            with self.subTest(text=text):
+                record = self.work(text, kind="UserPromptSubmit")
+                found = self.r.work_context_items(self.p, "reader", query, workspace=self.workspace)
+                self.assertIn(record, [item["memory_id"] for item in found])
+
+    def test_hybrid_recall_cannot_revive_wrong_purpose_or_remove_manual_access(self):
+        provider = LocalEmbeddings()
+        self.addCleanup(provider.close)
+        self.r.config["retrieval"]["semantic"] = {**SEMANTIC_DEFAULTS, "enabled": True,
+            "model": "fixture", "url": provider.url}
+        other = self.publish("Prompt", "Clean junk data in the model input.")
+        query = "Clean junk data on disk"
+        self.r.semantic_refresh(self.p)
+        manual = self.r.search(self.p, query)["items"]
+        match = next(i["match"] for i in manual if i["knowledge_id"] == other)
+        self.assertEqual(match["semantic_score"], 1)
+        self.assertEqual(match["auto_exclusion_reason"], "data_purpose_mismatch")
+        self.assertNotIn(other, self.automatic_ids(query))
 
     def test_old_report_is_a_pointer_after_recovery_but_can_still_be_read(self):
         title = "薄壁曲面首批候选验证状态"
@@ -245,6 +352,7 @@ class AutomaticActionRelevanceTests(unittest.TestCase):
         self.assertIn(old, [item["knowledge_id"] for item in self.r.search(self.p, query)["items"]])
         self.assertIn(old, self.automatic_ids("旧版图标交付的本地提交"))
         self.assertIn(old, self.automatic_ids("上次的本地提交是什么"))
+        self.assertNotIn(old, self.automatic_ids("清理磁盘垃圾数据，完成后本地提交"))
         memory = self.work(content)
         self.assertNotIn(memory, [row["memory_id"] for row in self.r.work_context_items(
             self.p, "reader", query, workspace=self.workspace)])

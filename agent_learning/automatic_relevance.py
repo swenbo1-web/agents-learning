@@ -158,6 +158,39 @@ def has_constraint(text):
     return bool(_CONSTRAINT.search(text))
 
 
+# A shared four-character object can qualify by itself in a long Chinese
+# request. Only disambiguate it when both sides identify an exclusive use.
+_WASTE_DATA = re.compile(r"(?:垃圾|冗余|无用|多余|无关)数据|\b(?:junk|unnecessary|redundant|irrelevant) data\b", re.I)
+_MODEL_INPUT = re.compile(
+    r"(?:模型|上下文|提示词|LLM)[^，。！？；\n]{0,24}(?:输入|注入|token)|"
+    r"(?:精简|减少|压缩)(?:上下文|提示词)|"
+    r"(?:输入|传给|发给|喂给|送入|注入)(?:到|给)?(?:大?模型|上下文|提示词)|"
+    r"\b(?:(?:model|llm|prompt) inputs?|input tokens?|context window)\b", re.I)
+_STORAGE = re.compile(
+    r"磁盘|硬盘|本地(?!大?模型)|工作区|目录|文件|缓存|存储空间|(?:试验|实验)垃圾数据|"
+    r"(?:试验|实验|研究|测量|任务)(?:已)?(?:结束|完成|收尾)|"
+    r"\b(?:disk|drive|local|folders?|files?|directories|directory|cache|storage)\b", re.I)
+_DISPOSE = re.compile(r"清[除理空]|删[除掉]|移除|释放|回收|\b(?:delete|remove|purge|clean(?:up| up)?)\b", re.I)
+_PRESERVE_DATA = re.compile(
+    r"(?:禁止|不要|不能|不得|切勿|请勿)(?:删除|移除|清[理空除])|保留(?:全部|所有)?(?:原始|原件|来源)|"
+    r"\b(?:(?:never|do not|don't|must not) (?:delete|remove|purge)|(?:keep|preserve) (?:the )?(?:originals?|raw|source))\b",
+    re.I)
+
+
+def data_preservation_order(text, *, leading=False):
+    return bool(_PRESERVE_DATA.match(text) if leading else _PRESERVE_DATA.search(text))
+
+
+def _data_purpose(text):
+    if not _WASTE_DATA.search(text):
+        return None
+    model = bool(_MODEL_INPUT.search(text))
+    storage = bool(_STORAGE.search(text) and _DISPOSE.search(text))
+    if model == storage:
+        return None
+    return "model_input" if model else "storage"
+
+
 _TEST_SUBJECT = re.compile(r"测试|回归|用例|验收|检查|验证|\b(?:tests?|checks?|regression|validation|pytest)\b", re.I)
 _TEST_OUTCOME = re.compile(
     r"(?<!\d)\d{1,9}(?:\s{0,4}/\s{0,4}\d{1,9})?(?:\s{0,4}[项个条])?(?:\s{0,4}(?:测试|用例|检查|回归))?"
@@ -282,7 +315,7 @@ def _business_focus(query):
     return inspection["verb"] + separator + inspection["subject"]
 
 
-def automatic_action_plan(query):
+def automatic_action_plan(query, *, specific=False):
     """Use the original bounded prompt, before scoring removes request words.
 
     Remove whole phrases before tokenization: Chinese bridge bigrams such as
@@ -293,6 +326,9 @@ def automatic_action_plan(query):
     remainder = _ZH_GENERIC.sub(" ", _EN_GENERIC.sub(" ", text))
     remainder = re.sub(r"[\s。.!！?？,，;；:：、`'\"()（）]+", "", remainder)
     intent = {"action_only": bool(_ACTION.search(text)) and not remainder}
+    purpose = None if specific else _data_purpose(text)
+    if purpose:
+        intent["data_purpose"] = purpose
     if coordination_only(text):
         intent["coordination_only"] = True
     elif intent["action_only"]:
@@ -314,11 +350,20 @@ def generic_action_overlap(query, phrase, matches):
 def automatic_state_exclusion(body, intent, *, action_overlap=False):
     if intent.get("coordination_only"):
         return "coordination_only"
-    if not (intent.get("action_only") or action_overlap):
+    action = intent.get("action_only") or action_overlap
+    if not (action or intent.get("data_purpose")):
         return None
     title = body.get("title", "") if isinstance(body.get("title", ""), str) else ""
     content = body.get("content", "") if isinstance(body.get("content", ""), str) else ""
     text = title + "\n" + content
+    if intent.get("data_purpose"):
+        # A generic 'local project' applicability label does not make a
+        # prompt filter a file deletion. Preserve explicit retention rules.
+        purpose = _data_purpose(text)
+        if purpose and purpose != intent["data_purpose"] and not data_preservation_order(text):
+            return "data_purpose_mismatch"
+    if not action:
+        return None
     inspection = _INSPECTION_EVIDENCE.get(intent.get("inspection_subject"))
     if inspection and not inspection.search(text):
         return "generic_inspection_without_subject_evidence"

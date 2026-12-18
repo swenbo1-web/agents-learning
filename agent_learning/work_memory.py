@@ -9,7 +9,7 @@ import sqlite3
 import time
 from typing import NamedTuple
 
-from .automatic_relevance import BACKGROUND_SUMMARY_AGE, has_constraint as _constraint_request
+from .automatic_relevance import BACKGROUND_SUMMARY_AGE, data_preservation_order, has_constraint
 from .context_handle_redaction import context_handle_value_spans
 from .review_evidence import available_event_sql
 from .work_files import checkout_key, checkout_root, file_links_from_payload, normalize_file_target, current_file_version
@@ -408,6 +408,10 @@ def _write_receipt_query(plan):
                           r"(?:成功|success(?:ful(?:ly)?)?).{0,24}(?:输出|回包|output|result)", text))
 
 
+def _constraint_request(text):
+    return has_constraint(text) or data_preservation_order(text)
+
+
 def _work_priority(body):
     kind = body.get("type")
     if kind == "user_correction" or kind == "user_request" and _constraint_request(body.get("summary", "")):
@@ -504,8 +508,8 @@ def _request_excludes_anchor(text, anchors):
 def _request_question(text):
     return bool("?" in text or "？" in text
         or re.search(r"是否|能否|怎样|怎么|如何|为什么|是不是|有没有|可不可以|能不能|吗[。！!]?\Z", text)
-        or re.match(r"\W*(?:what|why|how|where|when|who|can|could|would|should|must|is|are|do|does|did)\b",
-                    text, re.I))
+        or (re.match(r"\W*(?:what|why|how|where|when|who|can|could|would|should|must|is|are|do|does|did)\b",
+                     text, re.I) and not data_preservation_order(text, leading=True)))
 
 
 def _request_numeric_tolerance(text):
@@ -597,6 +601,36 @@ def _work_conclusion_upgrade_eligible(item, query, max_chars):
             and all(file.get("version_changed") is False
                     and file.get("version", {}).get("status") == "stat_observed"
                     and file.get("current_version", {}).get("status") == "stat_observed" for file in files))
+
+
+def _complete_request_label(body, item):
+    """Only an intact, single user projection can replace its generated duplicate title."""
+    kind = body.get("type")
+    if kind not in {"user_request", "user_correction"}:
+        return None
+    text = body.get("summary")
+    coverage = body.get("coverage")
+    if (not isinstance(text, str) or not text.strip() or len(text) > 80 or text != item.get("summary")
+            or not isinstance(coverage, dict) or coverage.get("truncated") is not False
+            or coverage.get("full_original_available") is not True or coverage.get("segments", 1) != 1
+            or item.get("completion") != "complete" or item.get("state") != "reported"
+            or item.get("validation_level") != "reported" or not item.get("automatic_eligible", True)
+            or item.get("files_count") != 0 or item.get("reference_status") or item.get("reference_role")
+            or item.get("source_changed") or item.get("file_state_changed") or item.get("_pending_source_risk")):
+        return None
+    # Older projections may only carry the restriction in native field metadata.
+    host = coverage.get("host", {})
+    if not isinstance(host, dict):
+        return None
+    for key in ("lastUserInput", "prompt"):
+        field = host.get(key, {})
+        if (not isinstance(field, dict) or field.get("truncated") or field.get("available") is False
+                or field.get("full_original_available") is False):
+            return None
+    label = "用户更正" if kind == "user_correction" else "用户要求"
+    if item.get("title") == label + "：" + text.strip().splitlines()[0]:
+        return label + "（完整摘要）"
+    return None
 
 
 def _work_conclusion_preview(text, query, max_chars):
@@ -1497,6 +1531,10 @@ class WorkMemoryMixin:
             from .solution_scope import scope_conflict, work_declaration
             if not plan["automatic_safe"]:
                 return []
+            intent = plan["automatic_intent"]
+            # Explicit history lookups ask for the old wording itself.
+            if history_topic is not None and "data_purpose" in intent:
+                intent = {key: value for key, value in intent.items() if key != "data_purpose"}
             weights = {word: 2 if re.fullmatch(r"[\u3400-\u9fff]+", word) and len(word) > 1 else 1
                        for word in plan["terms"]}
             denominator = sum(weights.values())
@@ -1525,12 +1563,12 @@ class WorkMemoryMixin:
                     continue
                 # A user's correction may quote the very status it rejects.
                 # Preserve that role without bypassing the original match gate.
-                intent = {} if body.get("type") == "user_correction" else plan["automatic_intent"]
+                row_intent = {} if body.get("type") == "user_correction" else intent
                 comparable = _json({"title": body["title"], "content": body["summary"], "knowledge_kind": "",
                                     "validation_level": body.get("validation_level")})
                 if not denominator or not _match_info(comparable, weights, denominator,
                                                        plan["meaningful"], _anchors=plan["exact_anchors"],
-                                                       _intent=intent, _focus=plan["focused_settings"])["auto_eligible"]:
+                                                       _intent=row_intent, _focus=plan["focused_settings"])["auto_eligible"]:
                     continue
                 # Prefer recorded results over a previous short question about
                 # the same subject. Keep explicit user constraints/corrections;
@@ -2453,6 +2491,9 @@ class WorkMemoryMixin:
                         # Internal proposal only. The renderer must still fit
                         # the whole encoded card in its remaining shared pool.
                         current["_conclusion_preview"] = expanded
+                label = _complete_request_label(body, current)
+                if label:
+                    current["_complete_request_label"] = label
                 if (_notice_gate is not None and body.get("type") == "public_summary" and not row["agent"]
                         and not body.get("assignment_id") and row["task_id"] and row["conversation"]):
                     # Private renderer metadata. Never expose a conversation ID in a card.

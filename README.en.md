@@ -1078,7 +1078,11 @@ The first `status` registers the project and creates a separate database with an
 | `work_memory_read` | Paginated `summary` or `evidence` | MCP needs a verified `context_handle`; continuation keeps `expected_revision`, section and offset |
 | Automatic context | Small relevant work or explicit file-target indices | Shares the knowledge budget; exposure does not establish reading, adoption or permission |
 
-Complete invalidation notices, task boundaries and relevant published knowledge have priority. The default total remains **2400 characters**. Work indices use **at most 600 remaining characters and three items** within that total. `read_required` points to details when needed. Codex deduplicates against task, subagent assignment, context epoch and source state, and restores after compaction. Antigravity renders its ephemeral indices again in later invocations.
+Complete invalidation notices, task boundaries and relevant published knowledge have priority. The default total remains **2400 characters**. Work indices use **at most 600 remaining characters and three items** within that total. Codex deduplicates against task, subagent assignment, context epoch and source state, and restores after compaction. Antigravity renders its ephemeral indices again in later invocations.
+
+Automatic retrieval distinguishes disk cleanup from reducing unnecessary data in model inputs. It excludes a match on this basis only when the two purposes clearly conflict. Ambiguous or mixed requests, instructions to preserve originals and specific file identifiers retain the usual matching and source checks. Manual search remains available.
+
+For an intact user request or correction recorded in one segment of up to 80 characters with no linked files, a work card can show the entire summary once with `read_required=false`. Reuse the displayed summary after compaction. A title-only card or a source warning retains the prompt to check details. Display grants no authority and does not count as an explicit read. Use `work_memory_read` when you need the evidence.
 
 Within one active parent task, an unchanged question, project environment and knowledge version let the next turn reuse references from the previous published knowledge search. Each display still checks sources, revisions and revocations. Partial scans are reusable only within the current write version. Compaction triggers a fresh search. Tool failures and delegated tasks retain their own version checks.
 

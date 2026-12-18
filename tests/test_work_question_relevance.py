@@ -1,8 +1,10 @@
 """Automatic history favors useful records without deleting original questions."""
+import json
 from pathlib import Path
 import tempfile
 import unittest
 
+from agent_learning.mcp import Server
 from agent_learning.runtime import Runtime
 
 
@@ -19,8 +21,8 @@ class WorkQuestionRelevanceTests(unittest.TestCase):
         self.addCleanup(self.r.close)
         self.p = self.r.project(self.workspace)
 
-    def record(self, text, kind="UserPromptSubmit", conversation="past", *, file=False):
-        payload = {"prompt" if kind == "UserPromptSubmit" else "last_assistant_message": text}
+    def record(self, text, kind="UserPromptSubmit", conversation="past", *, file=False, **fields):
+        payload = {"prompt" if kind == "UserPromptSubmit" else "last_assistant_message": text, **fields}
         if file:
             payload.update(tool_name="read_file", tool_input={"path": "memory.py"})
         with self.r.transaction():
@@ -34,6 +36,86 @@ class WorkQuestionRelevanceTests(unittest.TestCase):
 
     def manual_ids(self, query=""):
         return [item["memory_id"] for item in self.r.work_search(self.p, query, max_chars=10000)["items"]]
+
+    def cards(self, query, **kwargs):
+        output = self.r._context(self.p, "reader", query=query, workspace=self.workspace, **kwargs)
+        return [json.loads(line.removeprefix("[工作历史] ")) for line in output.splitlines()
+                if line.startswith("[工作历史] ")]
+
+    def test_short_user_text_is_present_once_after_recovery_and_remains_readable(self):
+        text = "orbitguard 清理后必须保留原始测量和校验文件。"
+        ident = self.record(text)
+        self.r.task_update(self.p, "reader", "orbitguard")
+        handle = self.r.register_context(self.p, "reader")["context_handle"]
+        for compact in (False, True, True):
+            card, = self.cards("orbitguard", compact=compact, context_handle=handle)
+            self.assertEqual(card["memory_id"], ident)
+            self.assertEqual(card["summary"], text)
+            self.assertNotIn("保留原始测量", card["title"])
+            self.assertFalse(card["read_required"])
+            self.assertEqual((card["state"], card["validation_level"]), ("reported", "reported"))
+            self.assertEqual(self.cards("orbitguard", context_handle=handle), [])
+        # An automatic display must not consume the first explicit read.
+        server = Server(self.r, self.p, context_handle=handle, workspace=self.workspace)
+        self.addCleanup(server.close)
+        first = server.call("work_memory_read", {"memory_id": ident})
+        self.assertNotIn("already_read", first)
+        self.assertEqual(first["content"], text)
+        self.assertFalse(first["execution_authority"])
+        self.assertTrue(server.call("work_memory_read", {"memory_id": ident})["already_read"])
+        self.assertEqual(server.call("work_memory_read", {"memory_id": ident, "reread": True})["content"], text)
+
+    def test_short_correction_and_incomplete_projections_are_distinguished(self):
+        correction = "更正，orbitguard 不能删除原始记录。"
+        self.record(correction)
+        card, = self.cards("orbitguard")
+        self.assertIn("更正", card["title"])
+        self.assertEqual(card["summary"], correction)
+        self.assertFalse(card["read_required"])
+        for name, extra, fields in (
+                ("orbitlong", "数据" * 60, {}),
+                ("orbitcut", "", {"prompt_truncated": True}),
+                ("orbithost", "", {"capture_coverage": {"lastUserInput": {"full_original_available": False}}}),
+                ("orbitpartial", "", {"completion": "partial"}),
+                ("orbitfile", "", {"file": True})):
+            with self.subTest(name=name):
+                ident = self.record(name + " 必须保留原始记录。" + extra, **fields)
+                found = next(c for c in self.cards(name, compact=True) if c["memory_id"] == ident)
+                self.assertTrue(found["read_required"])
+
+    def test_whole_summary_boundary_and_source_change(self):
+        prefix = "orbitguard 必须保留"
+        whole = prefix.ljust(80, "甲")
+        ident = self.record(whole)
+        card, = self.cards("orbitguard")
+        self.assertEqual(card["summary"], whole)
+        self.assertFalse(card["read_required"])
+        event = self.r.db.execute("SELECT event_id FROM work_memories WHERE id=?", (ident,)).fetchone()[0]
+        self.r.db.execute("UPDATE events SET payload=? WHERE id=?", (json.dumps({"prompt": "updated"}), event))
+        changed, = self.cards("orbitguard", compact=True)
+        self.assertTrue(changed["read_required"])
+        self.assertTrue(changed["source_changed"])
+        self.assertNotIn("summary", changed)
+        longer = self.record("orbitlonger 必须保留".ljust(81, "乙"))
+        clipped = next(c for c in self.cards("orbitlonger", compact=True) if c["memory_id"] == longer)
+        self.assertTrue(clipped["read_required"])
+
+    def test_budget_fallback_keeps_a_useful_title_and_restores_read_required(self):
+        text = "orbitguard 必须保留原始记录。" + "详细约束" * 12 + "禁止删除标定样本"
+        self.record(text)
+        self.r.config["work_memory"]["max_context_chars"] = 290
+        card, = self.cards("orbitguard")
+        self.assertNotIn("summary", card)
+        self.assertIn("orbitguard", card["title"])
+        self.assertIn("禁止删除标定样本", card["title"])
+        self.assertTrue(card["read_required"])
+
+    def test_cleanup_does_not_hide_corrections_or_explicit_history(self):
+        old = self.record("模型输入中的垃圾数据已精简。")
+        fixed = self.record("更正，模型输入中的垃圾数据仍然存在。")
+        query = "清理磁盘上的垃圾数据"
+        self.assertIn(fixed, self.ids(query))
+        self.assertIn(old, self.ids("查看之前清理磁盘垃圾数据的用户原话"))
 
     def test_unanswered_old_questions_are_not_automatic_fallback(self):
         for text, query in (("知识模型注入是不是需要更多预算？", "知识模型注入"),
@@ -74,7 +156,8 @@ class WorkQuestionRelevanceTests(unittest.TestCase):
                 self.assertFalse(item["execution_authority"])
 
     def test_question_about_requirement_is_not_itself_a_requirement(self):
-        for text in ("orbitguard 是否必须调用模型？", "Must orbitguard use a paid model?", "Can orbitguard preserve old data?"):
+        for text in ("orbitguard 是否必须调用模型？", "Must orbitguard use a paid model?", "Can orbitguard preserve old data?",
+                     "Do not delete orbitguard samples?", "Should we preserve original orbitguard samples?"):
             with self.subTest(text=text):
                 ident = self.record(text)
                 self.assertNotIn(ident, self.ids("orbitguard"))

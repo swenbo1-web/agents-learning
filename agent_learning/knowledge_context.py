@@ -1090,6 +1090,11 @@ class KnowledgeContextMixin:
                                              for file in files[:2] if isinstance(file, dict)]
                         if changed_work:
                             card = notices.concise_write_notice(work_item, card)
+                        # The whole recorded user summary fits. This is a display
+                        # hint, never a work_memory_read receipt or authorization.
+                        request_label = work_item.get("_complete_request_label")
+                        if request_label and card.get("summary") == work_item["summary"]:
+                            card.update(title=request_label, read_required=False)
                         shortened_conclusion = False
                         if _work_refresh is not None and (not fault or work_item.get("state") != "failed"):
                             shortened = _work_refresh.shorten(dedup.scope, work_item, card)
@@ -1148,7 +1153,14 @@ class KnowledgeContextMixin:
                             card.pop("files", None)
                             if not expanded:
                                 card.pop("summary", None)
-                                card["title"] = clip(card["title"], 40)
+                                if request_label:
+                                    # Preserve the topic and trailing qualifier from
+                                    # the original title, without clipping twice.
+                                    title = work_item["title"]
+                                    card.update(title=title if len(title) <= 40 else title[:23] + "…" + title[-16:],
+                                                read_required=True)
+                                else:
+                                    card["title"] = clip(card["title"], 40)
                             note = "[工作历史] " + encode(card)
                             cost = len(note) + 1 + prefix_cost
                             if expanded and dedup.repeated(dedup.prepare("work", work_item, card)):
