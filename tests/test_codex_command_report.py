@@ -16,8 +16,13 @@ from tests import test_module2_integration as fixtures
 
 
 class CommandReportTests(unittest.TestCase):
-    setUp = fixtures.Module2IntegrationTests.setUp
     hook = fixtures.Module2IntegrationTests.hook
+
+    def setUp(self):
+        fixtures.Module2IntegrationTests.setUp(self)
+        # Windows TEMP can be an alias. The simulated thread and its executable
+        # must use the same physical workspace as the command report.
+        self.workspace = self.workspace.resolve(strict=True)
 
     def call(self, key, response="Exit code: 0\nPRIVATE", turn="turn", name="Bash", **fields):
         base = dict(turn_id=turn, tool_name=name, tool_use_id=key, **fields)
@@ -195,6 +200,15 @@ class CommandReportTests(unittest.TestCase):
         self.assertEqual(result["resolved_post_unknown"], {"succeeded": 1})
         self.assertEqual(result["unmatched_native"], 1)
         self.assertEqual(result["status"], "partial")
+
+    def test_only_the_operator_workspace_is_resolved_before_matching_the_thread(self):
+        self.call("cmd")
+        alias = self.workspace / ".." / self.workspace.name
+        result = self.audit({"data": [self.item("cmd")]}, workspace=alias)
+        self.assertEqual(result["resolved_post_unknown"], {"succeeded": 1})
+        # A path supplied by the host must match without filesystem traversal.
+        with self.assertRaisesRegex(ContractError, "exact local workspace"):
+            self.audit(thread={"id": "chat", "cwd": str(alias)})
 
     def test_preflight_no_matching_project_turn_or_host_does_not_launch_codex(self):
         self.call("cmd")
