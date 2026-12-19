@@ -144,6 +144,41 @@ class ToolHookContentionTests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 self.r.bind_session(self.p, "new")
 
+    def test_long_conversation_upgrade_and_interrupt_only_touch_open_operations(self):
+        from agent_learning.runtime_storage import _signature, storage_ready
+
+        task = self.r.task_update(self.p, "thread", "work")
+        self.r.handle_hook(self.event(operation="started"), context_delivery=False)
+        self.r.handle_hook(self.event(operation="background"), context_delivery=False)
+        self.r.handle_hook(self.event("PostToolUse", operation="background",
+                                      tool_response={"session_id": "worker"}), context_delivery=False)
+        db = self.r.db
+        with self.r.transaction():
+            db.execute("DROP INDEX operations_inflight")
+            db.executemany("INSERT INTO operations(project,id,conversation,task_id,task_revision,state,last_event) "
+                           "VALUES(?,?,'thread',?,1,'call_completed','old')",
+                           ((self.p, str(i), task["id"]) for i in range(10000)))
+            db.execute("UPDATE runtime_storage_receipt SET signature=?,schema_cookie=?",
+                       (_signature().split(':startup')[0] + ':startup22', db.execute("PRAGMA schema_version").fetchone()[0]))
+        self.assertFalse(storage_ready(self.r))
+        self.open_runtime()
+        self.assertTrue(storage_ready(self.r))
+        self.assertEqual(self.r.task(self.p, "thread"), task)
+        statements = []
+        self.r.db.set_trace_callback(statements.append)
+        try:
+            with patch.object(self.r, "_work_repair_safely", side_effect=AssertionError("optional work")):
+                self.r.handle_hook(dict(session_id="thread", cwd=str(self.workspace), hook_event_name="Interrupt"))
+        finally:
+            self.r.db.set_trace_callback(None)
+        updates = [sql for sql in statements if sql.startswith("UPDATE operations SET state='unknown'")]
+        self.assertTrue(updates)
+        plan = self.r.db.execute("EXPLAIN QUERY PLAN " + updates[0]).fetchall()
+        self.assertTrue(any("operations_inflight" in row[3] for row in plan), [tuple(row) for row in plan])
+        self.assertEqual(dict(self.r.db.execute("SELECT state,count(*) FROM operations GROUP BY state")),
+                         {"call_completed": 10000, "unknown": 2})
+        self.assertEqual(self.r.task(self.p, "thread")["status"], "paused")
+
     def test_first_registration_rolls_back_project_if_path_insert_fails(self):
         other = self.workspace.parent / "second"
         other.mkdir()

@@ -326,6 +326,16 @@ class HookDispatchTests(unittest.TestCase):
         self.assertIn("runtime_unavailable", result["systemMessage"])
         self.assertNotIn("hookSpecificOutput", result)
 
+    def test_unconfirmed_busy_interrupt_keeps_error_and_gives_recovery_step(self):
+        body = json.dumps(dict(self.event, hook_event_name="Interrupt")).encode("utf-8")
+        result, runtime, _, _ = self.invoke(body, arguments=["--event", "Interrupt"],
+                                           hook_error=sqlite3.OperationalError("database is locked"))
+        message = result["systemMessage"]
+        self.assertIn("Interrupt/handle_hook/database_busy", message)
+        self.assertIn("session_context", message)
+        self.assertNotIn("interrupt_staged", message)
+        runtime.handle_hook.assert_called_once()
+
     def test_entry_mode_is_applied_to_runtime_and_takes_precedence(self):
         self.configure({"enforce_task_policy": False})
         result, runtime, _, _ = self.invoke(

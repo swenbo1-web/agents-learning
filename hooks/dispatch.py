@@ -65,6 +65,8 @@ def _failure(kind: str | None, mode: str | None, code: str, *, diagnostic: str =
     message = "Agent Learning [" + code + "]: " + FAILURES[code]
     if diagnostic:
         message += f" ({kind}/{diagnostic})"
+    if kind == "Interrupt" and diagnostic == "handle_hook/database_busy":
+        message += " 数据库忙，未确认任务暂停。继续前请先用 session_context 核对当前任务状态。"
     if kind == "PreToolUse" and mode == "enforce":
         _emit({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",

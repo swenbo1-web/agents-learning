@@ -107,6 +107,18 @@ class TaskSwitchReceiptTests(unittest.TestCase):
         self.progress()
         self.assertEqual(self.operation()["state"], "started")
 
+    def test_optional_link_cannot_displace_small_task_event(self):
+        import json
+        self.r.config["event_max_chars"] = 160
+        new = self.switch()
+        payload = self.r.db.execute("SELECT payload FROM events WHERE type='TaskUpdate' AND task_id=?",
+                                    (new["id"],)).fetchone()[0]
+        fields = json.loads(payload)
+        self.assertNotIn("switch_pre_event", fields)
+        self.assertNotIn("truncated", fields)
+        self.assertEqual(fields["write_version"], new["write_version"])
+        self.assertEqual(fields["goal"], new["goal"])
+
     def test_same_clock_and_no_phase_events(self):
         from agent_learning.phase_review import configure
         configure(self.r, self.p, {"mode": "legacy"}, 1)

@@ -190,6 +190,172 @@ class CodexReceiptTests(unittest.TestCase):
         self.assertFalse(self.history())
         self.assertEqual(self.count(), 0)
 
+    def busy_interrupt(self, turn="private-turn"):
+        from agent_learning.sqlite_policy import busy_timeout
+        with busy_timeout(self.r.db, 20), self.writer():
+            result = self.emit("Interrupt", turn_id=turn)
+        self.assertIn("[interrupt_staged]", result["systemMessage"])
+        self.assertNotIn(turn, str(result))
+        self.assertNotIn(turn.encode(), self.journal.read_bytes())
+        self.assertEqual(self.r.task(self.p, "thread")["status"], "active")
+
+    def test_busy_post_and_interrupt_keep_task_boundary_and_never_infer_success(self):
+        self.emit(turn_id="private-turn")
+        with self.writer():
+            self.stage("PostToolUse", turn_id="private-turn")
+        self.busy_interrupt()
+        self.busy_interrupt()
+        self.assertEqual(self.count(), 2)
+        self.open()
+        self.emit(key="other", session_id="other")
+        self.assertEqual(self.count(), 2)
+        with patch.object(receipts, "_ack", side_effect=OSError("after commit")):
+            self.emit("SessionStart", source="resume")
+        self.assertEqual(self.count(), 2)
+        self.emit(key="next")
+        self.assertEqual(self.count(), 0)
+        paused = self.r.task(self.p, "thread")
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["write_version"], self.task["write_version"] + 1)
+        self.assertEqual(paused["execution_epoch"], self.task["execution_epoch"] + 1)
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM events WHERE type='Interrupt'").fetchone()[0], 1)
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM events WHERE type='ExecutionFence'").fetchone()[0], 1)
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM admin_calls").fetchone()[0], 0)
+        self.assertEqual(tuple(self.r.db.execute("SELECT state,observation FROM operations WHERE id=?",
+                         (digest(["thread", "first"]),)).fetchone()), ("unknown", "unknown"))
+        self.assertFalse(any(row["outcome"] == "succeeded" for row in self.history()))
+        pre, post = self.history()
+        self.assertEqual((pre["type"], post["type"], post["outcome"]), ("PreToolUse", "PostToolUse", "unknown"))
+        self.assertTrue(json.loads(post["payload"])["receipt_only"])
+        counts = inspect_quality(self.home, self.workspace)["projects"][0]["codex_writer"]["lifetime"]
+        self.assertEqual((counts["receipt_recovered"], counts["interrupt_recovered"]), (1, 1))
+        self.assertEqual(counts["receipt_discarded"], 0)
+        self.emit("PostToolUse", turn_id="private-turn")
+        self.assertEqual(self.history()[-1]["outcome"], "succeeded")
+        self.assertEqual(self.r.task(self.p, "thread"), paused)
+
+    def test_staged_interrupt_cannot_pause_replacement_or_cross_release(self):
+        self.emit(turn_id="private-turn")
+        self.busy_interrupt()
+        replacement = self.r.task_update(self.p, "thread", "another task", new_task=True)
+        self.emit(key="replacement", turn_id="private-turn")
+        self.assertEqual(self.r.task(self.p, "thread"), replacement)
+        self.busy_interrupt()
+        self.binding["receipt_digest"] = digest("replacement release")
+        self.emit(key="after-upgrade")
+        self.assertEqual(self.r.task(self.p, "thread"), replacement)
+        self.assertEqual(self.count(), 0)
+        counts = inspect_quality(self.home, self.workspace)["projects"][0]["codex_writer"]["lifetime"]
+        self.assertEqual(counts["receipt_discarded"], 2)
+
+    def test_late_native_interrupt_cannot_pause_a_new_task_after_recovery(self):
+        self.emit(turn_id="private-turn")
+        self.busy_interrupt()
+        self.emit("SessionStart", source="resume")
+        self.assertEqual(self.r.task(self.p, "thread")["status"], "paused")
+        self.check_duplicate_interrupt()
+
+    def test_duplicate_native_interrupt_cannot_pause_a_new_task(self):
+        self.emit(turn_id="private-turn")
+        self.emit("Interrupt", turn_id="private-turn")
+        self.check_duplicate_interrupt()
+
+    def check_duplicate_interrupt(self):
+        replacement = self.r.task_update(self.p, "thread", "new work", new_task=True)
+        self.emit(key="live", turn_id="new-turn")
+        self.emit("Interrupt", turn_id="private-turn")
+        self.assertEqual(self.r.task(self.p, "thread"), replacement)
+        self.assertEqual(self.r.db.execute("SELECT state FROM operations WHERE id=?",
+                         (digest(["thread", "live"]),)).fetchone()[0], "started")
+        self.emit("Interrupt", turn_id="new-turn")
+        self.assertEqual(self.r.task(self.p, "thread")["status"], "paused")
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM events WHERE type='Interrupt'").fetchone()[0], 2)
+
+    def test_interrupt_rollback_does_not_ack_and_real_interrupt_takes_precedence(self):
+        self.emit(turn_id="private-turn")
+        self.busy_interrupt()
+        with patch.object(self.r, "_work_capture_safely", side_effect=RuntimeError("abort live callback")):
+            with self.assertRaises(RuntimeError):
+                self.emit(key="abort")
+        self.assertEqual(self.count(), 1)
+        self.assertEqual(self.r.task(self.p, "thread"), self.task)
+        self.emit("Interrupt", turn_id="private-turn")
+        self.emit("SessionStart", source="resume")
+        self.assertEqual(self.r.task(self.p, "thread")["write_version"], self.task["write_version"] + 1)
+        self.assertEqual(self.count(), 0)
+
+    def test_busy_interrupt_requires_trusted_root_turn_and_observe_mode(self):
+        from agent_learning.sqlite_policy import busy_timeout
+        self.emit(turn_id="current")
+        with busy_timeout(self.r.db, 20), self.writer():
+            for fields in ({}, {"turn_id": "wrong"}, {"turn_id": "current", "agent_id": "child"}):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.emit("Interrupt", **fields)
+            self.r.config["enforce_task_policy"] = True
+            with self.assertRaises(sqlite3.OperationalError):
+                self.emit("Interrupt", turn_id="current")
+        self.assertFalse(self.journal.exists())
+
+    def test_stale_interrupt_after_intervening_activity_is_discarded(self):
+        self.emit(turn_id="private-turn")
+        self.busy_interrupt()
+        with patch.object(receipts, "_pending", return_value=[]):
+            self.emit(key="unrelated", turn_id="different")
+        self.emit(key="another", turn_id="different")
+        self.assertEqual(self.r.task(self.p, "thread"), self.task)
+        self.assertEqual(self.count(), 0)
+
+    def test_late_tool_result_cannot_override_the_current_phase_prompt(self):
+        from agent_learning.sqlite_policy import busy_timeout
+        self.emit(turn_id="old-turn")
+        with patch("agent_learning.phase_review.scope", return_value="codex:default"):
+            self.emit("UserPromptSubmit", turn_id="new-turn", prompt="continue")
+        self.emit("PostToolUse", turn_id="old-turn")
+        self.assertEqual(self.r.task(self.p, "thread"), self.task)
+        with self.writer(), busy_timeout(self.r.db, 20), self.assertRaises(sqlite3.OperationalError):
+            self.emit("Interrupt", turn_id="old-turn")
+        self.assertFalse(self.journal.exists())
+        self.emit(key="another", turn_id="new-turn")
+        self.busy_interrupt("new-turn")
+        self.emit("SessionStart", source="resume")
+        self.assertEqual(self.r.task(self.p, "thread")["status"], "paused")
+
+    def test_optional_tool_repair_failure_cannot_erase_a_verified_interrupt(self):
+        self.emit(turn_id="private-turn")
+        with self.writer():
+            self.stage("PostToolUse", turn_id="private-turn")
+        self.busy_interrupt()
+        with patch.object(receipts, "_merge", side_effect=sqlite3.OperationalError("tool receipt unavailable")):
+            self.emit("SessionStart", source="resume")
+        self.assertEqual(self.r.task(self.p, "thread")["status"], "paused")
+        self.assertEqual(self.count(), 0)
+        self.assertEqual(len(self.history()), 1)
+
+    def test_newer_staged_tools_and_expired_or_modified_interrupts_are_not_applied(self):
+        self.emit(turn_id="private-turn")
+        for sql in ("UPDATE pending SET created=0", "UPDATE pending SET body='[]'"):
+            self.busy_interrupt()
+            with closing(sqlite3.connect(self.journal)) as db, db:
+                db.execute(sql)
+            self.emit(key=sql, turn_id="private-turn")
+            self.assertEqual(self.r.task(self.p, "thread"), self.task)
+            self.assertEqual(self.count(), 0)
+        self.busy_interrupt()
+        with self.writer():
+            self.stage(key="after-interrupt", turn_id="private-turn")
+        self.emit("SessionStart", source="resume")
+        self.assertEqual(self.r.task(self.p, "thread")["status"], "paused")
+        self.assertFalse(self.history("after-interrupt"))
+
+    def test_busy_journal_does_not_claim_an_interrupt_was_staged(self):
+        from agent_learning.sqlite_policy import busy_timeout
+        self.emit(turn_id="private-turn")
+        with self.writer(), busy_timeout(self.r.db, 20), closing(sqlite3.connect(self.journal)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(sqlite3.OperationalError):
+                self.emit("Interrupt", turn_id="private-turn")
+        self.assertEqual(self.r.task(self.p, "thread"), self.task)
+
     def test_rollback_then_failure_between_commit_and_ack_is_idempotent(self):
         with self.writer():
             self.stage()

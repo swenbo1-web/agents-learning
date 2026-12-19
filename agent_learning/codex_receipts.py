@@ -1,8 +1,8 @@
 """Codex observe-mode receipts when the main WAL writer could not be acquired.
 
 The small journal is independent of the busy database. It contains no tool
-arguments, response bodies, handles or commands. A receipt is NOT permission,
-a task update, a successful tool result or a request to run anything.
+arguments, response bodies, handles or commands. A receipt never grants permission
+or establishes success. A verified root interrupt can only pause its original task.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ _APP_ID = 0x414C5231  # ALR1, independent of the main database schema.
 _HASH = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[a-zA-Z0-9_.:-]{1,120}")
 _TOOLS = {"PreToolUse", "PostToolUse"}
+_INTERRUPT = "root-interrupt-v1"  # distinct from any operation digest
 _TASK_UPDATE = "mcp__agent_learning__task_update"
 _ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, OverflowError, RecursionError)
 
@@ -88,7 +89,7 @@ class ReceiptStaged(Exception):
 
 
 @contextmanager
-def _open(path, *, create=False, read=False):
+def _open(path, *, create=False, read=False, nowait=False):
     try:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
@@ -99,8 +100,9 @@ def _open(path, *, create=False, read=False):
             raise
     mode = "rwc" if create else "ro" if read else "rw"
     # Independent database. Never wait for this while holding the primary writer.
+    timeout = 0 if nowait else .5 if create else .05
     with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True,
-                                 timeout=.5 if create else .05, isolation_level=None)) as db:
+                                 timeout=timeout, isolation_level=None)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         if read:
             db.execute("PRAGMA query_only=ON")
@@ -132,7 +134,7 @@ def _stage(path, owner, body):
     from .runtime import digest, encode
 
     key = digest([owner, body])
-    with _open(path, create=True) as db:
+    with _open(path, create=True, nowait=body[1] == _INTERRUPT) as db:
         db.execute("CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,owner TEXT NOT NULL,"
                    "operation TEXT NOT NULL,created REAL NOT NULL,body TEXT NOT NULL)")
         now = time.time()
@@ -149,11 +151,11 @@ def _pending(path, owner, operation, kind):
     if not path.is_file():
         return []
     with _open(path, read=True) as db:
-        # Drain both ends of the current operation first, then in arrival order.
+        # Check the root interruption before any old tool receipts.
         # A live Pre takes precedence. Do not process its queued Post first.
         return db.execute("SELECT id,created,body FROM pending WHERE owner=? "
-                          "AND operation IS NOT ? ORDER BY operation IS ? DESC,rowid LIMIT ?",
-                          (owner, operation if kind == "PreToolUse" else None, operation, BATCH)).fetchall()
+                          "AND operation IS NOT ? ORDER BY operation=? DESC,operation IS ? DESC,rowid LIMIT ?",
+                          (owner, operation if kind == "PreToolUse" else None, _INTERRUPT, operation, BATCH)).fetchall()
 
 
 def _ack(path, keys):
@@ -192,6 +194,50 @@ def _boundary(runtime, project, conversation, agent, binding):
                         binding.get("worktree_registration"),
                         epoch, runtime.host_epoch(), task, tuple(turn) if turn else None])
         return guard, task
+
+
+def root_interrupt_key(runtime, conversation, epoch, turn):
+    """A recovered interrupt and its late native replay must fence at most once."""
+    if runtime.host == "codex" and isinstance(turn, str) and turn.strip() and len(turn) <= 250:
+        return [_INTERRUPT, runtime._session_scope(), epoch, conversation, turn]
+    return None
+
+
+def _interrupt_anchor(runtime, project, conversation, task, turn=None):
+    """Require the last native observation to identify this active parent turn.
+
+    The last event ID also fences progress when phase tracking is disabled.
+    Only digests leave the main database.
+    """
+    from .phase_turns import allows_deferred_interrupt
+    from .runtime import digest
+
+    if not task or not task[0]:
+        return None
+    row = runtime.db.execute(
+        "SELECT e.id,e.type,e.payload FROM events e INDEXED BY events_scope "
+        "WHERE e.project=? AND e.conversation=? ORDER BY e.created DESC,e.rowid DESC LIMIT 1",
+        (project, conversation)).fetchone()
+    if not row or row["type"] not in _TOOLS | {"UserPromptSubmit"}:
+        return None
+    payload = json.loads(row["payload"])
+    if not isinstance(payload, dict):
+        return None
+    seen = payload.get("turn_id")
+    epoch = runtime.session_epoch()
+    key = root_interrupt_key(runtime, conversation, epoch, seen)
+    if (not key or (turn is not None and seen != turn) or payload.get("host_epoch") != epoch
+            or payload.get("truncated") or payload.get("receipt_only")
+            or not allows_deferred_interrupt(runtime, project, conversation, seen)):
+        return None
+    if not runtime.db.execute(
+            "SELECT 1 FROM events e JOIN tasks t ON t.project=e.project AND t.conversation=e.conversation "
+            "WHERE e.id=? AND e.agent IS NULL AND e.assignment_id IS NULL AND e.outcome!='invalidated' "
+            "AND t.status='active' AND e.task_id=t.id AND e.task_revision=t.revision "
+            "AND e.task_write_version=t.write_version AND e.execution_epoch=t.execution_epoch "
+            "AND NOT EXISTS(SELECT 1 FROM events WHERE id=?)", (row["id"], digest([project, key]))).fetchone():
+        return None
+    return digest([row["id"], key]), key
 
 
 def _merge(runtime, project, conversation, agent, task, key, body, created):
@@ -252,22 +298,61 @@ def _recover(runtime, project, raw, binding, owner, rows, operation, capture):
 
     conversation, agent = raw["session_id"], raw.get("agent_id")
     guard, task = _boundary(runtime, project, conversation, agent, binding)
+    interrupt = None
     for key, created, data in rows:
         try:
             body = json.loads(data)
-            scope, op, kind, name, identity, signature = body
-            if (not isinstance(body, list) or not guard or guard != scope or digest([owner, body]) != key
-                    or not time.time() - TTL <= created <= time.time() or kind not in _TOOLS
-                    or not _HASH.fullmatch(op) or not _HASH.fullmatch(identity)
+            if not isinstance(body, list) or not body or digest([owner, body]) != key:
+                raise ValueError("invalid receipt")
+            is_interrupt = len(body) == 4 and body[1] == _INTERRUPT
+            if not guard or guard != body[0] or not time.time() - TTL <= created <= time.time():
+                # Another callback may already have committed this batch and
+                # fenced the task. A lost/racing acknowledgement isn't a loss.
+                ident = body[3] if is_interrupt else digest([project, "codex-receipt-v1", key])
+                if _HASH.fullmatch(ident) and runtime.db.execute(
+                        "SELECT 1 FROM events WHERE id=? AND project=? AND conversation=? AND agent IS ?",
+                        (ident, project, conversation, agent)).fetchone():
+                    continue
+                raise ValueError("stale receipt")
+            if is_interrupt:
+                anchor = _interrupt_anchor(runtime, project, conversation, task) if agent is None else None
+                if not anchor or anchor[0] != body[2] or digest([project, anchor[1]]) != body[3]:
+                    raise ValueError("stale interrupt")
+                interrupt = (anchor[1], created)
+                continue
+            _, op, kind, name, identity, signature = body
+            if (kind not in _TOOLS or not _HASH.fullmatch(op) or not _HASH.fullmatch(identity)
                     or (signature is not None and not _HASH.fullmatch(signature))
-                    or not _NAME.fullmatch(name)):
-                raise ValueError("stale or invalid receipt")
+                    or not _NAME.fullmatch(name) or interrupt and created > interrupt[1]):
+                raise ValueError("invalid tool receipt")
         except _ERRORS:
             runtime._metric(project, "codex_receipt_discarded")
             continue
         if op == operation and kind == raw["hook_event_name"] and identity == capture.identity:
             continue  # Same native callback arrived again. Give it the full capture.
-        _merge(runtime, project, conversation, agent, task, key, body, created)
+        if not interrupt:
+            _merge(runtime, project, conversation, agent, task, key, body, created)
+            continue
+        # A failed optional tool projection must not roll back a verified
+        # pause. Once fenced, this old receipt cannot be retried safely.
+        runtime.db.execute("SAVEPOINT interrupt_tool_receipt")
+        try:
+            _merge(runtime, project, conversation, agent, task, key, body, created)
+        except _ERRORS:
+            runtime.db.execute("ROLLBACK TO interrupt_tool_receipt")
+            runtime._metric(project, "codex_receipt_discarded")
+        finally:
+            runtime.db.execute("RELEASE interrupt_tool_receipt")
+    if interrupt:
+        # Earlier tool metadata in this batch still belongs to the old task.
+        # Fence it before the next live callback can bind its own operation.
+        event_key, created = interrupt
+        _, fresh = runtime._event(project, conversation, "Interrupt",
+            {"receipt_only": True, "observed_at": created, "host_epoch": runtime.session_epoch()},
+            event_id=event_key, task_id=task[0], task_revision=task[1])
+        if fresh:
+            runtime._apply_interrupt(project, conversation, None)
+            runtime._metric(project, "codex_interrupt_recovered")
 
 
 @contextmanager
@@ -275,7 +360,7 @@ def event_transaction(runtime, project, raw, binding, operation, capture):
     """Acknowledge a batch only after its primary transaction has committed."""
     from .runtime import digest
 
-    if (runtime.host != "codex" or raw["hook_event_name"] == "Interrupt"
+    if (runtime.host != "codex"
             or not binding or not binding.get("receipt_digest")
             or runtime.config["enforce_task_policy"] or not runtime.owns_conversation(raw["session_id"])):
         with runtime.transaction(event_write=True):
@@ -284,11 +369,25 @@ def event_transaction(runtime, project, raw, binding, operation, capture):
     path = runtime.home / JOURNAL
     conversation, agent = raw["session_id"], raw.get("agent_id")
     owner = digest(project) + digest([runtime._session_scope(), conversation, agent])
-    rows, guard = [], None
+    rows, guard, staged = [], None, None
     try:
-        if capture and operation and isinstance(raw["tool_use_id"], str) and raw["tool_use_id"].strip():
-            guard, _ = _boundary(runtime, project, conversation, agent, binding)
-        rows = _pending(path, owner, operation, raw["hook_event_name"])
+        if raw["hook_event_name"] == "Interrupt":
+            # No journal reads or waits on the three-second interrupt path.
+            if agent is None and isinstance(raw.get("turn_id"), str):
+                from .admin_routing import _read_snapshot
+                with _read_snapshot(runtime):
+                    guard, task = _boundary(runtime, project, conversation, agent, binding)
+                    anchor = _interrupt_anchor(runtime, project, conversation, task, raw["turn_id"])
+                    if guard and anchor:
+                        staged = [guard, _INTERRUPT, anchor[0], digest([project, anchor[1]])]
+        else:
+            name = raw.get("tool_name")
+            if (capture and operation and isinstance(raw["tool_use_id"], str) and raw["tool_use_id"].strip()
+                    and isinstance(name, str) and _NAME.fullmatch(name)):
+                guard, _ = _boundary(runtime, project, conversation, agent, binding)
+                if guard:
+                    staged = [guard, operation, raw["hook_event_name"], name, capture.identity, capture.input_digest]
+            rows = _pending(path, owner, operation, raw["hook_event_name"])
     except _ERRORS:
         pass  # A journal fault must not prevent a normal callback.
     entered = False
@@ -320,16 +419,13 @@ def event_transaction(runtime, project, raw, binding, operation, capture):
                 if not runtime.db.in_transaction:
                     raise
     except sqlite3.OperationalError as exc:
-        if entered or not guard or not is_busy_error(exc):
+        if entered or not staged or not is_busy_error(exc):
             raise
-        name = raw.get("tool_name")
-        if isinstance(name, str) and _NAME.fullmatch(name):
-            body = [guard, operation, raw["hook_event_name"], name, capture.identity, capture.input_digest]
-            try:
-                if _stage(path, owner, body):
-                    raise ReceiptStaged from None
-            except _ERRORS:
-                pass
+        try:
+            if _stage(path, owner, staged):
+                raise ReceiptStaged from None
+        except _ERRORS:
+            pass
         raise
     try:
         _ack(path, [key for key, _, _ in rows])

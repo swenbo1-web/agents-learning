@@ -435,8 +435,8 @@ def _codex_writer(db, project):
     """Only slow admissions/transactions are counted. These are cumulative, not 30-day totals."""
     from .codex_receipts import SLOW_MS
     names = ("writer_slow", "writer_wait_ms", "writer_long", "writer_held_ms",
-             "receipt_recovered", "receipt_discarded")
-    totals = dict(db.execute("SELECT name,value FROM metrics WHERE project=? AND name IN (?,?,?,?,?,?)",
+             "receipt_recovered", "receipt_discarded", "interrupt_recovered")
+    totals = dict(db.execute("SELECT name,value FROM metrics WHERE project=? AND name IN (?,?,?,?,?,?,?)",
                              (project, *("codex_" + name for name in names))))
     return {"threshold_ms": SLOW_MS, "lifetime": {name: totals.get("codex_" + name, 0) for name in names}}
 

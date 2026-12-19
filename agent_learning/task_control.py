@@ -120,7 +120,11 @@ class TaskControlMixin:
                 from .codex_receipts import switch_pre_event
                 pre = switch_pre_event(self, previous, _switch_input_digest)
                 if pre:
-                    update["switch_pre_event"] = pre
+                    # An optional receipt link must never displace the contract
+                    # or the write version needed by phase request capture.
+                    linked = {**update, "switch_pre_event": pre}
+                    if len(encode(linked)) <= self.config["event_max_chars"]:
+                        update = linked
             self._event(project, conversation_id, "TaskUpdate", update,
                         task_id=task_id, task_revision=next_revision)
             if changed_contract:

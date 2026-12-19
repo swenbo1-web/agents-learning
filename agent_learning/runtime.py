@@ -228,6 +228,8 @@ CREATE TABLE IF NOT EXISTS admin_calls(id TEXT PRIMARY KEY,project TEXT NOT NULL
  revision INTEGER NOT NULL,day TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS problems_pending ON problems(project,status,created);
 CREATE INDEX IF NOT EXISTS operations_task ON operations(project,conversation,task_id,task_revision,state);
+CREATE INDEX IF NOT EXISTS operations_inflight ON operations(project,conversation,state,agent)
+ WHERE state='started' OR state='running';
 CREATE INDEX IF NOT EXISTS calls_problem ON admin_calls(project,problem,revision);
 CREATE TABLE IF NOT EXISTS metrics(project TEXT NOT NULL,name TEXT NOT NULL,value INTEGER NOT NULL,
  PRIMARY KEY(project,name));
@@ -706,7 +708,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
 
     def _has_inflight_worktree_operations(self, project, conversation):
         return self.db.execute(
-            "SELECT 1 FROM operations WHERE project=? AND conversation=? AND state IN ('started','running') LIMIT 1",
+            "SELECT 1 FROM operations WHERE project=? AND conversation=? AND (state='started' OR state='running') LIMIT 1",
             (project, conversation)).fetchone() is not None
 
     def _reconcile_closed_worktree_operations(self, project, conversation, task):
@@ -1271,6 +1273,17 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                 return True
         return False
 
+    def _apply_interrupt(self, project, conversation, agent_id):
+        # Keep the predicate aligned with operations_inflight. A long-lived
+        # conversation can have tens of thousands of already closed tools.
+        self.db.execute("UPDATE operations SET state='unknown' WHERE project=? AND conversation=? "
+                        "AND (? IS NULL OR agent=?) AND (state='started' OR state='running')",
+                        (project, conversation, agent_id, agent_id))
+        if not agent_id:
+            from .phase_turns import reset
+            reset(self, project, conversation)
+            self._execution_fence(project, conversation, "interrupted", pause=True)
+
     def handle_hook(self, raw, *, context_delivery=True, expected_epoch=None, _phase_guard=None,
                     _adapter_event_key=None, _adapter_conflict=False, _context_outcome=None,
                     _project_binding=None):
@@ -1282,6 +1295,9 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                                          _adapter_conflict=_adapter_conflict, _context_outcome=_context_outcome,
                                          _project_binding=_project_binding)
         except ReceiptStaged:
+            if raw["hook_event_name"] == "Interrupt":
+                return {"systemMessage": "Agent Learning [interrupt_staged] (Interrupt/database_busy) "
+                        "数据库忙，中断已暂存，尚未确认暂停。后续同会话回调将核对原任务和回合。"}
             return {"systemMessage": f"Agent Learning [receipt_staged] ({raw['hook_event_name']}/database_busy) "
                     "数据库忙，仅暂存回执元数据。后续同一会话会核对补录，不会重跑工具。"}
 
@@ -1508,6 +1524,16 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                             and not obsolete_operation and binding["decision"] in {"allowed", "observed"}
                             else None)
             identity = [epoch, event_key, decision, task["execution_epoch"] if task else None] if event_key and kind == "PreToolUse" else [epoch, event_key] if event_key else None
+            if self.host == "codex" and kind == "Interrupt" and not agent_id:
+                from .codex_receipts import root_interrupt_key
+                interrupt_key = root_interrupt_key(self, conversation, epoch, turn)
+                if interrupt_key:
+                    # A recovered receipt has no native body to compare. The
+                    # same root turn cannot interrupt a replacement task.
+                    if self.db.execute("SELECT 1 FROM events WHERE id=?",
+                                       (digest([project, interrupt_key]),)).fetchone():
+                        return {}
+                    identity = interrupt_key
             event, fresh = self._event(project, conversation, kind, payload, event_id=identity,
                                        task_id=task_id, task_revision=task_revision,
                                        agent_id=agent_id, operation_id=operation, outcome=outcome,
@@ -1520,7 +1546,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
             if fresh and current_prompt and not agent_id and kind == "UserPromptSubmit":
                 from .phase_turns import observe_prompt
                 observe_prompt(self, project, conversation, event["id"], turn)
-            if fresh and not agent_id and (kind == "Interrupt" or kind == "SessionStart"
+            if (fresh and not agent_id and kind == "SessionStart"
                     and raw.get("source") in {None, "startup", "resume", "clear"}):
                 from .phase_turns import reset
                 reset(self, project, conversation)
@@ -1569,14 +1595,11 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                         and outcome == "failed" and tool_name):
                     from .dsh import queue_orphan_fault
                     queue_orphan_fault(self, project, conversation, epoch, event["id"], raw, capture=tool_capture)
-            if kind == "Interrupt":
-                self.db.execute("UPDATE operations SET state='unknown' WHERE project=? AND conversation=? "
-                                "AND (? IS NULL OR agent=?) AND state IN ('running','started')", (project, conversation, agent_id, agent_id))
-                if fresh and not agent_id:
-                    self._execution_fence(project, conversation, "interrupted", pause=True)
+            if fresh and kind == "Interrupt":
+                self._apply_interrupt(project, conversation, agent_id)
             if fresh and kind == "SubagentStop" and agent_id:
                 self.db.execute("UPDATE operations SET state='unknown' WHERE project=? AND conversation=? "
-                                "AND agent=? AND state IN ('running','started')", (project, conversation, agent_id))
+                                "AND agent=? AND (state='started' OR state='running')", (project, conversation, agent_id))
             if fresh and kind == "SessionStart" and not agent_id and raw.get("source") in {None, "startup", "resume", "clear"}:
                 self.db.execute("UPDATE operations SET state='unknown' WHERE project=? AND conversation=? "
                                 "AND agent IS NULL AND state='started'", (project, conversation))
@@ -1599,6 +1622,10 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                 staged_stop = self.host_epoch()
             elif fresh and root_stop and current_stop:
                 self._capture_delivery(project, conversation, task, event, raw)
+            if kind == "Interrupt":
+                # Interrupt has no work-memory projection. Leave optional
+                # repairs for a normal callback outside its three-second limit.
+                return {}
             if fresh and current_stop and current_prompt and staged_stop is None:
                 self._work_capture_safely(project, event["id"], raw["cwd"], raw=raw, _tool_capture=tool_capture,
                                           summarize=kind == "Stop" and not agent_id,

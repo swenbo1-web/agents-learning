@@ -73,6 +73,12 @@ def live_turn(runtime, project, conversation):
     return row if row and row["turn_key"] and not row["closed"] else None
 
 
+def allows_deferred_interrupt(runtime, project, conversation, turn):
+    """A late tool result cannot supersede a known parent prompt or a closed turn."""
+    row = _root(runtime, project, conversation)
+    return row is None or (not row["closed"] and row["turn_key"] == _key(turn))
+
+
 def pin(runtime, phase_id, turn):
     if turn:
         runtime.db.execute("INSERT OR IGNORE INTO phase_delivery_turns(phase_id,prompt_event,turn_key) VALUES(?,?,?)",
