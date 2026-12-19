@@ -48,6 +48,19 @@ def probe_tool_files(runtime, project, workspace, raw, capture):
         return
 
 
+def targetless_probe(probe, args):
+    """A changed root set cannot turn a targetless command into a file link.
+
+    A rejected path or working directory can also yield zero links. Always
+    recheck the current roots for those callbacks.
+    """
+    if probe is None or probe[2] or (isinstance(args, dict) and any(k in args for k in ("cwd", "workdir", "Cwd"))):
+        return False
+    details = probe[1]
+    return (details["target_count"] == 0
+            and details["reasons"] in ({"no_structured_target": 1}, {"unsupported_arguments": 1}))
+
+
 def observe_event(runtime, project, event, workspace, *, raw=None, probe=None):
     """Freeze the first callback's metadata, including when work memory is off."""
     from .work_memory import _tool, _learning_tool
@@ -65,7 +78,7 @@ def observe_event(runtime, project, event, workspace, *, raw=None, probe=None):
     name, args = _tool(payload)
     if _learning_tool(name):
         return None
-    roots = file_workspace_roots(runtime, project, workspace)
+    roots = probe[0] if targetless_probe(probe, args) else file_workspace_roots(runtime, project, workspace)
     if probe is not None and probe[0] == roots:
         details = probe[1]
     else:

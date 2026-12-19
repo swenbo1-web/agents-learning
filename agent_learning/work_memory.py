@@ -666,6 +666,44 @@ def _work_preview(text, query, max_chars=80):
     return ("…" if start else "") + text[start:start + max_chars - int(bool(start))]
 
 
+def _public_boundary(row, body):
+    keys = ("project", "workspace_key", "conversation", "agent", "task_id", "task_revision")
+    return tuple(row[key] for key in keys) + (body.get("assignment_id"),)
+
+
+def _title_only_continuation(body, terms):
+    """Later segments inherit the opening title, even across topic changes."""
+    from .knowledge_index import match_terms
+    coverage = body.get("coverage")
+    index = coverage.get("segment") if isinstance(coverage, dict) else None
+    return (body.get("type") == "public_summary" and type(index) is int and index > 0
+            and not terms.intersection(match_terms(body["summary"])))
+
+
+def _same_delivery_preview(first, second, query):
+    """Only collapse a clipped delivery and its matching first or last segment."""
+    (row, body), (segment, part) = first, second
+    parent = body.get("public_message_id")
+    if row["event_id"] != parent:
+        (row, body), (segment, part) = second, first
+    coverage = part.get("coverage")
+    if not isinstance(coverage, dict):
+        return False
+    index, count = coverage.get("segment"), coverage.get("segments")
+    if (not parent or row["event_id"] != parent or segment["event_id"] == parent
+            or part.get("public_message_id") != parent or type(index) is not int
+            or type(count) is not int or count <= 1 or index not in (0, count - 1)
+            or _public_boundary(row, body) != _public_boundary(segment, part)
+            or any(body.get(k) != part.get(k) for k in ("task_write_version", "completion", "validation_level"))):
+        return False
+    # Matching source edges alone do not imply the same focused excerpt or
+    # labelled conclusion. Check both presentation budgets before freeing a slot.
+    left, right = body["summary"], part["summary"]
+    edge = slice(0, 240) if index == 0 else slice(-240, None)
+    return (len(left) >= 240 and left[edge] == right[edge]
+            and all(_work_preview(left, query, size) == _work_preview(right, query, size) for size in (80, 240)))
+
+
 def _task_key(task_state):
     state = task_state or {}
     if not isinstance(state, dict):
@@ -879,20 +917,28 @@ class WorkMemoryMixin:
         from .event_capture import ToolCapture
         from .runtime import ContractError
         from .tool_event_input import logical_payload
+        from .work_file_diagnostics import observe_event, targetless_probe
 
         probe = raw.file_probe if observe_version and isinstance(raw, ToolCapture) else None
-        if probe is not None and (probe[2] or event["type"] != "PostToolUse" or _tool(raw.cleaned)[1]):
-            # Do not reuse an approval for a secondary root revoked during the wait.
-            if probe[0] == file_workspace_roots(self, project, workspace):
+        if probe is not None:
+            args = _tool(raw.cleaned)[1]
+            # An inputless Post may inherit a matching Pre's file target.
+            if (probe[2] or event["type"] != "PostToolUse" or args) and (
+                    targetless_probe(probe, args) or probe[0] == file_workspace_roots(self, project, workspace)):
                 return probe[2]
         payload = json.loads(logical_payload(self.db, project, event["id"], event["payload"]))
         raw = _work_payload(raw, payload)
         name, args = _tool(raw)
-        stored_name, _ = _tool(payload)
+        stored_name, stored_args = _tool(payload)
         if _learning_tool(name or stored_name):
             return []
+        # Plain public text has no file targets. In particular, a large Stop
+        # can create 55 segments under one writer. Keep checking checkout
+        # identity, but do not re-open every linked root for each text slice.
+        if (event["type"] in {"Stop", "UserPromptSubmit", "PublicMessageSegment"}
+                and not (name or args or stored_name or stored_args)):
+            return []
         roots = file_workspace_roots(self, project, workspace)
-        from .work_file_diagnostics import observe_event
         if observe_version:
             self.db.execute("SAVEPOINT work_projection_diagnostics")
             try:
@@ -1075,7 +1121,7 @@ class WorkMemoryMixin:
             self._work_index(project, memory_id, json.loads(present["body"]), existing_links)
             return {"memory_id": memory_id, "indexed": False, "reindexed": True}
         self.db.execute("INSERT INTO work_memories VALUES(?,?,?,1,?,?,?,?,?,?,?,?)",
-            (project, memory_id, event_id, _json(body), source_hash, checkout_key(workspace),
+            (project, memory_id, event_id, _json(body), source_hash, current_checkout,
              event["conversation"], event.get("task_id"), event.get("task_revision"), event.get("agent"), event["created"]))
         self.db.execute("INSERT INTO work_memory_sources VALUES(?,?,?,?,?)", (project, memory_id, event_id,
                          source_hash, self.work_source_snapshot(project, event_id)["source_version"]))
@@ -1524,7 +1570,11 @@ class WorkMemoryMixin:
                         row["created"], row["id"])
             rows = sorted(rows, key=score, reverse=True)
         selected_rows, counts, requests, history = [], {}, [], []
+        deliveries, title_only = {}, []
         query_gate = automatic and query.strip() and file_path is None
+        direct_terms = ({word for word in plan["terms"] if len(word) > 1}
+                        if query_gate and _reader and not _reader.compact and history_topic is None and not handoff
+                        else set())
         request_anchors = set(plan["exact_anchors"]) if query_gate and history_topic is None else set()
         if query_gate:
             from .knowledge_index import _match_info
@@ -1580,14 +1630,30 @@ class WorkMemoryMixin:
                 history.append(row)
                 continue
             parent = body.get("public_message_id", row["id"])
-            if _row_gate is not None and not _row_gate(row):
-                continue
             if counts.get(parent, 0) >= 2:
                 continue
+            if direct_terms and _title_only_continuation(body, direct_terms):
+                title_only.append((parent, row))
+                continue
+            if _row_gate is not None and not _row_gate(row):
+                continue
+            if automatic and _reader is not None and file_path is None and body.get("type") == "public_summary":
+                candidate = (row, body)
+                if parent in deliveries and _same_delivery_preview(deliveries[parent], candidate, query):
+                    continue
+                deliveries[parent] = candidate
             counts[parent] = counts.get(parent, 0) + 1
             selected_rows.append(row)
             if len(selected_rows) == limit:
                 break
+        # Keep one fallback per uncovered source, behind direct matches. The
+        # same source cannot take a second slot just by inheriting its title.
+        for parent, row in title_only:
+            if len(selected_rows) == limit:
+                break
+            if parent not in counts and (_row_gate is None or _row_gate(row)):
+                selected_rows.append(row)
+                counts[parent] = 1
         if automatic and not selected_rows:
             for row in requests:
                 body = json.loads(row["body"])
@@ -2192,9 +2258,6 @@ class WorkMemoryMixin:
         bodies = {row["id"]: json.loads(row["body"]) for row in rows}
         prepared, replacements = {}, {}
 
-        def boundary(row, body):
-            return tuple(row[key] for key in ("project", "workspace_key", "conversation", "agent", "task_id", "task_revision")) + (body.get("assignment_id"),)
-
         def single(body):
             coverage = body.get("coverage", {})
             return (isinstance(coverage, dict) and body.get("type") == "public_summary"
@@ -2238,7 +2301,7 @@ class WorkMemoryMixin:
                 previous = bodies[partial["id"]]
                 if (previous.get("public_message_id") != proof or previous.get("completion") != "partial"
                         or not single(previous) or previous["summary"] != body["summary"]
-                        or boundary(partial, previous) != boundary(complete, body)):
+                        or _public_boundary(partial, previous) != _public_boundary(complete, body)):
                     continue
                 if not usable(complete) or not usable(partial):
                     continue

@@ -433,12 +433,21 @@ def _task_continuity(db, project, since, until, examples):
 
 def _codex_writer(db, project):
     """Only slow admissions/transactions are counted. These are cumulative, not 30-day totals."""
-    from .codex_receipts import SLOW_MS
-    names = ("writer_slow", "writer_wait_ms", "writer_long", "writer_held_ms",
-             "receipt_recovered", "receipt_discarded", "interrupt_recovered")
-    totals = dict(db.execute("SELECT name,value FROM metrics WHERE project=? AND name IN (?,?,?,?,?,?,?)",
-                             (project, *("codex_" + name for name in names))))
-    return {"threshold_ms": SLOW_MS, "lifetime": {name: totals.get("codex_" + name, 0) for name in names}}
+    from .codex_receipts import SLOW_MS, WRITER_METRICS
+    from .event_capture import HOOK_KINDS
+    names = (*WRITER_METRICS, "receipt_recovered", "receipt_discarded", "interrupt_recovered")
+    keys = ["codex_" + name for name in names]
+    keys.extend(f"codex_{name}_{kind}" for kind in HOOK_KINDS for name in WRITER_METRICS)
+    marks = ",".join("?" for _ in keys)
+    totals = dict(db.execute(f"SELECT name,value FROM metrics WHERE project=? AND name IN ({marks})",
+                             (project, *keys)))
+    by_hook = {}
+    for kind in sorted(HOOK_KINDS):
+        sample = {name: totals.get(f"codex_{name}_{kind}", 0) for name in WRITER_METRICS}
+        if any(sample.values()):
+            by_hook[kind] = sample
+    return {"threshold_ms": SLOW_MS, "lifetime": {name: totals.get("codex_" + name, 0) for name in names},
+            "by_hook": by_hook}
 
 
 def _usage(db, project, since, until):

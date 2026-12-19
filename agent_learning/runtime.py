@@ -29,8 +29,8 @@ from .admin_routing import (AdminRoutingMixin, ROUTING_DEFAULTS, install_admin_r
 from .work_memory import (WorkMemoryMixin, WORK_MEMORY_DEFAULTS, install_work_memory,
                           validate_work_memory_config)
 from .work_summaries import WorkSummaryMixin, install_work_summaries
-from .event_capture import (CaseCaptureMixin, ToolCapture, prepare_event, project_event, tool_outcome, operation_input_conflict,
-                            business_evidence_digest, projected_evidence, native_post_result,
+from .event_capture import (HOOK_KINDS, CaseCaptureMixin, ToolCapture, prepare_event, project_event, tool_outcome,
+                            operation_input_conflict, business_evidence_digest, projected_evidence, native_post_result,
                             legacy_native_post_results, visible_tool_result)
 from .review_packet import ReviewPacketMixin
 from .knowledge_releases import KnowledgeReleaseMixin
@@ -1315,8 +1315,7 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                     or not isinstance(_adapter_conflict, bool)):
                 raise ContractError("invalid native adapter event identity")
         kind = raw.get("hook_event_name")
-        supported = {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "Interrupt", "SubagentStart", "SubagentStop"}
-        if kind not in supported:
+        if kind not in HOOK_KINDS:
             return {"systemMessage": "Agent Learning: 未覆盖的事件，未解释其状态。"}
         if not raw.get("session_id") or not raw.get("cwd"):
             raise ContractError("hook requires session_id and cwd")

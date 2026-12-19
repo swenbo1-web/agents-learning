@@ -184,6 +184,78 @@ class WorkNoticeEdgeTests(unittest.TestCase):
         self.assertEqual([card["memory_id"] for card in cards], [unread["memory_id"]])
         self.assertNotIn("source_update", cards[0].get("reference_role", ""))
 
+    def test_duplicate_stop_preview_frees_a_slot_without_creating_a_receipt(self):
+        self.r.config["work_memory"]["max_items"] = 2
+        other = self.source("edgefocus prior independent evidence.")
+        source = self.source("Overview\nedgefocus our project status. " + "Sample view. " * 130)
+        rows = self.r._work_search_rows(self.p, "edgefocus", limit=5)
+        pair = {r["id"] for r in rows if json.loads(r["body"]).get("public_message_id") == source["event"]["id"]}
+        self.assertEqual(len(pair), 2)  # Explicit searches retain the primary record and its first segment.
+        self.assertIn(source["memory_id"], pair)
+        cards = self.cards(self.context())
+        shown = {c["memory_id"] for c in cards}
+        self.assertEqual(len(shown), 2)
+        self.assertIn(other["memory_id"], shown)
+        self.assertEqual(len(pair & shown), 1)
+        receipts = {row[0] for row in self.r.db.execute(
+            "SELECT memory_id FROM work_exposures WHERE project=? AND conversation=?", (self.p, self.conversation))}
+        self.assertEqual(receipts, shown)
+        self.assertFalse(self.cards(self.context(1)))
+
+    def test_distinct_segment_can_still_be_recalled_alongside_the_opening(self):
+        self.source("Overview\nedgefocus our project status. " + "Sample view. " * 96
+                    + "\nedgefocus separate evidence from the second phase. " + "More. " * 80)
+        cards = self.cards(self.context())
+        self.assertEqual(len(cards), 2)
+        self.assertTrue(any("our project status" in c.get("summary", "") for c in cards))
+        self.assertTrue(any("separate evidence" in c.get("summary", "") for c in cards))
+
+    def test_clipped_tail_and_opening_keep_two_distinct_previews_in_either_order(self):
+        from agent_learning.work_memory import _same_delivery_preview
+        self.source("Header\n" + "common phrase. " * 56 + "edgefocus opening. " + "middle. " * 150
+                    + "edgefocus ending. " + "suffix. " * 20)
+        records = {}
+        for row in self.r.db.execute("SELECT * FROM work_memories WHERE project=?", (self.p,)):
+            body = json.loads(row["body"])
+            records[body["coverage"].get("segment")] = (row, body)
+        parent, first, last = records[None], records[0], records[1]
+        for pair in ((parent, last), (last, parent)):
+            self.assertTrue(_same_delivery_preview(*pair, "edgefocus"))
+        self.assertFalse(_same_delivery_preview(parent, first, "edgefocus"))
+        for key in ("workspace_key", "conversation", "agent", "task_id", "task_revision"):
+            changed = (dict(last[0], **{key: "other"}), last[1])
+            self.assertFalse(_same_delivery_preview(parent, changed, "edgefocus"), key)
+        for key in ("task_write_version", "assignment_id", "completion", "validation_level"):
+            changed = (last[0], dict(last[1], **{key: "other"}))
+            self.assertFalse(_same_delivery_preview(parent, changed, "edgefocus"), key)
+        cards = self.cards(self.context())
+        self.assertEqual(len(cards), 2)
+        for term in ("opening", "ending"):
+            self.assertTrue(any(term in c.get("summary", "") for c in cards))
+        self.assertEqual(len(self.cards(self.context(1, compact=True))), 1)
+
+    def test_identical_openings_from_independent_stops_do_not_collapse(self):
+        text = "Overview\nedgefocus our project status. " + "Sample view. " * 130
+        parents = {self.source(text + suffix)["event"]["id"] for suffix in ("first", "second")}
+        cards = self.cards(self.context())
+        self.assertEqual(len(cards), 2)
+        displayed = {self.r.db.execute("SELECT json_extract(body,'$.public_message_id') FROM work_memories "
+            "WHERE project=? AND id=?", (self.p, c["memory_id"])).fetchone()[0] for c in cards}
+        self.assertEqual(displayed, parents)
+
+    def test_inherited_title_alone_cannot_displace_a_direct_hit_or_repeat_the_source(self):
+        other = self.source("edgefocus independent evidence.")
+        self.source("edgefocus our project status.\n" + "Sample view. " * 130)
+        cards = self.cards(self.context())
+        self.assertEqual(len(cards), 2)
+        self.assertIn(other["memory_id"], {c["memory_id"] for c in cards})
+        self.assertTrue(any("our project status" in c.get("summary", "") for c in cards))
+        self.assertFalse(self.cards(self.context(1)))
+
+    def test_later_segment_with_only_a_title_match_stays_available_as_fallback(self):
+        tail = self.source("Additional details.", kind="PublicMessageSegment", public_message_id="original")
+        self.assertEqual([c["memory_id"] for c in self.cards(self.context())], [tail["memory_id"]])
+
     def test_filtered_segments_do_not_consume_their_public_message_quota(self):
         other = self.source("edgefocus: independent public result.")
         kept = self.source("edgefocus: retained message segment.", kind="PublicMessageSegment", public_message_id="same-message")

@@ -499,6 +499,8 @@ Installation makes no administrator call and starts no historical scan. Observat
 
 **Conversation continuity:** Public requirements and final replies become searchable working history without publication approval. Long replies retain bounded segments. New conversations can receive a recent same-project, same-checkout handoff index without restoring old execution permissions. In Administrator settings, explicitly select **Organize conversation summaries** to review bounded windows using the shared model budget; an explicit task is no longer required. Summaries remain `model_reported` and do not publish formal knowledge. Partial output is not a completed delivery.
 
+When a query retrieves the same preview from a public reply and its first or last segment, automatic recall uses one slot for the pair. Later segments that match only an inherited title serve as fallbacks. Distinct conclusions can still appear together. Manual search retains the original records. Only displayed cards receive exposure receipts.
+
 **When review does not start:** Check the administrator diagnostic reason and phase: no increment, waiting for tools, unavailable CLI/model, shared budget, startup cooldown or an unknown prior call. A dispatch reservation is distinct from a started worker or model. Review currently launches the platform CLI; Antigravity's ordinary plugin works without `agy`, but its automatic administrator requires an available `agy` CLI.
 
 ## After installation
@@ -1503,12 +1505,14 @@ When Codex replaces a task and the `task_update` Post callback is missing, the p
 
 Two sections of `quality-report` help diagnose interruptions.
 
-- `codex_writer` shows the project's journal row count (`null` when unavailable) and cumulative slow-write counts and milliseconds in observe mode. Lock waits and in-transaction work before commit are measured separately for samples of at least 100 ms. `receipt_recovered` counts recovered tool receipts and `interrupt_recovered` counts recovered interrupts.
+- `codex_writer` shows the project's journal row count (`null` when unavailable) and cumulative slow-write counts and milliseconds in observe mode. Lock waits and in-transaction work before commit are measured separately for samples of at least 100 ms. `by_hook` lists hook types with slow samples. Older, unclassified samples remain in `lifetime`, so the groups may add up to less than the lifetime totals. `receipt_recovered` counts recovered tool receipts and `interrupt_recovered` counts recovered interrupts.
 - `task_continuity` checks up to 128 tasks in conversation order. It highlights active tasks with activity in the past 30 days and at least 15 minutes of silence when the last 32 events show root activity with no subsequent Stop or Interrupt. Late results and work summaries alone cannot trigger a hint. Check the host and background tools first. If interrupted, read the latest task through `session_context` in the original conversation. When needed, use `task_update` to explicitly pause or resume with the current task ID and write version. Inspection never closes, resumes or reruns a task.
 
 During upgrades, `release_changed` means the old hook and the current project installation passed separate checks but reference different releases. Review the updated hooks and reload the project connection. The old entry does not execute the replacement or capture this event. For `release_unverified`, check installation receipts and file integrity.
 
 The shared tool event handler for all three hosts sanitizes input and output before acquiring the SQLite writer lock. Event storage, work history and fault summaries reuse that result only within the callback. Fault summaries mask labeled session handles before clipping. The transaction still checks the session, execution decision and operation conflicts together with the evidence write. A long write by another process can still cause a busy response.
+
+Plain-text requests, replies and segments retain their checkout and source identities without resolving linked file roots for every segment. When Codex tool arguments specify neither a file target nor a working directory, the transaction can reuse that callback's empty file probe. Requests with paths still require a current root check. Tool receipts without arguments can recover file links from the matching operation and task.
 
 **Recover one historical delivery** with `python -B scripts/learning.py --workspace "D:\Projects\your-project" phase-recovery-plan`. The read-only preview covers up to 32 recent waiting stages in the current epoch. Narrow it with `--conversation ID` or `--phase-id ID`. For one approved, eligible entry use `phase-recovery-apply --phase-id ID --plan-id PLAN --confirm` in the same workspace. This rechecks the proof, associates the original Stop and seals the stage. Subsequent scheduled review can consume model quota under your existing policy.
 

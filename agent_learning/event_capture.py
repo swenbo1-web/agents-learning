@@ -7,6 +7,12 @@ import os
 import time
 
 
+HOOK_KINDS = frozenset({
+    "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+    "Stop", "Interrupt", "SubagentStart", "SubagentStop",
+})
+
+
 def tool_outcome(response):
     """先判断明确终态，session_id 只表示尚无终态的运行观察。"""
     if not isinstance(response, dict):

@@ -411,6 +411,44 @@ class CodexReceiptTests(unittest.TestCase):
         metrics = dict(self.r.db.execute("SELECT name,value FROM metrics WHERE project=?", (self.p,)))
         self.assertEqual(metrics["codex_writer_slow"], 1)
         self.assertGreaterEqual(metrics["codex_writer_wait_ms"], 100)
+        pre = inspect_quality(self.home, self.workspace)["projects"][0]["codex_writer"]["by_hook"]["PreToolUse"]
+        self.assertEqual(pre["writer_slow"], 1)
+        self.assertEqual(pre["writer_wait_ms"], metrics["codex_writer_wait_ms"])
+
+    def test_slow_transaction_breakdown_is_bounded_and_keeps_legacy_totals(self):
+        self.r._metric(self.p, "codex_writer_long", 3)
+        self.r._metric(self.p, "codex_writer_held_ms", 450)
+        with patch.object(receipts, "SLOW_MS", 10**9):
+            self.emit()
+        with patch.object(receipts, "time") as clock:
+            clock.monotonic.side_effect = [10., 10.003, 10.203]
+            self.emit("PostToolUse")
+        report = inspect_quality(self.home, self.workspace)
+        self.assertEqual(report["database_changes"], 0)
+        writer = report["projects"][0]["codex_writer"]
+        self.assertEqual(set(writer["by_hook"]), {"PostToolUse"})
+        post = writer["by_hook"]["PostToolUse"]
+        self.assertEqual(post["writer_long"], 1)
+        self.assertIn(post["writer_held_ms"], (199, 200))
+        self.assertEqual(post["writer_slow"], 0)
+        self.assertEqual(writer["lifetime"]["writer_long"], 4)
+        self.assertEqual(writer["lifetime"]["writer_held_ms"], 450 + post["writer_held_ms"])
+        self.assertNotIn("private", json.dumps(writer))
+
+    def test_writer_sample_boundaries_and_quiet_fast_path(self):
+        with self.r.transaction():
+            changes = self.r.db.total_changes
+            receipts._record_slow_writer(self.r, self.p, "Stop", 99, 99)
+            self.assertEqual(self.r.db.total_changes, changes)
+            receipts._record_slow_writer(self.r, self.p, "Stop", 100, 100)
+            receipts._record_slow_writer(self.r, self.p, "Stop", 50, 125)
+            receipts._record_slow_writer(self.r, self.p, "private-unrecognized", 110, 40)
+        metrics = dict(self.r.db.execute("SELECT name,value FROM metrics WHERE project=?", (self.p,)))
+        self.assertFalse(any("private" in name for name in metrics))
+        writer = inspect_quality(self.home, self.workspace)["projects"][0]["codex_writer"]
+        self.assertEqual(writer["by_hook"], {"Stop": {"writer_slow": 1, "writer_wait_ms": 100,
+                                                    "writer_long": 2, "writer_held_ms": 225}})
+        self.assertEqual(writer["lifetime"]["writer_wait_ms"], 210)
 
     def test_first_task_does_not_force_next_process_to_migrate_under_writer(self):
         from agent_learning.runtime_storage import storage_ready
@@ -530,6 +568,88 @@ class CodexReceiptTests(unittest.TestCase):
         expected["expected_write_version"] = paused["write_version"]
         resumed = self.r.task_update(self.p, "thread", "work", resume=True, **expected)
         self.assertEqual(resumed["status"], "active")
+
+    def test_targetless_callbacks_do_not_resolve_roots_again_under_the_writer(self):
+        from agent_learning import work_memory, workspace_links
+        roots = workspace_links.file_workspace_roots
+        visits = []
+        def check(*args):
+            visits.append(self.r.db.in_transaction)
+            return roots(*args)
+        with patch.object(work_memory, "file_workspace_roots", check), patch.object(workspace_links, "file_workspace_roots", check):
+            self.emit(tool_input={"command": "git status"})
+            self.emit("PostToolUse", tool_input={"command": "git status"})
+        self.assertNotIn(True, visits)
+        observations = list(self.r.db.execute("SELECT target_count,reasons FROM work_file_observations"))
+        self.assertEqual(len(observations), 2)
+        for count, reasons in observations:
+            self.assertEqual(count, 0)
+            self.assertEqual(json.loads(reasons), {"unsupported_arguments": 1})
+
+    def test_inputless_post_still_uses_the_matching_pre_path_and_observes_the_new_size(self):
+        target = self.workspace / "target.txt"
+        target.write_text("first", encoding="utf-8")
+        self.emit(tool_name="read", tool_input={"path": "target.txt"})
+        target.write_text("new size", encoding="utf-8")
+        self.emit("PostToolUse", tool_name="read", tool_input={})
+        rows = self.r.db.execute("SELECT e.type,l.relative_path,l.version FROM events e JOIN work_file_links l "
+                                 "ON e.project=l.project AND e.id=l.event_id ORDER BY e.rowid")
+        self.assertEqual([(kind, path, json.loads(version)["size"]) for kind, path, version in rows],
+                         [("PreToolUse", "target.txt", 5), ("PostToolUse", "target.txt", 8)])
+
+    def test_long_text_callbacks_preserve_all_segments_without_resolving_file_roots_per_segment(self):
+        from agent_learning import work_memory
+        text = "example project evidence " * 480
+        self.assertEqual(len(text), 12000)
+        # UserPromptSubmit separately checks previous file exposures during
+        # retrieval. Count only the projection path of the incoming records.
+        project_files = self.r._work_file_projection
+        visits = []
+        def project(*args, **kwargs):
+            with patch.object(work_memory, "file_workspace_roots", wraps=work_memory.file_workspace_roots) as roots:
+                links = project_files(*args, **kwargs)
+                visits.append(roots.call_count)
+                return links
+        with patch.object(self.r, "_work_file_projection", project):
+            self.emit("UserPromptSubmit", prompt=text, turn_id="long")
+            self.emit("Stop", last_assistant_message=text, turn_id="long")
+        self.assertEqual(visits, [0] * 22)
+        rows = self.r.db.execute("SELECT e.type,m.workspace_key=c.checkout_key AS same_checkout,"
+            "json_extract(m.body,'$.public_message_id') AS parent FROM events e JOIN work_memories m "
+            "ON e.id=m.event_id AND e.project=m.project JOIN work_event_checkouts c "
+            "ON c.project=m.project AND c.event_id=m.event_id WHERE e.project=?", (self.p,)).fetchall()
+        self.assertEqual(sum(row["type"] == "PublicMessageSegment" for row in rows), 20)
+        self.assertEqual(len(rows), 22)
+        self.assertEqual(len({row["parent"] for row in rows}), 2)
+        self.assertTrue(all(row["same_checkout"] for row in rows))
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM work_file_links").fetchone()[0], 0)
+
+    def test_public_callback_with_structured_file_fields_keeps_the_file_projection(self):
+        (self.workspace / "target.txt").write_text("test", encoding="utf-8")
+        self.emit("Stop", last_assistant_message="report", tool_name="read", tool_input={"path": "target.txt"})
+        self.assertEqual([r[0] for r in self.r.db.execute("SELECT relative_path FROM work_file_links")],
+                         ["target.txt"])
+
+    def test_zero_targets_after_rejected_cwd_are_rechecked_when_root_becomes_available(self):
+        from agent_learning import work_file_diagnostics
+        linked = self.workspace.parent / "new-root"
+        linked.mkdir()
+        (linked / "test.py").write_text("test", encoding="utf-8")
+        self.r.project(linked)
+        self.r.close()
+        self.r = Runtime(self.home, config={"linked_workspaces": {self.p: [str(linked.resolve())]}})
+        self.addCleanup(self.r.close)
+        # Only a root already approved at startup can become available again.
+        self.r.config["linked_workspaces"] = {}
+        probe = work_file_diagnostics.probe_tool_files
+        def bind(runtime, project, workspace, raw, capture):
+            probe(runtime, project, workspace, raw, capture)
+            self.assertEqual(capture.file_probe[1]["reasons"], {"outside_workspace": 1})
+            runtime.config["linked_workspaces"] = {self.p: [str(linked.resolve())]}
+        with patch.object(work_file_diagnostics, "probe_tool_files", bind):
+            self.emit(tool_input={"command": "cat test.py", "workdir": str(linked)})
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM work_file_links").fetchone()[0], 1)
+        self.assertEqual(self.r.db.execute("SELECT accepted_count FROM work_file_observations").fetchone()[0], 1)
 
     def test_patch_file_checks_run_once_outside_writer_and_do_not_sample_recovery_time(self):
         from agent_learning import work_files

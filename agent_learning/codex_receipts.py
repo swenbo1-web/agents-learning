@@ -22,6 +22,7 @@ LIMIT = 512
 BATCH = 8
 TTL = 86400
 SLOW_MS = 100
+WRITER_METRICS = ("writer_slow", "writer_wait_ms", "writer_long", "writer_held_ms")
 _APP_ID = 0x414C5231  # ALR1, independent of the main database schema.
 _HASH = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[a-zA-Z0-9_.:-]{1,120}")
@@ -355,6 +356,25 @@ def _recover(runtime, project, raw, binding, owner, rows, operation, capture):
             runtime._metric(project, "codex_interrupt_recovered")
 
 
+def _record_slow_writer(runtime, project, kind, wait_ms, held_ms):
+    """Keep legacy totals and the bounded per-hook breakdown in one statement."""
+    if wait_ms < SLOW_MS and held_ms < SLOW_MS:
+        return
+    from .event_capture import HOOK_KINDS
+    values = {}
+    if wait_ms >= SLOW_MS:
+        values.update(writer_slow=1, writer_wait_ms=wait_ms)
+    if held_ms >= SLOW_MS:
+        values.update(writer_long=1, writer_held_ms=held_ms)
+    # No session, tool, or arbitrary input in metric names.
+    suffixes = ("", "_" + kind) if kind in HOOK_KINDS else ("",)
+    rows = [(project, "codex_" + name + suffix, value)
+            for name, value in values.items() for suffix in suffixes]
+    runtime.db.execute("INSERT INTO metrics VALUES " + ",".join(["(?,?,?)"] * len(rows))
+                       + " ON CONFLICT(project,name) DO UPDATE SET value=value+excluded.value",
+                       [field for row in rows for field in row])
+
+
 @contextmanager
 def event_transaction(runtime, project, raw, binding, operation, capture):
     """Acknowledge a batch only after its primary transaction has committed."""
@@ -409,12 +429,7 @@ def event_transaction(runtime, project, raw, binding, operation, capture):
             yield
             held_ms = int((time.monotonic() - acquired) * 1000)
             try:
-                if wait_ms >= SLOW_MS:
-                    runtime._metric(project, "codex_writer_slow")
-                    runtime._metric(project, "codex_writer_wait_ms", wait_ms)
-                if held_ms >= SLOW_MS:
-                    runtime._metric(project, "codex_writer_long")
-                    runtime._metric(project, "codex_writer_held_ms", held_ms)
+                _record_slow_writer(runtime, project, raw["hook_event_name"], wait_ms, held_ms)
             except sqlite3.Error:
                 if not runtime.db.in_transaction:
                     raise

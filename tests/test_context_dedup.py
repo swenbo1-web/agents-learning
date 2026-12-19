@@ -215,6 +215,25 @@ class ContextDedupTests(unittest.TestCase):
         self.assertEqual(self.formal_cards(self.context()), [])
         self.assertEqual(self.formal_cards(self.context("continue")), [])
 
+    def test_long_delivery_does_not_repeat_as_a_budget_trimmed_index_beside_formal_cards(self):
+        formal = set()
+        for index, content in enumerate(("dedupfocus use the recorded ledger ordering.",
+                                         "dedupfocus require an explicit partition number.")):
+            item, _ = self.published(self.source(content, capture=False), content=content,
+                title=f"dedupfocus recorded fact {index}", limitations="Verify against current results.")
+            formal.add(item["knowledge_id"])
+        self.source("Recorded status of the instrumentation and ledger tracking for the reporting layout\n"
+                    "dedupfocus experiment completed.\n" + "Other details. " * 150)
+        initial = self.context()
+        self.assertEqual(describe(self.context())["cards"], [])
+        for text in (initial, self.context(compact=True)):
+            self.assertEqual({card["knowledge_id"] for card in self.formal_cards(text)}, formal)
+            cards = describe(text)["cards"]
+            self.assertCountEqual([card["kind"] for card in cards], ["formal", "formal", "work_summary"])
+            self.assertIn("experiment completed", self.work_cards(text)[0]["summary"])
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM work_exposures WHERE project=? AND conversation=?",
+                                          (self.p, self.conversation)).fetchone()[0], 1)
+
     def test_real_compaction_revalidates_and_restores_formal_body(self):
         formal, _ = self.published()
         self.context()
