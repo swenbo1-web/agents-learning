@@ -26,7 +26,61 @@ _APP_ID = 0x414C5231  # ALR1, independent of the main database schema.
 _HASH = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[a-zA-Z0-9_.:-]{1,120}")
 _TOOLS = {"PreToolUse", "PostToolUse"}
+_TASK_UPDATE = "mcp__agent_learning__task_update"
 _ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, OverflowError, RecursionError)
+
+
+def switch_pre_event(runtime, previous, input_digest):
+    """Bind a committed MCP task replacement to one exact native request, never by time."""
+    rows = runtime.db.execute(
+        "SELECT e.id,e.tool_input_digest FROM operations o JOIN events e ON e.id=o.last_event "
+        "WHERE o.project=? AND o.conversation=? AND o.task_id=? AND o.task_revision=? AND o.state='started' "
+        "AND o.task_write_version=? AND o.execution_epoch=? AND o.host_epoch=? AND o.tool_name=? "
+        "AND o.agent IS NULL AND o.assignment_id IS NULL AND o.conflict=0 AND o.observation='unknown' "
+        "AND o.decision IN ('allowed','observed') AND e.project=o.project AND e.conversation=o.conversation "
+        "AND e.operation=o.id AND e.type='PreToolUse' AND e.outcome='unknown' AND e.agent IS NULL "
+        "AND e.assignment_id IS NULL AND e.task_id=o.task_id AND e.task_revision=o.task_revision "
+        "AND e.task_write_version=o.task_write_version AND e.execution_epoch=o.execution_epoch LIMIT 2",
+        (previous["project"], previous["conversation"], previous["id"], previous["revision"],
+         previous["write_version"], previous["execution_epoch"], runtime.session_epoch(), _TASK_UPDATE)
+    ).fetchall()
+    if len(rows) == 1 and rows[0]["tool_input_digest"] == input_digest:
+        return rows[0]["id"]
+    return None
+
+
+def reconcile_task_switch(db, event, turn, epoch):
+    """A later root call proves progress, not the missing Post's outcome."""
+    if not isinstance(turn, str) or not turn.strip() or len(turn) > 250 or not event["task_write_version"]:
+        return
+    # A replacement can append two phase markers. Never search older turns
+    # for a plausible match or sweep unrelated, parallel or background work.
+    rows = db.execute(
+        "SELECT rowid,id,type FROM events INDEXED BY events_scope WHERE project=? AND conversation=? "
+        "ORDER BY created DESC,rowid DESC LIMIT 5", (event["project"], event["conversation"])).fetchall()
+    if not rows or rows[0]["id"] != event["id"]:
+        return
+    offset = 1
+    for marker in ("PhaseRequestContext", "PhaseWindowStarted"):
+        if offset < len(rows) and rows[offset]["type"] == marker:
+            offset += 1
+    if len(rows) < offset + 2 or rows[offset]["type"] != "TaskUpdate" or rows[offset+1]["type"] != "PreToolUse":
+        return
+    update, pre = rows[offset:offset+2]
+    if any(new["rowid"] <= old["rowid"] for new, old in zip(rows[:offset+1], rows[1:])):
+        return
+    db.execute(
+        "UPDATE operations SET state='unknown' WHERE project=? AND conversation=? AND host_epoch=? "
+        "AND id=(SELECT operation FROM events WHERE id=? AND type='PreToolUse' AND outcome='unknown' "
+        "AND json_valid(payload) AND json_extract(payload,'$.turn_id')=? AND json_extract(payload,'$.host_epoch')=? "
+        "AND json_extract(payload,'$.tool_name')=?) AND last_event=? AND tool_name=? "
+        "AND agent IS NULL AND assignment_id IS NULL AND state='started' AND observation='unknown' "
+        "AND conflict=0 AND decision IN ('allowed','observed') AND task_id<>? AND task_write_version=? "
+        "AND EXISTS(SELECT 1 FROM events WHERE id=? AND type='TaskUpdate' AND outcome='unknown' "
+        "AND task_id=? AND task_write_version=? AND json_valid(payload) AND json_extract(payload,'$.switch_pre_event')=?)",
+        (event["project"], event["conversation"], epoch, pre["id"], turn, epoch, _TASK_UPDATE,
+         pre["id"], _TASK_UPDATE, event["task_id"], event["task_write_version"] - 1,
+         update["id"], event["task_id"], event["task_write_version"], pre["id"]))
 
 
 class ReceiptStaged(Exception):

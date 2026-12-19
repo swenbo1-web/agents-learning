@@ -1558,6 +1558,10 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
                                 (project, operation, conversation, task_id, task_revision,
                                  agent_id, state, event["id"], epoch, task_write_version, execution_epoch, assignment_id,
                                  decision, observation, int(conflict), fixed_tool_name))
+            if (fresh and native_tool and kind == "PreToolUse" and not agent_id and operation
+                    and not binding and not denied and task and task["status"] == "active"):
+                from .codex_receipts import reconcile_task_switch
+                reconcile_task_switch(self.db, event, turn, epoch)
             if fresh and kind == "PostToolUse":
                 self._capture_tool_case(project, conversation, agent_id, event, outcome, raw,
                                         {"id": task_id, "revision": task_revision}, source, epoch, operation, tool_capture)

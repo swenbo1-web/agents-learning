@@ -22,7 +22,7 @@ def _contract_scope(scope):
 class TaskControlMixin:
     def task_update(self, project, conversation_id, goal, scope=None, expected_revision=None, status=None,
                     new_task=False, context_handle=None, expected_epoch=None, *, expected_task_id=None,
-                    expected_write_version=None, resume=False):
+                    expected_write_version=None, resume=False, _switch_input_digest=None):
         # 延迟导入避免 Runtime 组合本 mixin 时形成循环依赖。
         from .execution import validate_scope
         from .runtime import ContractError, TASK_STATUSES, clean, encode
@@ -113,9 +113,15 @@ class TaskControlMixin:
             self.db.execute("INSERT INTO task_result_states VALUES(?,?,?,?,?)",
                             (project, task_id, next_revision, next_write_version,
                              encode({"result": effective_scope["result"]} if "result" in effective_scope else {})))
-            self._event(project, conversation_id, "TaskUpdate",
-                        {"goal": goal, "scope": effective_scope, "status": effective_status,
-                         "write_version": next_write_version, "execution_epoch": execution_epoch},
+            update = {"goal": goal, "scope": effective_scope, "status": effective_status,
+                      "write_version": next_write_version, "execution_epoch": execution_epoch}
+            if (self.host == "codex" and new_task and previous and context_handle
+                    and _switch_input_digest and effective_status == "active"):
+                from .codex_receipts import switch_pre_event
+                pre = switch_pre_event(self, previous, _switch_input_digest)
+                if pre:
+                    update["switch_pre_event"] = pre
+            self._event(project, conversation_id, "TaskUpdate", update,
                         task_id=task_id, task_revision=next_revision)
             if changed_contract:
                 from .automatic_relevance import AWAITING_GOAL, GOAL_READY

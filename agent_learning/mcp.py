@@ -572,7 +572,12 @@ class Server:
             body = {key: value for key, value in args.items() if key != "context_handle"}
             body["conversation_id"] = context["conversation_id"]
             body.update(context_handle=handle, expected_epoch=self.epoch)
-            if name == "task_update": return r.task_update(p, **body)
+            if name == "task_update":
+                if r.host == "codex" and args.get("new_task") and args.get("expected_task_id"):
+                    # Match the native Pre input, before adding connection-derived fields.
+                    from .runtime import clean, digest
+                    body["_switch_input_digest"] = digest(clean(args))
+                return r.task_update(p, **body)
             return r.feedback(p, **body)
         if name == "learning_status":
             if args.get("view") == "summary":
