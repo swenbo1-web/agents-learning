@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 import math
+import os
 import re
 import sqlite3
 import time
@@ -11,6 +12,11 @@ import time
 from .context_storage import trim_owner_history
 
 DEFER_SECONDS = 30
+SCRATCH_DEFER_SECONDS = 180
+_SCRATCH_PATH = re.compile(
+    r"^(?:\.?(?:tmp|temp|scratch)|build/local|saved/(?:temp|tmp|[a-z][\w.-]{0,63}[-_]20[0-9]{6}))/",
+    re.I)
+_SCRATCH_LINK_LIMIT = 32
 MAX_FILE_VIEWS = 4
 _IDENTITY_RECEIPT = re.compile(
     r"identity:v2:([0-9a-f]{64}):([0-9a-f]{64}):([0-9]{1,19}):"
@@ -263,11 +269,71 @@ def file_notice(item):
             and isinstance(item.get("file_state"), dict) and bool(item["file_state"]))
 
 
-def _single_write_target(item):
+def _single_write_target(item, *, states=("unknown",)):
     files = item.get("files", ())
-    return (item.get("type") == "file_change" and item.get("state") == "unknown"
+    return (item.get("type") == "file_change" and item.get("state") in states
             and item.get("validation_level") == "tool_observed" and item.get("files_count") == len(files) == 1
             and files[0].get("relation") == "write_target")
+
+
+def scratch_target(item):
+    """Only ordinary, fully checked changes to one temporary write target."""
+    if (not _single_write_target(item, states=("unknown", "succeeded", "call_completed"))
+            or not file_notice(item) or item.get("file_projection_incomplete")
+            or not item.get("file_observation", {}).get("complete")
+            or item.get("_source_risk_kind") or not item.get("file_state_metadata_changed")):
+        return None
+    file = item["files"][0]
+    return file if _SCRATCH_PATH.match(file.get("relative_path") or "") else None
+
+
+def _scratch_writes(runtime, project, conversation, task, checkout, path):
+    """Bounded evidence of a task-local scratch file, never proof of authorship.
+
+    Require an unavailable -> observed pair followed by another edit. A
+    different writer, incomplete operation or oversized history opts out.
+    """
+    rows = runtime.db.execute(
+        "SELECT l.relation,l.version,e.rowid AS seq,e.id,e.type,e.operation,e.conversation,e.agent,"
+        "e.assignment_id,e.task_id,e.task_revision,e.outcome,o.host_epoch,o.decision,o.observation,"
+        "o.conflict,o.last_event FROM work_file_links l INDEXED BY work_files_target "
+        "LEFT JOIN events e ON e.project=l.project AND e.id=l.event_id "
+        "LEFT JOIN operations o ON o.project=l.project AND o.id=e.operation "
+        "AND o.conversation=e.conversation AND o.task_id=e.task_id AND o.task_revision=e.task_revision "
+        "AND o.agent IS e.agent AND o.assignment_id IS e.assignment_id "
+        "WHERE l.project=? AND l.checkout_key=? AND l.path_key=? LIMIT ?",
+        (project, checkout, os.path.normcase(path), _SCRATCH_LINK_LIMIT + 1)).fetchall()
+    if not 4 <= len(rows) <= _SCRATCH_LINK_LIMIT:
+        return set()
+    epoch = runtime.session_epoch()
+    posts, pending = set(), None
+    for row in sorted(rows, key=lambda r: r["seq"] or 0):
+        if row["relation"] == "read_target":
+            continue
+        if (row["relation"] != "write_target" or row["conversation"] != conversation
+                or row["agent"] is not None or row["assignment_id"] is not None
+                or row["task_id"] != task["id"] or row["task_revision"] != task["revision"]
+                or not row["operation"] or row["host_epoch"] != epoch or row["conflict"] != 0
+                or row["decision"] not in {"observed", "allowed"}
+                or row["outcome"] not in {"unknown", "succeeded", "call_completed"}
+                or row["observation"] not in {"unknown", "succeeded", "call_completed"}):
+            return set()
+        version = json.loads(row["version"])
+        status = version.get("status") if isinstance(version, dict) else None
+        if status == "stat_observed" and not all(type(version.get(k)) is int and version[k] >= 0
+                                                  for k in ("size", "mtime_ns")):
+            return set()
+        if row["type"] == "PreToolUse" and not pending:
+            if status != ("stat_observed" if posts else "unavailable"):
+                return set()
+            pending = row["operation"]
+        elif (row["type"] == "PostToolUse" and row["operation"] == pending
+              and row["last_event"] == row["id"] and status == "stat_observed"):
+            posts.add(row["id"])
+            pending = None
+        else:
+            return set()
+    return posts if not pending and len(posts) >= 2 else set()
 
 
 def _visible_write_recheck(item, card):
@@ -477,6 +543,7 @@ class FileNoticeGate:
         self._pathless_update_keys = None
         self._resolved_pathless_updates = []
         self._resolved_uncertainties = []
+        self._scratch_sources = {}
         self.file_rotation = None
         self.fresh_query = fresh_query.casefold() if fresh_query is not None else None
 
@@ -894,6 +961,32 @@ class FileNoticeGate:
 
     def deferred(self, item):
         return self._pending(item) is None
+
+    def defer_scratch(self, path, previous_version, task, event_id):
+        """Batch passive stat changes only after an actual same-scope warning.
+
+        Never advance an exposure here. The first eligible check after the
+        fixed interval, a focused lookup or recovery sees the latest state.
+        """
+        if self.agent or self.delivery != "persistent" or not self.observer_checkout:
+            return False
+        try:
+            scope = self._index_scope()
+            if scope is None:
+                return False
+            receipt = self.r.db.execute("SELECT created FROM work_notice_delivery "
+                "WHERE project=? AND scope=? AND path_key=?",
+                (self.project, scope, self._version_key(path, previous_version))).fetchone()
+            if not receipt or not 0 <= time.time() - receipt[0] < SCRATCH_DEFER_SECONDS:
+                return False
+            if path not in self._scratch_sources:
+                if len(self._scratch_sources) >= 4:
+                    return False
+                self._scratch_sources[path] = _scratch_writes(
+                    self.r, self.project, self.conversation, task, self.observer_checkout, path)
+            return event_id in self._scratch_sources[path]
+        except (sqlite3.Error, TypeError, ValueError):
+            return False
 
     def _pending(self, item):
         if pending_source_risk(item):

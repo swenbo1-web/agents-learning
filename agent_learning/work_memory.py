@@ -837,6 +837,25 @@ def _passive_foreign_write(row, item, focus_id, observer, paths, query):
                     and not _file_named(f["relative_path"], query) for f in item["files"]))
 
 
+def _defer_scratch_notice(row, item, task, previous, focus_paths, query, gate):
+    """Match the displayed task, checkout and source before consulting its write history."""
+    from .work_notice_delivery import scratch_target
+    file = scratch_target(item)
+    if (not file or task["status"] != "active" or row["shown_method"] != "hook"
+            or row["shown_delivery"] != "persistent" or row["workspace_key"] != gate.observer_checkout
+            or row["conversation"] != gate.conversation or row["agent"] is not None
+            or row["task_id"] != task["id"] or row["task_revision"] != task["revision"]
+            or item.get("source_event_refs") != [row["event_id"]] or len(previous) != 1
+            or not gate.observer_checkout or file.get("checkout_key") != gate.observer_checkout):
+        return False
+    path = file["relative_path"]
+    if (path not in previous or item["_previous_file_status"].get(path) != "stat_observed"
+            or _file_focus_key(file) in focus_paths or _file_named(path, query)
+            or not _same_exposure_task(row["shown_task"], task)):
+        return False
+    return gate.defer_scratch(path, previous[path], task, row["event_id"])
+
+
 def _unrelated_prior_notice(row, item, task_id, focus_paths, query, *, repeated_summary=False,
                             task=None, observer=None, previous_checkout=None, fresh_query=None):
     """Keep passive file changes pending for a task that actually uses the source."""
@@ -1911,7 +1930,8 @@ class WorkMemoryMixin:
         return {"recorded": count, "delivery": delivery, "model_read_confirmed": False}
 
     def work_exposure_updates(self, project, conversation, agent_id=None, limit=3, *, workspace=None,
-                              _notice_gate=None, _focus_paths=(), _focus_query="", context_epoch=None):
+                              _notice_gate=None, _focus_paths=(), _focus_query="", context_epoch=None,
+                              _passive_tool=False):
         from .work_notice_delivery import mark_file_transition, canonical_file_states, pending_source_risk
         result, risks, ordinary = [], [], []
         from .work_file_rotation import FileCheckRotation
@@ -2012,6 +2032,9 @@ class WorkMemoryMixin:
                 if source_changed or file_changed:
                     if _notice_gate is not None and _notice_gate.deferred(item):
                         continue  # Deferred ordinary notices cannot occupy a risk update's slot.
+                    if (_passive_tool and focus_id and not source_changed
+                            and _defer_scratch_notice(row, item, task, old_files, _focus_paths, focus_query, _notice_gate)):
+                        continue
                     repeated = (focus_id and str(prior).startswith("summary:")
                                 and prior == _notice_gate.summary_uncertainty_token(item))
                     if _unrelated_prior_notice(row, item, focus_id, _focus_paths, focus_query,
@@ -2057,6 +2080,7 @@ class WorkMemoryMixin:
             result = self.work_exposure_updates(project, conversation, agent_id, limit=limit, workspace=workspace,
                                                 _notice_gate=_notice_gate, _focus_query=applicability_query or query,
                                                 context_epoch=context_epoch,
+                                                _passive_tool=file_only and not compact,
                                                 _focus_paths={_file_focus_key(link) for link in links})
             if not handoff_only and not links and not query.strip() and workspace and not file_only:
                 # AG 下一次 invocation 无工具参数，仅使用本会话/agent近期明确目标。

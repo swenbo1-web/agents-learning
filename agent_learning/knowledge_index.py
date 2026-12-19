@@ -8,7 +8,7 @@ import sqlite3
 import time
 from .query_language import LANGUAGE_VERSION, canonical_text, recall_terms, matched_labels
 from .automatic_relevance import (BACKGROUND_SUMMARY_AGE, automatic_action_plan, automatic_state_exclusion,
-                                  generic_action_overlap, report_expiry)
+                                  data_preservation_order, generic_action_overlap, preservation_parts, report_expiry)
 from .semantic_retrieval import SemanticRetrievalMixin
 from .knowledge_topics import focused_settings, topic_body
 from .solution_scope import (active_solution_focus, edition_anchor, named_query, reordered_issue, requested_edition,
@@ -45,8 +45,8 @@ _MAX_QUERY_CHARS = 65536
 _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
-_MATCH_POLICY_VERSION = 27
-_RANK_POLICY_VERSION = 6
+_MATCH_POLICY_VERSION = 28
+_RANK_POLICY_VERSION = 7
 _RECHECK_LOOKAHEAD = 8
 _RECALL_POLICY_VERSION = 1
 _TOOL_FIELDS = {"exit_code", "return_code", "returncode", "is_error", "tool_response", "tool_name"}
@@ -193,10 +193,21 @@ def normalized_query_plan(query):
                       and (bool(anchors) or not diagnostics["input_truncated"]))
     diagnostics["automatic_safe"] = automatic_safe
     named = _named_query(scanned, anchors)
+    intent = automatic_action_plan(scanned, specific=bool(named["specific"]))
+    parts = preservation_parts(scanned) if automatic_safe and not terms_truncated else None
+    if parts:
+        # Do not add terms or relax the original identifier checks.
+        request, subject, secondary = (sorted(set(selected).intersection(_query_terms(part)[0]))
+                                       for part in parts)
+        subject = [t for t in subject if len(t) > 1]
+        secondary = [t for t in secondary if len(t) > 1]
+        if request and subject and secondary:
+            intent["preservation"] = {"request": request, "subject": subject, "secondary": secondary,
+                                      "protect_data": data_preservation_order(scanned)}
     return {"terms": selected, "meaningful": meaningful,
             "named_query": named,
             "focused_settings": focused_settings(query, _GENERIC_TOOL_NAMES),
-            "automatic_intent": automatic_action_plan(scanned, specific=bool(named["specific"])),
+            "automatic_intent": intent,
             "recall_terms": recall_terms(selected, terms), "language_version": LANGUAGE_VERSION,
             "exact_anchors": anchors, "automatic_safe": automatic_safe,
             "query_diagnostics": diagnostics,
@@ -262,7 +273,8 @@ def _match_values(body_json, query_weights, denominator, *, _ranking=False):
         topic_coverage = sum(query_weights[token] for token in topical) / denominator
         specificity = len(topical) / max(1, len(positive_terms))
         return (*values, (topic_coverage, specificity),
-                {"body": body, "topic": topic, "positive": topic_positive, "matches": topic_matches})
+                {"body": body, "topic": topic, "positive": topic_positive,
+                 "topical": topical, "matches": topic_matches})
     return values
 
 
@@ -298,6 +310,16 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
     body, positive_body, positive = analysis["body"], analysis["topic"], analysis["positive"]
     positive_matches = analysis["matches"]
     positive_coverage = sum(query_weights[token] for token in positive_matches) / denominator
+    preservation = (_intent or {}).get("preservation")
+    if preservation and positive_coverage < 0.65:
+        # A long side condition must not dilute a clear direct match. Require
+        # the entire subject in the positive title/body and the usual request
+        # coverage. A lone word, metadata or a restriction cannot do this.
+        subject, request = preservation["subject"], preservation["request"]
+        if (len(subject) >= 2 and analysis["topical"].issuperset(subject)
+                and all(t in query_weights for t in request)):
+            positive_coverage = sum(query_weights[t] for t in request if t in positive_matches) / sum(
+                query_weights[t] for t in request)
     strong = [token for token in positive_matches if len(token) > 1]
     anchors = ([word for word in _exact_anchors(query) if word in query_weights]
                if _anchors is None else _anchors)
@@ -399,6 +421,12 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
     # Review-packet comparison still needs these records for deduplication.
     if _intent:
         exclusion = automatic_state_exclusion(body, _intent, action_overlap=action_overlap)
+        if (not exclusion and preservation and positive.isdisjoint(preservation["subject"])
+                and not positive.isdisjoint(preservation["secondary"])
+                and not (preservation["protect_data"] and any(
+                    data_preservation_order(positive_body[field]) for field in ("title", "content")
+                    if isinstance(positive_body.get(field), str)))):
+            exclusion = "preservation_only"
         if exclusion:
             result.update(auto_eligible=False, auto_exclusion_reason=exclusion)
     if scope_result in ("subject_mismatch", "edition_mismatch"):
@@ -653,6 +681,11 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
             page_state = {}
             from_cache = references is not None
             age_boundary = time.time() - BACKGROUND_SUMMARY_AGE
+            preservation = plan["automatic_intent"].get("preservation") if _automatic else None
+            def primary_hits(values):
+                return (len(values[4]["topical"].intersection(preservation["subject"]))
+                        if preservation and len(values) > 4 else 0)
+
             def lexical_order(row):
                 values = analyze(row)
                 exact = all(anchor in values[2] for anchor in plan["exact_anchors"])
@@ -668,7 +701,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                 # When coverage ties, prefer the requested edition before
                 # applying the limit. Keep all variants available for inspection.
                 preferred = preference is not None and requested_edition(values[4]["body"], preference)
-                return (-int(exact), -values[3][0], historical, -values[1], -int(preferred),
+                return (-int(exact), -primary_hits(values), -values[3][0], historical, -values[1], -int(preferred),
                         -values[3][1], -values[0], row["id"])
             if references is None:
                 rows = lexical_rows(self.db, project, recall_plan, filters, diagnostics=page_state)
@@ -681,7 +714,8 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                     def fusion(identity):
                         return (1 / (60 + lexical_ranks[identity]) if identity in lexical_ranks else 0) + (
                             1 / (60 + semantic_matches[identity]["rank"]) if identity in semantic_matches else 0)
-                    rows = sorted(merged.values(), key=lambda row: (-fusion(row["id"]), row["id"]))
+                    rows = sorted(merged.values(), key=lambda row: (
+                        -primary_hits(analyze(row)) if preservation else 0, -fusion(row["id"]), row["id"]))
             # 正文及来源都在同一快照读取，禁止通过 read() 跳转到刚发布的新修订。
             items = []
             deferred = []

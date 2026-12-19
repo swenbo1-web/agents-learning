@@ -158,6 +158,40 @@ def has_constraint(text):
     return bool(_CONSTRAINT.search(text))
 
 
+# Only a separate, unambiguous retention clause is secondary. In particular,
+# "keep X" may itself be the task and "keep X and fix Y" has two subjects.
+_PRESERVE = re.compile(
+    r"(?:(?:同时|并且?|仍然?|务必|需要|必须)?(?:保留(?!字(?!段)|时间|期限)|保持(?=.+不变$))"
+    r"|(?:(?:and|while)\s+)?(?:keep(?:ing)?|preserv(?:e|ing))\s+)(.+)", re.I)
+_OTHER_REQUEST = re.compile(
+    r"并(?!发|行)|同时|然后|是否|如何|为什么|怎么|异常|失败|报错|依旧|仍然|需要|修复|优化|检查|核对|验证|调整"
+    r"|^(?=[a-z]+ing\b)(?:" + _EN_ACTIONS + r")\b"
+    r"|\b(?:and|but|then|why|how|when|if|also|fails?|errors?|broken|not)\b", re.I)
+
+
+def preservation_parts(query):
+    """Separate a concrete request from its preservation clause for ranking."""
+    if (len(query) > 2048 or not re.search(r"保留|保持|\b(?:keep|preserv)", query, re.I)
+            or any(c in query for c in ('`', '"', "“", "「", ">", "?", "？"))):
+        return None
+    parts = [s.strip() for s in re.split(r"[,，;；。\n]|[.](?=\s|$)", query) if s.strip()]
+    if len(parts) < 2:
+        return None
+    primary, preserved = [], []
+    for part in parts:
+        match = _PRESERVE.fullmatch(part)
+        if not match:
+            primary.append(part)
+        elif _OTHER_REQUEST.search(match[1]):
+            return None
+        else:
+            preserved.append(match[1])
+    main = " ".join(primary)
+    if not preserved or not _ACTION.search(main):
+        return None
+    return main, _ZH_GENERIC.sub(" ", _EN_GENERIC.sub(" ", main)), " ".join(preserved)
+
+
 # A shared four-character object can qualify by itself in a long Chinese
 # request. Only disambiguate it when both sides identify an exclusive use.
 _WASTE_DATA = re.compile(r"(?:垃圾|冗余|无用|多余|无关)数据|\b(?:junk|unnecessary|redundant|irrelevant) data\b", re.I)
