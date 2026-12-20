@@ -8,6 +8,8 @@ import sqlite3
 import time
 
 from .host_sessions import HOSTS, host_scope_key, scope_owns_conversation
+from .install_update import safe_path
+from .runtime import ContractError
 from .runtime_storage import STORAGE_SCHEMA
 
 
@@ -23,7 +25,11 @@ _AG = ("AntigravityPreInvocation", "AntigravityPostInvocation", "AntigravityPubl
 def _project(db, workspace):
     # Resolve registered parents by primary key. Worktree aliases sharing a
     # project also share the risk of interrupting an ongoing turn.
-    path = Path(workspace)
+    # Never interpret a relative receipt against the installer's current directory.
+    if not Path(workspace).is_absolute():
+        return None
+    # Runtime registers resolved paths. Windows may pass an 8.3 alias here.
+    path = safe_path(workspace)
     for parent in (path, *path.parents):
         row = db.execute("SELECT project FROM project_paths WHERE path=?",
                          (os.path.normcase(str(parent)),)).fetchone()
@@ -102,8 +108,15 @@ def upgrade_activity(home, host, receipt):
             db.execute("PRAGMA trusted_schema=OFF")
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             db.execute("BEGIN")
-            state, reason = _observe(db, host, paths, deadline)
-    except (OSError, sqlite3.Error):
+            try:
+                state, reason = _observe(db, host, paths, deadline)
+            except sqlite3.DatabaseError as exc:
+                # Some older SQLite builds reject the existing JSON indexes.
+                # Keep this same read transaction, trust settings and deadline.
+                from .storage_snapshot import load_legacy_json_catalog
+                load_legacy_json_catalog(db, exc)
+                state, reason = _observe(db, host, paths, deadline)
+    except (OSError, sqlite3.Error, ContractError):
         state, reason = "unknown", "database_unavailable"
     return {"state": state, "reason": reason, "scope": "bound_projects" if paths else "host",
             "lookback_seconds": LOOKBACK_SECONDS}

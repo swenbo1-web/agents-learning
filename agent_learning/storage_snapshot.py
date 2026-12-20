@@ -149,6 +149,24 @@ def _quick_check_only(action, name, argument, database, source):
     return sqlite3.SQLITE_OK if allowed else sqlite3.SQLITE_DENY
 
 
+def load_legacy_json_catalog(db, error):
+    """Validate ignored JSON indexes on an existing read-only, untrusted connection."""
+    if sqlite3.sqlite_version_info < (3, 38, 0) or not any(
+            str(error) == f"malformed database schema ({name}) - unsafe use of {function}()"
+            for name in _LEGACY_JSON_INDEXES for function in ("json_extract", "json_valid")):
+        raise error
+    if (db.execute("PRAGMA query_only").fetchone() != (1,) or
+            db.execute("PRAGMA trusted_schema").fetchone() != (0,)):
+        raise error
+    # Both callers use mode=ro. Allow SQLite to skip unloadable definitions
+    # only while enumerating the catalog, checking every omitted index.
+    db.execute("PRAGMA writable_schema=ON")
+    try:
+        _legacy_catalog(db)
+    finally:
+        db.execute("PRAGMA writable_schema=OFF")
+
+
 def _sqlite_snapshot(path, *, deadline=None):
     with path.open("rb") as stream:
         if stream.read(len(_SQLITE_HEADER)) != _SQLITE_HEADER:
@@ -164,15 +182,7 @@ def _sqlite_snapshot(path, *, deadline=None):
             try:
                 version = _snapshot_schema(db, size)
             except sqlite3.DatabaseError as exc:
-                if sqlite3.sqlite_version_info < (3, 38, 0) or not any(
-                        str(exc) == f"malformed database schema ({name}) - unsafe use of {function}()"
-                        for name in _LEGACY_JSON_INDEXES for function in ("json_extract", "json_valid")):
-                    raise
-                # Recover catalog metadata with trust still disabled. On this
-                # immutable, query-only connection writable_schema only makes
-                # SQLite skip definitions it cannot load.
-                db.execute("PRAGMA writable_schema=ON")
-                _legacy_catalog(db)
+                load_legacy_json_catalog(db, exc)
                 version = _snapshot_schema(db, size)
                 # Reload the audited definitions on the same open file solely
                 # for the physical check. No application SQL is authorized.

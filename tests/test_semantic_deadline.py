@@ -185,22 +185,32 @@ class SemanticDeadlineTests(unittest.TestCase):
         self.assertEqual(refreshed["processed"], 1, refreshed)
         self.provider.mode = "body"
         runtime.config["retrieval"]["semantic"] = self.provider.slow_config()
+        started = time.monotonic()
         result = runtime.search(project, "retained buffers")
         self.assertTrue(result["items"], result)
         self.assertEqual(result["items"][0]["knowledge_id"], expected, result)
         self.assertEqual(result["retrieval"]["semantic_status"], "degraded", result)
         self.assertEqual(result["retrieval"]["reason"], "embedding_provider_unavailable", result)
-        calls = self.provider.calls
-        cooling = runtime.search(project, "retained buffers")
-        self.assertEqual(cooling["retrieval"]["semantic_status"], "degraded", cooling)
-        self.assertEqual(self.provider.calls, calls)
+        (key, (expires, reason)), = runtime._semantic_query_failures.items()
+        self.assertGreaterEqual(expires, started + 5)
+        self.assertLessEqual(expires, time.monotonic() + 5)
+        # Scheduling a second search can itself take longer than the cooldown
+        # on a busy runner. Only pin the instant of the cache lookup.
+        with (patch("agent_learning.semantic_retrieval.time") as clock,
+              patch("agent_learning.semantic_retrieval.embed_texts",
+                    side_effect=AssertionError("provider called during cooldown")) as embed):
+            clock.monotonic.return_value = expires - 1
+            cooling = runtime.search(project, "retained buffers")
+            self.assertEqual(cooling["retrieval"]["semantic_status"], "degraded", cooling)
+            self.assertEqual(cooling["retrieval"]["retry_after_seconds"], 1)
+            embed.assert_not_called()
         self.assertEqual(runtime.db.execute("SELECT COUNT(*) FROM cache").fetchone()[0], 0)
         self.provider.mode = "normal"
         runtime.config["retrieval"]["semantic"] = self.provider.config
         # Expire only the failed query's retry timestamp; do not wait or alter
         # the request clock, which must continue enforcing a real deadline.
-        for key, (_, reason) in runtime._semantic_query_failures.items():
-            runtime._semantic_query_failures[key] = (0, reason)
+        runtime._semantic_query_failures[key] = (0, reason)
+        calls = self.provider.calls
         recovered = runtime.search(project, "retained buffers")
         self.assertEqual(recovered["retrieval"]["semantic_status"], "ready", recovered)
         self.assertTrue(recovered["items"], recovered)

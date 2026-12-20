@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -9,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from agent_learning import cli
+from agent_learning import cli, upgrade_activity as activity
 from agent_learning.antigravity import AntigravityAdapter
 from agent_learning.dsh import DshAdapter
 from agent_learning.install import install
@@ -155,6 +156,85 @@ class UpgradeActivityTests(unittest.TestCase):
             db.execute("BEGIN EXCLUSIVE")
             self.assertEqual(upgrade_activity(self.home, "codex", {})["reason"], "database_unavailable")
             self.assertTrue(db.in_transaction)
+
+    @unittest.skipUnless(os.name == "nt", "Windows short path aliases")
+    def test_short_workspace_name_finds_the_registered_project(self):
+        import ctypes
+
+        workspace = self.workspace.with_name("workspace with a long name")
+        workspace.mkdir()
+        alias = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(workspace), alias, len(alias))
+        if not 0 < size < len(alias) or Path(alias.value) == workspace:
+            self.skipTest("short names are disabled on this volume")
+        self.assertEqual(Path(alias.value).resolve(), workspace.resolve())
+        for host in ("dsh", "antigravity"):
+            with self.subTest(host=host):
+                r = self.runtime(host)
+                self.event(r, "UserPromptSubmit", workspace=workspace)
+                observed = upgrade_activity(self.home, host, {"workspace": alias.value})
+                self.assertEqual(observed["state"], "active", observed)
+
+    def test_relative_binding_cannot_inherit_the_installers_workspace(self):
+        self.event(self.runtime("dsh"), "Stop")
+        with patch("os.getcwd", return_value=str(self.workspace)):
+            result = upgrade_activity(self.home, "dsh", {"workspace": "."})
+        self.assertEqual(result["reason"], "unregistered_workspace")
+
+    def test_legacy_json_catalog_recovery_stays_read_only_on_the_same_snapshot(self):
+        r = self.runtime()
+        self.event(r, "UserPromptSubmit")
+        before = r.db.execute("PRAGMA data_version").fetchone()[0]
+        observed = []
+        original = activity._observe
+
+        def probe(db, *args):
+            self.assertTrue(db.in_transaction)
+            for flag, expected in (("query_only", 1), ("trusted_schema", 0), ("writable_schema", 0)):
+                self.assertEqual(db.execute("PRAGMA " + flag).fetchone()[0], expected)
+            observed.append((db, args[-1]))
+            if len(observed) == 1:
+                raise sqlite3.DatabaseError("malformed database schema (review_receipts_candidate_origin)"
+                                            " - unsafe use of json_extract()")
+            self.assertEqual(db.total_changes, 0)
+            return original(db, *args)
+
+        with patch.object(activity, "_observe", side_effect=probe):
+            result = upgrade_activity(self.home, "codex", {})
+        self.assertEqual(result["state"], "active", result)
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(observed[0], observed[1])
+        self.assertEqual(r.db.execute("PRAGMA data_version").fetchone()[0], before)
+
+    def test_unknown_schema_error_never_retries_or_reports_quiet(self):
+        self.event(self.runtime(), "Stop")
+        for reason in ("malformed database schema (unrelated) - unsafe use of json_extract()",
+                       "malformed database schema (review_receipts_candidate_origin) - unsafe use of other()",
+                       "database disk image is malformed"):
+            with self.subTest(reason=reason), patch.object(
+                    activity, "_observe", side_effect=sqlite3.DatabaseError(reason)) as observe:
+                self.assertEqual(upgrade_activity(self.home, "codex", {})["state"], "unknown")
+                self.assertEqual(observe.call_count, 1)
+
+    def test_legacy_index_with_changed_definition_cannot_clear_upgrade_guard(self):
+        r = self.runtime()
+        self.event(r, "Stop")
+        self.assertEqual(upgrade_activity(self.home, "codex", {})["state"], "quiet")
+        with r.transaction():
+            r.db.execute("DROP INDEX review_receipts_candidate_origin")
+            r.db.execute("CREATE INDEX review_receipts_candidate_origin "
+                         "ON review_receipts(project,json_extract(response,'$.changed'),created DESC) "
+                         "WHERE decision='candidate'")
+        with contextlib.closing(sqlite3.connect(":memory:")) as probe:
+            probe.execute("PRAGMA trusted_schema=OFF")
+            probe.execute("CREATE TABLE t(body)")
+            try:
+                probe.execute("CREATE INDEX probe_json ON t(json_extract(body,'$.changed'))")
+            except sqlite3.OperationalError as exc:
+                self.assertIn("unsafe use of json_extract()", str(exc))
+            else:
+                self.skipTest("native JSON indexes need no compatibility handling")
+        self.assertEqual(upgrade_activity(self.home, "codex", {})["state"], "unknown")
 
     def test_cli_missing_database_does_not_initialize_it_or_claim_an_upgrade(self):
         install(self.target, runtime_store=self.store, hook_mode="observe")

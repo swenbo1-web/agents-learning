@@ -369,10 +369,13 @@ class HookDispatchTests(unittest.TestCase):
         if not destination.exists():
             install(destination, runtime_store=Path(self.temporary.name) / "releases",
                     panel_workspace=self.workspace)
+        event = arguments[arguments.index("--event") + 1]
+        manifest = json.loads((ROOT / "hooks/hooks.json").read_text(encoding="utf-8"))
+        timeout = manifest["hooks"][event][0]["hooks"][0]["timeout"]
         result = subprocess.run(
             [sys.executable, "-B", str(ROOT / "hooks/dispatch.py"), *arguments],
             input=json.dumps(self.event, ensure_ascii=False).encode("utf-8"),
-            cwd=self.workspace, env=self.environment, capture_output=True, timeout=5, check=False)
+            cwd=self.workspace, env=self.environment, capture_output=True, timeout=timeout, check=False)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stderr, b"")
         return json.loads(result.stdout.decode("utf-8"))
