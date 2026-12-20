@@ -255,6 +255,14 @@ _PHASE_DIGITS = str.maketrans("一二三四五六七八九", "123456789")
 _RETROSPECTIVE = re.compile(
     r"回顾|复盘|历史|前一阶段|上个阶段|上一阶段|此前|之前|对比|比较|跨阶段|"
     r"\b(?:prior|previous|earlier|history|historical|retrospective|compare|comparison|versus|vs)\b", re.I)
+# In a past tally, counting missing samples in the denominator can look
+# like a retention order. Match the whole observation, never a verb alone.
+_TALLY = re.compile(r"\d[ \t]*(?:[/／][ \t]*\d|[%％个份条次项例题组])")
+_RETENTION_INTENT = re.compile(r"要求|建议|规定|指令|请(?!求)|默认|后续|今后|未来|(?:下|每)一?(?:次|轮|批|阶段)")
+_DENOMINATOR_OBSERVATION = re.compile(
+    r"(?:^|(?<=[，,。；;\n]))[ \t]*(?:其中)?(?:\d{1,9}[ \t]*[个份条次项例题组][ \t]*)?"
+    r"(?:缺失|失败|超时|未完成|未返回|跳过)的?(?:答复|回复|响应|样本|请求|用例|记录)"
+    r"(?:仍然?|已|均|也|都)?保留(?:在|于)(?:统计|总)?分母(?:中|内)?(?=[ \t]*(?:[，,。；;.\r\n]|$))")
 
 
 def _phase_number(marker):
@@ -286,8 +294,15 @@ def stage_background(focus, body, topic):
         return False
     marker = _PHASE.search(title)
     number, phrases, words = focus
-    if (not marker or _phase_number(marker) >= number or _PHASE.search(title, marker.end())
-            or _reusable_guidance(title, title + "\n" + content)):
+    if not marker or _phase_number(marker) >= number or _PHASE.search(title, marker.end()):
+        return False
+    # Only mask for this guidance check. Direct matches, history, report
+    # expiry and the stored evidence all use the original text.
+    guidance = title + "\n" + content
+    if ("保留" in content and "分母" in content and (_STAGE_STATUS.search(title) or _TALLY.search(content))
+            and not _RETENTION_INTENT.search(guidance)):
+        guidance = title + "\n" + _DENOMINATOR_OBSERVATION.sub(" ", content)
+    if _reusable_guidance(title, guidance):
         return False
     if any(_phase_number(match) == number for match in _PHASE.finditer(topic["content"])):
         return False

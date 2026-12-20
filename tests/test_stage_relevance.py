@@ -1,9 +1,10 @@
 """Shared project scope is not a new task's subject, even after compaction."""
 import json
 import unittest
+from unittest.mock import patch
 
 from agent_learning.antigravity import AntigravityAdapter
-from agent_learning.automatic_relevance import stage_background, stage_focus
+from agent_learning.automatic_relevance import has_constraint, report_expiry, stage_background, stage_focus
 from agent_learning.semantic_retrieval import SEMANTIC_DEFAULTS
 from tests import test_automatic_action_relevance as fixtures
 from tests.test_hybrid_retrieval import LocalEmbeddings
@@ -17,6 +18,7 @@ class StageRelevanceTests(unittest.TestCase):
     history_displays = fixtures.AutomaticActionRelevanceTests.history_displays
 
     QUERY = "精密装配引擎第七阶段，校准轨迹偏移和连续姿态的局部误差"
+    TALLY = "共提交 40 次请求，39 份答复完整，缺失答复保留在分母中。"
 
     def fact(self, title, content, *, kind="fact"):
         candidate = self.candidate(title, content, applicability="精密装配引擎的独立验收。",
@@ -53,6 +55,44 @@ class StageRelevanceTests(unittest.TestCase):
         useful = self.fact("第六阶段标定报告", "局部误差比原计划低。")
         self.assertEqual(self.automatic_ids(), [useful])
         self.assertEqual(self.automatic_ids(), [useful])
+
+    def test_denominator_observation_does_not_compete_with_a_real_constraint_on_any_host(self):
+        for host in ("codex", "dsh", "antigravity"):
+            with self.subTest(host=host):
+                if host != "codex":
+                    self.r, self.p = self.runtime(host)
+                old = self.fact("第五阶段盲测结果", self.TALLY)
+                rule = self.fact("第三阶段采样报告", "复核时必须将缺失答复保留在分母中。")
+                current = self.fact("第七阶段校准记录", "连续姿态的局部误差已降至目标范围。")
+                for output in self.history_displays(self.r, self.p, self.QUERY):
+                    self.assertNotIn(old, output)
+                    self.assertIn(rule, output)
+                    self.assertIn(current, output)
+                manual = self.r.search(self.p, self.QUERY, limit=10)["items"]
+                self.assertEqual({i["knowledge_id"] for i in manual}, {old, rule, current})
+                self.assertIn(old, self.automatic_ids("精密装配引擎第七阶段，核对缺失答复的统计口径"))
+
+    def test_lone_tally_falls_back_to_an_index(self):
+        old = self.fact("第五阶段盲测结果", self.TALLY)
+        for output in self.history_displays(self.r, self.p, self.QUERY):
+            card = json.loads(next(line for line in output.splitlines() if old in line))
+            self.assertEqual(card["reference_status"], "historical_scope")
+            self.assertTrue(card["read_required"])
+            self.assertFalse(card.get("content_summary"))
+
+    def test_previous_ranking_cache_cannot_displace_a_constraint(self):
+        old = self.fact("精密装配引擎第五阶段盲测结果", self.TALLY)
+        rule = self.fact("第三阶段采样报告", "复核时必须将缺失答复保留在分母中。")
+
+        def top_hit():
+            item, = self.r.search(self.p, self.QUERY, limit=1, _automatic=True)["items"]
+            return item["knowledge_id"]
+
+        with (patch("agent_learning.knowledge_index._RANK_POLICY_VERSION", 8),
+              patch("agent_learning.knowledge_index.stage_background", return_value=False)):
+            self.assertEqual(top_hit(), old)
+        self.assertEqual(top_hit(), rule)
+        self.assertEqual(top_hit(), rule)
 
     def test_changed_objective_replaces_previously_displayed_stage(self):
         for host in ("codex", "dsh", "antigravity"):
@@ -135,6 +175,38 @@ class StageRelevanceTests(unittest.TestCase):
         method = self.fact("第二阶段采样报告", "正确做法是先转换坐标。")
         solution = self.fact("第四阶段修复记录", "已完成按钮间距修复。", kind="solution")
         self.assertEqual(set(self.automatic_ids()), {rule, method, solution})
+
+    def test_statistical_retention_is_local_to_stage_relevance(self):
+        focus = stage_focus(self.QUERY)
+        fact = dict(knowledge_kind="fact", category="project", validation_level="reported",
+                    title="第五阶段测试结果", content="测试通过。" + self.TALLY)
+        self.assertTrue(has_constraint(fact["content"]))
+        self.assertIsNotNone(report_expiry(dict(fact, content="测试通过。"), 123))
+        self.assertIsNone(report_expiry(fact, 123))
+        for change in (dict(content="缺失答复保留在分母中。"),
+                       dict(title="第五阶段采样", content="样本总数 50，2 个失败样本仍保留在统计分母内。"),
+                       dict(title="第五阶段采样", content="已返回 18/20；超时的请求均保留在分母中。")):
+            with self.subTest(change=change):
+                body = dict(fact, **change)
+                self.assertTrue(stage_background(focus, body, body))
+        for change in (dict(title="第五阶段统计规则"), dict(knowledge_kind="solution"),
+                       dict(title="第五阶段统计要求"),
+                       dict(title="第五阶段采样", content="缺失答复保留在分母中。"),
+                       dict(content=self.TALLY + "保留全部原始数据。"),
+                       dict(content=self.TALLY + "正确做法是复核轨迹。"),
+                       dict(content="下轮统计，缺失答复保留在分母中。"),
+                       dict(content="请注意，缺失答复保留在分母中。"),
+                       dict(content="默认，缺失答复保留在分母中。"),
+                       dict(content="本次测试 40 次。建议下次测量时，缺失答复保留在分母中。"),
+                       dict(content="缺失答复应保留在分母中。"),
+                       dict(content="后续将缺失答复保留在分母中。"),
+                       dict(content="请把超时的请求保留在分母中。"),
+                       dict(content="失败样本保留在归档目录中。"),
+                       dict(content="Keep missing responses in the denominator."),
+                       dict(content=self.TALLY + "连续姿态的轨迹偏移也受影响。")):
+            with self.subTest(change=change):
+                body = dict(fact, **change)
+                self.assertFalse(stage_background(focus, body, body))
 
     def test_comparisons_and_ambiguous_goals_keep_all_matches(self):
         weak = self.older()
