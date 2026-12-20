@@ -35,7 +35,8 @@ export function profileLayout(profileDirectory, environment = process.env) {
     installation: join(base, "plugin"), runtime_store: join(base, "runtime-releases") };
 }
 
-function processResult(command, args, { cwd = ROOT, environment = process.env, signal, timeout = 30000 } = {}) {
+function processResult(command, args, { cwd = ROOT, environment = process.env, signal, timeout = 30000,
+  acceptDeferred = false } = {}) {
   return new Promise((resolveResult, reject) => {
     let child, timer, settled = false, stdout = "", stderr = "", bytes = 0;
     const finish = (error, value) => {
@@ -66,7 +67,16 @@ function processResult(command, args, { cwd = ROOT, environment = process.env, s
       child.stdout.on("data", chunk => append("out", chunk));
       child.stderr.on("data", chunk => append("err", chunk));
       child.on("error", error => finish(error));
-      child.on("close", code => code === 0 ? finish(null, stdout) : finish(new Error((stderr || stdout).trim() || `Process exited with ${code}`)));
+      child.on("close", code => {
+        if (code === 0) return finish(null, stdout);
+        if (code === 3 && acceptDeferred) {
+          try {
+            const result = JSON.parse(stdout);
+            if (result?.status === "deferred" && result.target_host === "dsh") return finish(null, stdout);
+          } catch { /* Preserve normal subprocess errors. */ }
+        }
+        finish(new Error((stderr || stdout).trim() || `Process exited with ${code}`));
+      });
     } catch (error) { finish(error); }
   });
 }
@@ -99,7 +109,8 @@ function receiptAt(layout) {
   return receipt;
 }
 
-export async function initialize({ profileDirectory, workspace, python, signal, environment = process.env }) {
+export async function initialize({ profileDirectory, workspace, python, signal, environment = process.env,
+  deferIfActive = false }) {
   const layout = profileLayout(profileDirectory, environment);
   const project = absoluteDirectory(workspace, "Project workspace");
   if (pending.has(layout.installation)) throw new Error("This profile is already being initialized; wait for its result");
@@ -107,6 +118,9 @@ export async function initialize({ profileDirectory, workspace, python, signal, 
   try {
     const existing = existsSync(layout.installation);
     const receipt = existing ? receiptAt(layout) : null;
+    if (typeof deferIfActive !== "boolean" || (deferIfActive && !receipt)) {
+      throw new Error("--defer-if-active requires an existing DSH installation");
+    }
     if (receipt && python && canonical(resolve(python)) !== canonical(resolve(receipt.python))) {
       throw new Error("An existing installation preserves its interpreter; use repair-python explicitly to change it");
     }
@@ -125,16 +139,21 @@ export async function initialize({ profileDirectory, workspace, python, signal, 
     }
     argv.push("install", layout.installation, "--host", "dsh", "--runtime-store", layout.runtime_store);
     if (receipt) argv.push("--upgrade"); else argv.push("--hook-mode", "observe");
-    const installed = JSON.parse(await processResult(executable, argv, { ...options, timeout: 120000 }));
-    return { ...installed, initialized: true, reload_required: true,
+    if (deferIfActive) argv.push("--defer-if-active");
+    const installed = JSON.parse(await processResult(executable, argv, {
+      ...options, timeout: 120000, acceptDeferred: deferIfActive }));
+    const deferred = installed.status === "deferred";
+    return { ...installed, initialized: !deferred, reload_required: !deferred && installed.status !== "unchanged",
       profile_directory: layout.profile_directory, installation: layout.installation, runtime_store: layout.runtime_store };
   } finally { pending.delete(layout.installation); }
 }
 
 function workspaceInput(raw) {
   let input = String(raw || "").trim().replace(/^\/?learning-init(?:\s+|$)/i, "").trim();
+  const deferIfActive = /^--defer-if-active(?:\s|$)/.test(input);
+  if (deferIfActive) input = input.slice("--defer-if-active".length).trim();
   if ((input.startsWith('"') && input.endsWith('"')) || (input.startsWith("'") && input.endsWith("'"))) input = input.slice(1, -1);
-  return input;
+  return { workspace: input, deferIfActive };
 }
 
 function linkedSignals(...values) {
@@ -158,15 +177,19 @@ export async function apply(ctx, config = {}) {
   ctx.inject(["commands"], scope => {
     const dispose = scope.commands.register({ name: "learning-init",
       description: "Initialize or update Agent Learning for an explicitly selected project (no model calls)",
-      input: { hint: "<absolute project path>" }, recordInput: true,
+      input: { hint: "[--defer-if-active] <absolute project path>" }, recordInput: true,
       handler: async invocation => {
         const linked = linkedSignals(invocation?.signal, controller.signal);
         try {
           if (!layout) throw new Error(problem);
+          const request = workspaceInput(invocation?.rawInput);
           const result = await initialize({ profileDirectory: layout.profile_directory,
-            workspace: workspaceInput(invocation?.rawInput), python: config.python,
-            signal: linked.signal });
-          return { kind: "success", text: `Agent Learning initialized for ${result.workspace || workspaceInput(invocation?.rawInput)}. `
+            ...request, python: config.python, signal: linked.signal });
+          if (result.status === "deferred") return { kind: "error", text: result.reason === "recent_host_activity"
+            ? "Agent Learning upgrade deferred. The existing installation is intact. Retry after the DSH turn ends."
+            : "Agent Learning upgrade deferred. Check the knowledge directory and DSH activity before retrying." };
+          if (!result.reload_required) return { kind: "success", text: "Agent Learning installation unchanged." };
+          return { kind: "success", text: `Agent Learning initialized for ${result.workspace || request.workspace}. `
             + `Reload this plugin or restart the same DSH profile. Installation: ${result.installation}. `
             + "Administrator, history import and automatic publication were not enabled." };
         } catch (error) { return { kind: "error", text: `Agent Learning initialization: ${error.message}` }; }

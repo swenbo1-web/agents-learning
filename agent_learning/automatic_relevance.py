@@ -244,6 +244,59 @@ _REUSABLE_METHOD = re.compile(
 _RULE_TITLE = re.compile(r"规则|规范|约定|约束|方法|原则|机制|方案$|\b(?:policy|rules?|constraints?|procedure)\b", re.I)
 
 
+def _reusable_guidance(title, text):
+    return _RULE_TITLE.search(title) or _GUIDANCE.search(text) or has_constraint(text) or _REUSABLE_METHOD.search(text)
+
+
+_PHASE = re.compile(
+    r"第\s*([1-9]\d?|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九])\s*阶段"
+    r"|\b(?:phase|stage)\s+([1-9]\d?)(?!\w|[.:-]\d)", re.I)
+_PHASE_DIGITS = str.maketrans("一二三四五六七八九", "123456789")
+_RETROSPECTIVE = re.compile(
+    r"回顾|复盘|历史|前一阶段|上个阶段|上一阶段|此前|之前|对比|比较|跨阶段|"
+    r"\b(?:prior|previous|earlier|history|historical|retrospective|compare|comparison|versus|vs)\b", re.I)
+
+
+def _phase_number(marker):
+    digits = (marker[1] or marker[2]).translate(_PHASE_DIGITS)
+    tens, sep, ones = digits.partition("十")
+    return int(tens or 1) * 10 + int(ones or 0) if sep else int(digits)
+
+
+def stage_focus(query):
+    """Use a single explicit stage and its objective, not the shared project prefix."""
+    marker = _PHASE.search(query)
+    if not marker or _PHASE.search(query, marker.end()) or _RETROSPECTIVE.search(query):
+        return None
+    detail = _ZH_GENERIC.sub(" ", _EN_GENERIC.sub(" ", query[marker.end():].casefold()))
+    phrases = set(re.findall(r"(?=([\u3400-\u9fff]{4}))", detail))
+    words = set(re.findall(r"\b[a-z][a-z0-9]{3,}\b", detail))
+    if phrases or len(words) >= 2:
+        return _phase_number(marker), phrases, words
+    return None
+
+
+def stage_background(focus, body, topic):
+    """Only downgrade earlier self-reported facts lacking a direct subject match."""
+    if (not focus or body.get("validation_level") != "reported" or body.get("category") != "project"
+            or body.get("knowledge_kind") != "fact"):
+        return False
+    title, content = body.get("title"), body.get("content")
+    if not isinstance(title, str) or not isinstance(content, str):
+        return False
+    marker = _PHASE.search(title)
+    number, phrases, words = focus
+    if (not marker or _phase_number(marker) >= number or _PHASE.search(title, marker.end())
+            or _reusable_guidance(title, title + "\n" + content)):
+        return False
+    if any(_phase_number(match) == number for match in _PHASE.finditer(topic["content"])):
+        return False
+    # A matching scope/limitation by itself is not evidence about the objective.
+    text = (topic["title"] + "\n" + topic["content"]).casefold()
+    return not (any(phrase in text for phrase in phrases)
+                or words and words.intersection(re.findall(r"\b[a-z][a-z0-9]{3,}\b", text)))
+
+
 def report_expiry(body, created, *, evidence=()):
     """Use the revision and latest supporting observation, never a date in prose."""
     if body.get("validation_level") != "reported" or not isinstance(created, (float, int)) or created <= 0:
@@ -255,7 +308,7 @@ def report_expiry(body, created, *, evidence=()):
     if not ((_TEST_SUBJECT.search(text) and _TEST_OUTCOME.search(text)) or
             (_STAGE_STATUS.search(title) and (_STATE_CLAIM.search(content) or _STAGE_RESULT.search(content)))):
         return None
-    if _RULE_TITLE.search(title) or _GUIDANCE.search(text) or has_constraint(text) or _REUSABLE_METHOD.search(text):
+    if _reusable_guidance(title, text):
         return None
     # Delayed review or publication does not renew a past test result.
     latest = max((event["created"] for event in evidence

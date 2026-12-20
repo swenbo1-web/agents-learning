@@ -713,6 +713,8 @@ class KnowledgeContextMixin:
                 file_state = file_observation_state(observation)
                 until = report_expiry(item, active["created"], evidence=item["evidence"])
                 recheck = reference_status({**item, **file_state}, report_until=until)
+                if not recheck and item.get("match", {}).get("stage_background"):
+                    recheck = "historical_scope"
                 if recheck in SCOPED_REFERENCES:
                     # One optional historical index per recall. Existing source
                     # and file risk notifications do not use this allowance.

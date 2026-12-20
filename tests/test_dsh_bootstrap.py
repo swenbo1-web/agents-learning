@@ -73,9 +73,10 @@ console.log(JSON.stringify(result));
 """, {"profile": str(profile or self.profile), "workspace": str(workspace or self.workspace),
         "python": os.environ.get("ALP_TEST_PYTHON", sys.executable)})
 
-    def apply(self, profile=None):
+    def apply(self, profile=None, *, raw_input=None):
         return self.node("""
 const commands = [], events = [], tools = [], skills = [], routes = [];
+let init;
 const ctx = {
   baseUrl:pathToFileURL(data.profile + '/'),
   effect() {}, on(name) { events.push(name); return () => {}; },
@@ -83,15 +84,20 @@ const ctx = {
   inject(names, callback) {
     callback({
       effect(factory) { return factory(); },
-      commands:{register(spec) { commands.push(spec.name); return () => {}; }},
+      commands:{register(spec) {
+        commands.push(spec.name);
+        if (spec.name === 'learning-init') init = spec;
+        return () => {};
+      }},
       skills:{register(spec) { skills.push(spec.name); return () => {}; }},
       webServer:{register(spec) { routes.push(spec.path); return () => {}; }},
     });
   },
 };
 await bootstrap.apply(ctx);
-console.log(JSON.stringify({commands,events,tools,skills,routes}));
-""", {"profile": str(profile or self.profile)})
+const response = data.input ? await init.handler({rawInput:data.input}) : undefined;
+console.log(JSON.stringify({commands,events,tools,skills,routes,response}));
+""", {"profile": str(profile or self.profile), "input": raw_input})
 
     def test_root_bundle_manifest_contains_source_and_no_automatic_install_scripts(self):
         package = json.loads((SOURCE / "package.json").read_text(encoding="utf-8"))
@@ -292,6 +298,41 @@ console.log(JSON.stringify({name:command.name,response,layout:bootstrap.profileL
         self.assertEqual(before["release_id"], after["release_id"])
         self.assertEqual(set(after["workspaces"]), {str(self.workspace), str(second_workspace)})
         self.assertFalse(self.home.exists())
+
+    def test_guarded_native_command_and_initializer_wait_for_current_project(self):
+        from agent_learning.dsh import DshAdapter
+        from agent_learning.runtime import Runtime
+        initial = self.initialize()
+        receipt = Path(initial["installation"]) / "runtime-release.json"
+        before = receipt.read_bytes()
+        other = self.root / "第二个 project"
+        other.mkdir()
+        r = Runtime(self.home, host="dsh", config={"admin": {"enabled": False}, "scheduler": {"enabled": False}})
+        self.addCleanup(r.close)
+        adapter = DshAdapter(r, self.workspace)
+        native = dict(sessionId="demo", dsh_bridge_instance="a" * 32)
+        start = adapter.handle("SessionStart", dict(native, source="startup"))
+        native.update(dsh_trajectory=start["dsh_trajectory"], turn=1)
+        user = adapter.handle("UserPromptSubmit", dict(native, prompt="Inspect only"))
+        native.update(dsh_trajectory=user.get("dsh_trajectory", native["dsh_trajectory"]))
+        command = f'/learning-init --defer-if-active "{other}"'
+        response = self.apply(raw_input=command)["response"]
+        self.assertEqual(response["kind"], "error")
+        self.assertIn("deferred", response["text"])
+        self.assertNotIn("reload", response["text"].lower())
+        args = [NODE, str(SOURCE / "scripts/dsh-init.mjs"), "--profile-directory", str(self.profile),
+                "--defer-if-active", "--workspace", str(other)]
+        process = subprocess.run(args, cwd=self.workspace, env=self.environment, capture_output=True, timeout=45)
+        self.assertEqual(process.returncode, 3, process.stderr)
+        result = json.loads(process.stdout)
+        self.assertEqual(result["reason"], "recent_host_activity")
+        self.assertFalse(result["initialized"] or result["reload_required"])
+        self.assertEqual(receipt.read_bytes(), before)
+        adapter.handle("Stop", dict(native, lastAssistantMessage="Done"))
+        response = self.apply(raw_input=command)["response"]
+        self.assertEqual(response["kind"], "success", response)
+        self.assertEqual(set(json.loads(receipt.read_bytes())["workspaces"]), {str(self.workspace), str(other)})
+        self.assertFalse(self.initialize(other)["reload_required"])
 
     def test_bad_existing_installation_is_preserved_on_explicit_initialization(self):
         target = Path(self.layout()["installation"])

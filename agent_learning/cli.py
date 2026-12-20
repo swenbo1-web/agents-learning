@@ -403,6 +403,8 @@ def parser():
     export.add_argument("--runtime-store", help="版本化稳定运行目录，不随插件缓存清理")
     export.add_argument("--hook-mode", choices=["observe", "enforce"], help="可信Hook故障策略；省略按配置")
     export.add_argument("--upgrade", action="store_true", help="验证并覆盖已有插件导出；保留旧目录备份")
+    export.add_argument("--defer-if-active", action="store_true",
+                        help="升级切换前只读检查近期宿主活动，未结束或无法核实时保留旧安装并返回退出码 3")
     export.add_argument("--expected-release-id", help="覆盖时校验旧安装的固定运行版本身份")
     export.add_argument("--python", help="独立Python 3.10+的绝对路径；省略时首次安装用当前解释器，升级沿用原解释器")
     export.add_argument("--allow-volatile-python", action="store_true", help="明确接受缓存或临时解释器被清理后失效的风险")
@@ -576,13 +578,18 @@ def main(argv=None):
         try:
             if args.host_instance != "default":
                 raise ContractError("installation exports currently require host_instance=default")
-            print(encode(install(args.destination, runtime_store=args.runtime_store, hook_mode=args.hook_mode,
-                                 upgrade=args.upgrade, expected_release_id=args.expected_release_id,
-                                 python=args.python, allow_volatile_python=args.allow_volatile_python,
-                                 host=args.host, **({"workspace": args.workspace, "home": args.home}
-                                                   if args.host in {"antigravity", "dsh"}
-                                                   else {"panel_workspace": args.workspace}))))
-            return 0
+            binding = ({"panel_workspace": args.workspace} if args.host == "codex"
+                       else {"workspace": args.workspace})
+            if args.host != "codex" or args.defer_if_active:
+                binding["home"] = args.home
+            if args.defer_if_active:
+                binding["defer_if_active"] = True
+            result = install(args.destination, runtime_store=args.runtime_store, hook_mode=args.hook_mode,
+                             upgrade=args.upgrade, expected_release_id=args.expected_release_id,
+                             python=args.python, allow_volatile_python=args.allow_volatile_python,
+                             host=args.host, **binding)
+            print(encode(result))
+            return 3 if result.get("status") == "deferred" else 0
         except (ContractError, OSError) as exc:
             print(encode({"status": "error", "reason": str(exc)}), file=sys.stderr)
             return 1

@@ -202,7 +202,8 @@ class PackageTests(unittest.TestCase):
             wheels = list(wheel_directory.glob("*.whl"))
             self.assertEqual(len(wheels), 1)
             with zipfile.ZipFile(wheels[0]) as wheel:
-                for module in ("semantic_retrieval", "knowledge_browser", "task_evaluation", "install_update", "software_updates", "history_sources", "history_import",
+                for module in ("semantic_retrieval", "knowledge_browser", "task_evaluation", "install_update",
+                               "upgrade_activity", "software_updates", "history_sources", "history_import",
                                "work_memory", "work_files", "work_summaries", "dsh",
                                "panel_control", "panel_ui", "panel_browser", "admin_diagnostics", "dsh_panel", "ui_install",
                                "codex_panel", "codex_actions"):

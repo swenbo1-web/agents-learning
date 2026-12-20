@@ -293,17 +293,20 @@ def _hook_commands(python, script_path, event_name, hook_mode, *, host="codex", 
 
 
 def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, expected_release_id=None,
-            host="codex", workspace=None, home=None, panel_workspace=None, python=None, allow_volatile_python=False):
+            host="codex", workspace=None, home=None, panel_workspace=None, python=None, allow_volatile_python=False,
+            defer_if_active=False):
     """导出或显式覆盖已验证的插件目录；知识库与用户宿主配置不参与切换。"""
     if not isinstance(upgrade, bool):
         raise ContractError("upgrade must be a boolean")
+    if not isinstance(defer_if_active, bool) or (defer_if_active and not upgrade):
+        raise ContractError("defer_if_active requires an explicit upgrade")
     if expected_release_id is not None and (not upgrade or not isinstance(expected_release_id, str)):
         raise ContractError("expected release identity requires an explicit upgrade")
     if hook_mode not in (None, "observe", "enforce"):
         raise ContractError("hook mode must be observe or enforce")
     if host not in TARGET_HOSTS:
         raise ContractError("target host must be codex, antigravity or dsh")
-    if host == "codex" and (workspace is not None or home is not None):
+    if host == "codex" and (workspace is not None or (home is not None and not defer_if_active)):
         raise ContractError("fixed workspace and home bindings apply to Antigravity or DSH installations")
     if host != "codex" and panel_workspace is not None:
         raise ContractError("panel workspace binding applies only to Codex installations")
@@ -317,6 +320,18 @@ def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, e
         raise ContractError("upgrade requires an existing plugin installation directory")
     # 在写入 store 前确定旧身份；锁内会再次核对以覆盖并发调用。
     previous = inspect_installation(target, _hook_commands, expected_release_id, target_host=host) if upgrade else None
+    activity = None
+    if defer_if_active:
+        bound = previous["receipt"].get("home")
+        requested = home if home is not None else bound or os.environ.get("ALP_HOME")
+        if not isinstance(requested, (str, os.PathLike)) or not Path(requested).is_absolute():
+            raise ContractError("guarded upgrade requires an absolute --home, bound home or ALP_HOME")
+        activity_home = safe_path(requested)
+        if bound and activity_home != Path(bound):
+            raise ContractError("guarded upgrade cannot change the installed knowledge home")
+        # --home selects the database for this check. In particular it must
+        # not pin a previously unbound DSH bundle to the inspector's home.
+        home = bound
     from .installation_health import select_python
     # Updating from a host cache must not replace an independent interpreter.
     requested_python = previous["receipt"]["python"] if previous is not None and python is None else python
@@ -499,6 +514,19 @@ def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, e
                     if unchanged:
                         validate_release_root(runtime_directory)
                     else:
+                        if defer_if_active:
+                            from .upgrade_activity import upgrade_activity
+                            stage = "activity_check"
+                            activity = upgrade_activity(activity_home, host, previous["receipt"])
+                            if activity["state"] != "quiet":
+                                active = activity["state"] == "active"
+                                return {"status": "deferred", "target_host": host, "activity_check": activity,
+                                        "reason": "recent_host_activity" if active else "activity_unavailable",
+                                        "version": previous["release"]["version"], "pending_version": __version__,
+                                        "release_id": previous["release"]["release_id"],
+                                        "host_reload_required": False, "hook_review_required": False,
+                                        "next_step": ("检测到近期未结束的会话。请等本轮结束后重新执行升级。"
+                                                      if active else "无法确认会话状态。请核对数据目录和宿主状态后重试。")}
                         stage = "switch"
                         backup = switch_installation(previous, staging)
                 else:
@@ -545,12 +573,19 @@ def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, e
         "rule_version": RULE_VERSION, "dedup_scope": "shared_database_project_rule",
         "model_calls": False, "knowledge_mutation": False}
     if previous is not None:
+        if activity:
+            result["activity_check"] = activity
+        reload_step = {
+            "codex": "刷新 Codex 插件缓存，审阅变更的 Hook 并重载项目连接。",
+            "antigravity": "如已登记侧栏，请用 install-ui --upgrade 刷新登记，再重新打开 Antigravity 并核对 Hook。",
+            "dsh": "在 DSH 中重载对应的插件 Bundle，核对 MCP、Hook 和项目绑定。",
+        }[host]
         result.update({"previous_release_id": previous["release"]["release_id"],
                        "preserved_extra_files": [name for name in previous["extra_files"] if name not in adopted_extra_files],
                        "adopted_extra_files": adopted_extra_files, "knowledge_and_config": "external_untouched",
                        "host_reload_required": not unchanged, "hook_review_required": not unchanged,
                        "next_step": ("安装内容、解释器与宿主绑定均未变化，无需重新加载或审阅Hook。" if unchanged else
-                                     "重新加载或重新安装宿主缓存中的插件，并审阅Hook路径变化；旧目录与固定副本保留，可用于恢复。")})
+                                     reload_step + "旧目录与固定副本保留，可用于恢复。")})
         if backup is not None:
             result["backup_directory"] = str(backup)
     return result

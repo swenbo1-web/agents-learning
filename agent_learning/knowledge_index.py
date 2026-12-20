@@ -8,7 +8,8 @@ import sqlite3
 import time
 from .query_language import LANGUAGE_VERSION, canonical_text, recall_terms, matched_labels
 from .automatic_relevance import (BACKGROUND_SUMMARY_AGE, automatic_action_plan, automatic_state_exclusion,
-                                  data_preservation_order, generic_action_overlap, preservation_parts, report_expiry)
+                                  data_preservation_order, generic_action_overlap, preservation_parts, report_expiry,
+                                  stage_background, stage_focus)
 from .semantic_retrieval import SemanticRetrievalMixin
 from .knowledge_topics import focused_settings, topic_body
 from .solution_scope import (active_solution_focus, edition_anchor, named_query, reordered_issue, requested_edition,
@@ -46,7 +47,7 @@ _CACHE_LIMIT = 256
 _CACHE_TOUCH_DISTANCE = 32
 _CACHE_PRESSURE_TOUCH_DISTANCE = 8
 _MATCH_POLICY_VERSION = 28
-_RANK_POLICY_VERSION = 7
+_RANK_POLICY_VERSION = 8
 _RECHECK_LOOKAHEAD = 8
 _RECALL_POLICY_VERSION = 1
 _TOOL_FIELDS = {"exit_code", "return_code", "returncode", "is_error", "tool_response", "tool_name"}
@@ -582,6 +583,9 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
         selected, meaningful = plan["terms"], plan["meaningful"]
         if not selected or (_automatic and not plan["automatic_safe"]):
             return {"status": "no_match", "items": [], "query_diagnostics": plan["query_diagnostics"]}
+        stage = (stage_focus(meaningful) if _automatic and not plan["named_query"]["specific"]
+                 and not plan["query_diagnostics"]["terms_truncated"]
+                 and not plan["query_diagnostics"]["input_truncated"] else None)
 
         # A separate "exclude v6" clause can leave a unique requested edition.
         # Keep the original query for broad recall, explanations and eligibility.
@@ -645,6 +649,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
             analyses = {}
             unreadable = set()
             rejected = set()
+            background = set()
             def analyze(row):
                 identity = (row["id"], row["revision"])
                 if identity not in analyses:
@@ -656,7 +661,10 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                             rejected.add(identity)
                             analyses[identity] = (0, 0, {}, (0, 0))
                         else:
-                            analyses[identity] = _match_values(body, weights, denominator, _ranking=True)
+                            values = _match_values(body, weights, denominator, _ranking=True)
+                            analyses[identity] = values
+                            if stage and stage_background(stage, body, values[4]["topic"]):
+                                background.add(row["id"])
                     except json.JSONDecodeError:
                         if not _automatic:
                             raise
@@ -701,7 +709,8 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                 # When coverage ties, prefer the requested edition before
                 # applying the limit. Keep all variants available for inspection.
                 preferred = preference is not None and requested_edition(values[4]["body"], preference)
-                return (-int(exact), -primary_hits(values), -values[3][0], historical, -values[1], -int(preferred),
+                return (row["id"] in background, -int(exact), -primary_hits(values), -values[3][0],
+                        historical, -values[1], -int(preferred),
                         -values[3][1], -values[0], row["id"])
             if references is None:
                 rows = lexical_rows(self.db, project, recall_plan, filters, diagnostics=page_state)
@@ -714,11 +723,15 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                     def fusion(identity):
                         return (1 / (60 + lexical_ranks[identity]) if identity in lexical_ranks else 0) + (
                             1 / (60 + semantic_matches[identity]["rank"]) if identity in semantic_matches else 0)
-                    rows = sorted(merged.values(), key=lambda row: (
-                        -primary_hits(analyze(row)) if preservation else 0, -fusion(row["id"]), row["id"]))
+                    def hybrid_order(row):
+                        values = analyze(row) if preservation or stage else None
+                        return (row["id"] in background, -primary_hits(values) if preservation else 0,
+                                -fusion(row["id"]), row["id"])
+                    rows = sorted(merged.values(), key=hybrid_order)
             # 正文及来源都在同一快照读取，禁止通过 read() 跳转到刚发布的新修订。
             items = []
             deferred = []
+            fallback = None
             expires = None
             lookahead_end = None
             seen = set()
@@ -788,7 +801,12 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                     if item is not None and (not _automatic or explanation["auto_eligible"]):
                         item["match"] = explanation
                         until = report_expiry(item, row["created"], evidence=item["evidence"]) if _automatic else None
-                        if (relevant and reference_status(item, report_until=until)) or (not relevant and deferred):
+                        recheck = relevant and reference_status(item, report_until=until)
+                        if row["id"] in background and recheck in (None, "historical_scope"):
+                            if fallback is None:
+                                explanation["stage_background"] = True
+                                fallback = item
+                        elif recheck or (not relevant and deferred):
                             deferred.append(item)
                         else:
                             items.append(item)
@@ -798,7 +816,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                     break
                 # Preserve normal fast-path costs. Only search a bounded extra
                 # suffix when recheck-only matches occupy a requested slot.
-                if lookahead_end is None and len(items) + len(deferred) >= limit:
+                if lookahead_end is None and (fallback is not None or len(items) + len(deferred) >= limit):
                     lookahead_end = recall["examined"] + _RECHECK_LOOKAHEAD
                 if lookahead_end is not None and recall["examined"] >= lookahead_end:
                     break
@@ -813,6 +831,8 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                         recall["pages"] += 1
                         rows = sorted((item for item in next_page if item["id"] not in seen), key=lexical_order)
             items.extend(deferred[:limit - len(items)])
+            if not items and fallback is not None:
+                items.append(fallback)
             references = [{"knowledge_id": item["knowledge_id"], "revision": item["revision"]} for item in items]
             if expires is not None and len(references) == limit:
                 references = {"until": expires, "items": references}

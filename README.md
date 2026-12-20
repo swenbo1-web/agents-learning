@@ -75,6 +75,7 @@ Python **3.10+** · 纯本地 SQLite 权威存储 · 默认零额外模型 API K
 |---|---|---|
 | **按对象和版次匹配** | 结合标题与适用条件核对对象、操作和版次。功能名同时出现在标题和适用范围时，还会核对具体问题。多个版本冲突时，指明版次再查，也可主动查历史 | 只想调打印页边距时，减少误推“打印缺条码”的解法 |
 | **区分当前问题和保留项** | 任务明确分开描述修改目标和保留项时，优先匹配修改目标。保留项仍参与排序，原始数据保护指令继续接受核对 | 询问“修复右键急停，保留多人碰撞”时，减少仅提到多人碰撞的旧验收记录。主动搜索仍可查看原文 |
+| **按阶段找依据** | 明确写出单个阶段编号和具体目标时，优先展示与目标直接相关的内容。仅靠项目范围匹配的早期阶段陈述最多留一个备用索引 | 第七阶段校准轨迹偏移时，仍可看到第五阶段测得的偏移。无关的早期交付结果不会拿来填满卡位 |
 | **结论与前提强制绑定** | 优先呈现结论＋必要适用条件、限制与更正；预算装不下时宁可给读取索引，绝不截断前提 | 消灭“只剩半句正确结论、丢掉关键前置条件”的致命误导 |
 | **2,400 字符有界预算** | 默认总注入预算严格限制在 2,400 字符（可配置），需要深挖时再按需调用读取工具 | 死死锁住自动注入体积，把宝贵的上下文窗口留给复杂推理 |
 | **展示去重与压缩重验** | 持久上下文按修订和来源去重，压缩后重新核对。Antigravity 临时输入会重发必要条件和证据，重复时省去匹配词 | 明确结束的问题不再因一句“继续”重新出现，仍可主动重提 |
@@ -414,7 +415,7 @@ Python 不在 PATH 时，可在终端指定解释器；默认 DSH_HOME 为 `~/.d
 pnpm --dir "$env:USERPROFILE/.dsh/profiles/web" exec agent-learning-dsh-init --profile-directory "$env:USERPROFILE/.dsh/profiles/web" --workspace "D:\Projects\my-project" --python "C:\Python312\python.exe"
 ```
 
-初始化不会开启管理员、历史吸收或自动发布。更新 GitHub 安装后，再运行 `/learning-init` 并重载。已有本地导出安装继续使用下列方式，**不要同时挂载两套 Agent Learning**。
+初始化不会开启管理员、历史吸收或自动发布。更新 GitHub 安装后，可用 `/learning-init --defer-if-active "D:\Projects\my-project"` 检查已绑定项目的活动，终端初始化器也支持 `--defer-if-active`。若提示暂缓，等会话结束后再运行。仅在安装内容改变后重载。首次安装仍按上文执行。已有本地导出安装继续使用下列方式，**不要同时挂载两套 Agent Learning**。
 
 <details>
 <summary>本地源码／wheel 导出安装（也适用于 v1.4.40）</summary>
@@ -901,7 +902,20 @@ Antigravity／DSH 升级使用各自的 `--host` 与 `--upgrade`；省略工作�
 
 ### 覆盖更新已有安装
 
-取得新版源码或解压新版发布包后，从新版入口执行（Antigravity 使用其原导出目录及 `--host antigravity`）：
+**项目还有对话在工作时，建议先用带活动检查的升级。** 在独立终端从新版源码或发布包执行。把目录换成实际的插件导出目录和当前知识库目录。DSH、Antigravity 分别使用自己的目录和 `--host dsh`、`--host antigravity`。
+
+```powershell
+$learningPlugin = Join-Path $env:USERPROFILE "agent-learning-plugins/codex"
+$learningHome = "D:\AgentLearning"  # 替换为当前使用的、含 runtime.sqlite3 的目录
+python -B scripts/learning.py --home "$learningHome" install "$learningPlugin" --host codex --upgrade --defer-if-active
+if ($LASTEXITCODE -ne 0) { return }
+```
+
+- `deferred`（退出码 3）表示保留原安装。近期有未结束的活动，或数据库忙、未登记、无法确认时，不切换目录、不刷新宿主，也不安排后台重试。等会话结束或核对数据目录后再运行。准备好的固定副本可能已存在。
+- `updated` 表示已切换导出目录。Codex 还需刷新宿主缓存、按提示审阅变更的 Hook 并重载连接。DSH 重载对应插件。Antigravity 如已登记侧栏，先执行 `install-ui --upgrade` 刷新登记，再重开宿主。`unchanged` 无需切换。
+- 检查只读本地最近 30 分钟的会话事件状态。Codex 共用缓存和未绑定项目的 DSH 检查同一数据目录下该宿主的默认实例，固定安装的 DSH 和 Antigravity 核对原绑定项目。子代理结束不能代表主会话结束，Antigravity 需原生 Stop 明确报告 `fullyIdle=true`。漏报、长时间静默或检查后新启动的工作仍可能看不到。此检查不能补录漏掉的操作或代替宿主信任。
+
+已确认宿主空闲且需要离线升级时，可用普通命令，不检查活动：
 
 ```powershell
 $learningPlugin = Join-Path $env:USERPROFILE "agent-learning-plugins/codex"
@@ -910,7 +924,7 @@ python -B scripts/learning.py install "$learningPlugin" --host codex --upgrade
 python -B scripts/learning.py install "$learningPlugin" --host codex --upgrade --expected-release-id OLD_RELEASE_ID
 ```
 
-升级先核对原目录的插件身份、固定副本、MCP／Hook 路径和管理文件摘要，再准备完整新版。省略 `--runtime-store` 和 `--hook-mode` 时沿用旧值。管理文件已改动、额外文件与新版路径冲突、目标是源码／固定副本、出现链接或目录内含 `runtime.sqlite3` 等知识数据库时拒绝覆盖。外部 `ALP_HOME` 与 `ALP_CONFIG` 不被读取或修改；知识数据库应保持在导出目录之外。额外个人文件和空目录会保留，不纳入插件管理文件。
+升级先核对原目录的插件身份、固定副本、MCP／Hook 路径和管理文件摘要，再准备完整新版。省略 `--runtime-store` 和 `--hook-mode` 时沿用旧值。管理文件已改动、额外文件与新版路径冲突、目标是源码／固定副本、出现链接或目录内含 `runtime.sqlite3` 等知识数据库时拒绝覆盖。普通升级不打开知识库。活动检查使用显式 `--home`、已有绑定或 `ALP_HOME` 的绝对路径，不允许借此改绑知识库。知识库和用户配置均不写入。额外个人文件和空目录会保留，不纳入插件管理文件。
 
 真正更新的回执给出 `backup_directory` 和新旧 `release_id`；旧导出目录完整保留在插件发现目录之外的同卷 `agent-learning-installations/<安装身份>/backups/`，旧固定运行副本也保留。内容与绑定完全相同时返回 `unchanged`，不生成新备份。目标锁和快照检测并发改动，切换失败尝试恢复原目录。切换有短暂目录间隙；进程硬退出可能留锁或备份，需要人工核对回执、目标及 `.alp-install-*.lock` 后恢复，安装器不自动抢锁或删除备份。不支持通过此入口降级。
 

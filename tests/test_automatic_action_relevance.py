@@ -37,7 +37,8 @@ class AutomaticActionRelevanceTests(unittest.TestCase):
         self.addCleanup(runtime.close)
         return runtime, runtime.project(self.workspace)
 
-    def candidate(self, title, content, *, runtime=None, project=None):
+    def candidate(self, title, content, *, runtime=None, project=None,
+                  applicability="本项目本地安装与交付。", knowledge_kind="solution"):
         runtime, project = runtime or self.r, project or self.p
         self.serial += 1
         conversation = runtime.host_conversation("source-" + str(self.serial))
@@ -48,7 +49,8 @@ class AutomaticActionRelevanceTests(unittest.TestCase):
             problem = runtime._problem(project, conversation, title, "project", [event["id"]], task_binding=task)
         result = runtime.submit_candidate(project, problem_id=problem["id"],
             problem_revision=problem["revision"], title=title, content=content,
-            category="project", applicability="本项目本地安装与交付。", limitations="公开陈述，未独立验证。",
+            category="project", applicability=applicability, knowledge_kind=knowledge_kind,
+            limitations="公开陈述，未独立验证。",
             validation_level="reported", evidence_refs=[event["id"]])
         return result["candidate_id"]
 

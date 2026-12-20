@@ -18,6 +18,16 @@ def host_scope_key(host, instance="default"):
     return f"{host}:{instance}"
 
 
+def scope_owns_conversation(scope, conversation):
+    """Match a validated host scope without opening or initializing a Runtime."""
+    if not isinstance(conversation, str) or not conversation.strip():
+        return False
+    if scope == "codex:default":
+        return not conversation.startswith(_RESERVED)
+    prefix = scope + ":"
+    return conversation.startswith(prefix) and bool(conversation[len(prefix):].strip())
+
+
 class HostSessionMixin:
     def _session_scope(self):
         host = getattr(self, "host", "codex")
@@ -74,13 +84,7 @@ class HostSessionMixin:
         return native if scope == "codex:default" else f"{scope}:{native}"
 
     def owns_conversation(self, conversation):
-        if not isinstance(conversation, str) or not conversation.strip():
-            return False
-        scope = self._session_scope()
-        if scope == "codex:default":
-            return not conversation.startswith(_RESERVED)
-        prefix = scope + ":"
-        return conversation.startswith(prefix) and bool(conversation[len(prefix):].strip())
+        return scope_owns_conversation(self._session_scope(), conversation)
 
     def scope_account_changed(self, notification_id=None):
         """只失效本宿主会话；共享治理执行器因全局 fence 停止接受旧回写。"""

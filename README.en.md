@@ -74,6 +74,7 @@ Stop stuffing thousands of words of raw logs into every prompt. Retrieval filter
 | Injection Guardrail | How It Works | Pain Point Eliminated |
 |---|---|---|
 | **Product and edition matching** | Checks the product, operation and edition. When the title repeats a feature from the scope, it also checks for a matching issue. Specify an edition to resolve conflicting versions, or request the history. | Helps keep missing-barcode fixes out of requests to adjust print margins |
+| **Stage-aware recall** | When you name one numbered stage and a concrete objective, direct matches take priority. Earlier reported project facts matching only the shared scope can supply at most one fallback index. | A Stage 7 calibration task can reuse a Stage 5 drift measurement without replaying unrelated delivery reports. |
 | **Conclusions Bound to Prerequisites** | Delivers the conclusion *together* with its conditions, limits, and corrections; falls back to a compact read index if budget is tight | Eliminates dangerous half-truths where a fix is shown without its required precondition |
 | **Strict 2,400-Character Budget** | Caps automatic context injection at 2,400 characters by default (configurable), delegating deep reads to on-demand MCP tools | Protects your context window from runaway memory bloat |
 | **Exposure tracking and compaction** | Rechecks revision and source after compaction. Antigravity can resend conditions and evidence for a fresh model input while omitting repeated match terms. | Keeps a dismissed issue from resurfacing on “continue” while allowing an explicit return to it |
@@ -417,7 +418,7 @@ If Python is not on PATH, specify its executable in a terminal. The default DSH_
 pnpm --dir "$env:USERPROFILE/.dsh/profiles/web" exec agent-learning-dsh-init --profile-directory "$env:USERPROFILE/.dsh/profiles/web" --workspace "D:\Projects\my-project" --python "C:\Python312\python.exe"
 ```
 
-Initialization enables no administrator, history import or automatic publication. After a GitHub package update, rerun `/learning-init` and reload. Existing local exports can keep the workflow below; **do not mount two Agent Learning instances**.
+Initialization enables no administrator, history import or automatic publication. After a GitHub package update, `/learning-init --defer-if-active "D:\Projects\my-project"` checks activity in the already bound projects. The terminal initializer also accepts `--defer-if-active`. If the update is deferred, wait for the active turn to end and try again. Reload only after a change. For first installation use the original command above. Existing local exports can keep the workflow below. **Do not mount two Agent Learning instances.**
 
 <details>
 <summary>Local source / wheel export installation (also supported by v1.4.40)</summary>
@@ -897,7 +898,20 @@ The standard wheel includes export resources and supports `python -m agent_learn
 
 ### Update an existing installation
 
-After obtaining the new source or extracting a new release package, run its entry:
+**If other conversations may still be working, use a guarded upgrade.** Run the new release from a separate terminal. Substitute the existing export and knowledge directories. For DSH and Antigravity use the corresponding export with `--host dsh` or `--host antigravity`.
+
+```powershell
+$learningPlugin = Join-Path $env:USERPROFILE "agent-learning-plugins/codex"
+$learningHome = "D:\AgentLearning"  # Replace with your existing directory containing runtime.sqlite3
+python -B scripts/learning.py --home "$learningHome" install "$learningPlugin" --host codex --upgrade --defer-if-active
+if ($LASTEXITCODE -ne 0) { return }
+```
+
+- `deferred` (exit code 3) leaves the old export in place. Recent unfinished activity, a busy database or incomplete registration can prevent the switch. Wait for the turn to finish or check the data directory before rerunning. No automatic retry or host refresh is scheduled. The new fixed runtime may already be staged.
+- `updated` means the export has changed. Refresh the Codex plugin cache, review changed Hooks when prompted and reconnect. In DSH reload the installed bundle. In Antigravity refresh an existing sidebar registration with `install-ui --upgrade` and reopen the host. An `unchanged` export needs no switch.
+- The check reads local event status from the last 30 minutes. It covers the default host instance in the selected database for the shared Codex cache and unbound DSH bundles. Bound DSH and Antigravity exports check their original projects. A child finishing cannot close a parent turn. Antigravity must report a native Stop with `fullyIdle=true`. Missing events, long silent work or new turns after the check may escape detection. The check cannot restore missed events or grant Hook trust.
+
+When the host is idle, you can also upgrade offline without checking activity.
 
 ```powershell
 $learningPlugin = Join-Path $env:USERPROFILE "agent-learning-plugins/codex"
@@ -906,7 +920,7 @@ python -B scripts/learning.py install "$learningPlugin" --host codex --upgrade
 python -B scripts/learning.py install "$learningPlugin" --host codex --upgrade --expected-release-id OLD_RELEASE_ID
 ```
 
-The upgrader checks the old plugin identity, fixed runtime, MCP/Hook paths and managed file digests before preparing the new export. Omitted `--runtime-store` and `--hook-mode` inherit their old values. Modified managed files, conflicting extra files, source/fixed runtime targets, links or a knowledge database such as `runtime.sqlite3` inside the export cause rejection. External `ALP_HOME` and `ALP_CONFIG` are neither read nor modified. Keep the database outside the export. Extra personal files and empty directories are retained without becoming managed plugin files.
+The upgrader checks the old plugin identity, fixed runtime, MCP/Hook paths and managed file digests before preparing the new export. Omitted `--runtime-store` and `--hook-mode` inherit their old values. Modified managed files, conflicting extra files, source/fixed runtime targets, links or a knowledge database such as `runtime.sqlite3` inside the export cause rejection. Ordinary upgrades leave the database unopened. The optional check uses an absolute `--home`, the existing binding or `ALP_HOME` and cannot change the data binding. Neither flow writes to the database or user configuration. Extra personal files and empty directories are retained without becoming managed plugin files.
 
 A real update returns `backup_directory` and both release identities. The complete old export is retained on the same volume outside plugin discovery under `agent-learning-installations/<installation-identity>/backups/`, along with the old fixed runtime. Identical content and bindings return `unchanged` without another backup. A target lock and snapshots detect concurrent changes; switch failures attempt restoration. Directory switching has a brief gap. A hard process exit can leave a lock or backup; inspect the receipt, target and `.alp-install-*.lock` before manual recovery. The installer does not steal locks or delete backups automatically. Downgrades are rejected.
 
