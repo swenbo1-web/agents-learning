@@ -293,6 +293,24 @@ class ContextDedupTests(unittest.TestCase):
         self.assertIsNone(self.r.db.execute("SELECT 1 FROM work_exposures WHERE project=? AND memory_id=?",
                                            (self.p, source)).fetchone())
 
+    def test_optional_focus_index_cannot_hide_progress_after_a_second_compaction(self):
+        goal = "优化 K2 的管线调度，不改 K7。"
+        old = self.r.task(self.p, self.conversation)
+        self.r.task_update(self.p, self.conversation, goal, expected_task_id=old["id"],
+                           expected_write_version=old["write_version"])
+        for title, content in (("K2 和 K7 分工", "K2 和 K7 的管线调度已做联调。"),
+                               ("K2 管线调度测量", "K2 管线调度的测量数据以单机为准。")):
+            self.published(self.source(content, capture=False), content=content, title=title)
+        self.progress_time = time.time()
+        with patch.object(time, "time", lambda: self.progress_time):
+            first = self.context(goal, compact=True)
+            self.assertIn("task_focus", first)
+            source = self.task_write()
+            second = self.context(goal, compact=True)
+        self.assertIn(source, second)
+        self.assertIn("历史陈述", second)
+        self.assertNotIn("测量数据以单机为准", second)
+
     def test_repeated_fact_recovery_cannot_ack_a_write_without_the_whole_path(self):
         self.repeated_facts()
         source = self.task_write("long_name_" + "p" * 65 + ".py")

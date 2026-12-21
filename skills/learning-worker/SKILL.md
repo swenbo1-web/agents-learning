@@ -9,6 +9,7 @@ description: "在已接入 Agent Learning 的项目中登记实质任务、按�
 
 ## 登记与交付
 
+- 登记时在 `goal` 先写主要对象和具体目标，另起一句保留修改边界。验收项放入 `scope.verification`，停止条件放入 `scope.stop_conditions`。
 - 实质新任务在首次写入、执行或委派前用 `task_update(new_task=true)` 登记。活动任务的普通续聊沿用原任务，普通问答直接回复。继续已暂停或交付的原任务时先核对用户需求，再用 `resume=true`。
 - 状态调用使用本轮句柄。写入已有任务（含替换）时，从最近的任务回执取得 `expected_task_id` 和 `expected_write_version`，缺少版本或遇到冲突时用 `session_context` 核对后再决定。登记前的事件和委派保留原归属。遇到 `reconnect_required` 由宿主重新绑定，结果未知的写入先核对回执。子 Agent 只读父任务边界，按自己的委派范围反馈。
 - 完成实际交付时上报 `task_update(status="delivered")`，再正常回复用户。开启阶段审核时，父级 `Stop` 封存这次交付，由 Runtime 后续处理。

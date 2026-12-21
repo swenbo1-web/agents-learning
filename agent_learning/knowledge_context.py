@@ -425,8 +425,25 @@ class KnowledgeContextMixin:
                                              manifest, epoch, semantic_signature, environment])
         signature = digest([retrieval_plan, filters, recall_scope, manifest,
                             epoch, self.config["injection_max_chars"], semantic_signature, environment])
-        # 跨短时Hook进程保留重试冷却，不将临时嵌入失败永久缓存成无结果。
+        focus = None
+        if (active_goal and not queued_fault and not file_only
+                and effective == goal == task["goal"].strip()
+                and len(effective_plan["exact_anchors"]) == 2
+                and task.get("scope", {}).get("knowledge_filters", {}) == filters):
+            from . import task_focus
+            focus = task_focus.task_focus(goal, effective_plan)
+            if focus:
+                signature = digest([signature, "task-focus-v1", focus])
+        # An ephemeral host can alternate between a verified prompt and no
+        # input. Keep strict retrieval stable. A missing first prompt defers
+        # only the optional probe until the same goal is verified.
         previous_signature = previous.removeprefix(replay_prefix)
+        allow_focus = bool(focus and _query_available and (raw or {}).get("source") != "clear")
+        resume_focus = False
+        if focus and previous_signature == "await-input:" + signature:
+            previous_signature = signature
+            resume_focus = allow_focus
+        # 跨短时Hook进程保留重试冷却，不将临时嵌入失败永久缓存成无结果。
         if reuse_across_turns and previous_signature.startswith("partial:"):
             if previous_signature == "partial:" + digest([signature, self._task_key(task)]):
                 previous_signature = signature
@@ -461,8 +478,14 @@ class KnowledgeContextMixin:
                 if item["revision"] == ref["revision"]:
                     item["match"] = ref.get("match", {})
                     items.append(item)
+        cached_focus = None
         if not should_search and not tool_only and signature == previous_signature:
             for ref in json.loads(initial["retrieval_refs"]):
+                if ref.get("match") == {"task_focus": True}:
+                    # An index must never be rehydrated as a regular summary.
+                    if delivery == "ephemeral":
+                        cached_focus = ref
+                    continue
                 try:
                     item = self.read(project, ref["knowledge_id"])
                 except ContractError:
@@ -470,6 +493,15 @@ class KnowledgeContextMixin:
                 if item["revision"] == ref["revision"]:
                     item["match"] = ref.get("match", {})
                     items.append(item)
+        supplement = None
+        diagnostics = search_result.get("recall_diagnostics", {})
+        if (allow_focus and (should_search or cached_focus or resume_focus) and not retryable and not cooling
+                and not diagnostics.get("scan_limit_reached") and not diagnostics.get("unreadable_records")
+                and not search_result.get("retrieval", {}).get("scan_truncated")):
+            try:
+                supplement = task_focus.propose(self, project, focus, items, filters, cached_focus)
+            except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                pass  # Optional discovery cannot interrupt the strict result.
         # 压缩后的恢复也依据当前有效查询重新召回。历史展示身份只用于
         # 失效通知，不能绕过相关度门槛把无关旧卡重新塞回当前上下文。
         work_settings = self.config.get("work_memory", {})
@@ -845,6 +877,7 @@ class KnowledgeContextMixin:
                              if f"{item['knowledge_id']}@{item['revision']}" not in json.loads(row[0])]
             self._record_exposure(project, conversation, agent_id, delivered, injected=True,
                                   file_observations=file_observations)
+            formal_end = len(lines)
             # Candidate references and work history use one optional pool. A
             # candidate fault must not remove formal cards or task boundaries.
             optional_budget = min(max(0, remaining()), work_settings.get("max_context_chars", 600))
@@ -1260,6 +1293,28 @@ class KnowledgeContextMixin:
                 self._metric(project, "candidate_context_failed")
             if candidate_delivered:
                 self._metric(project, "candidate_reference_injected", len(candidate_delivered))
+            # Reserve even the optional registered goal before fitting an index.
+            if goal_line is not None:
+                note = "[Agent Learning] 已登记任务目标 " + encode(clean(goal))
+                if len(note) <= remaining():
+                    lines.insert(goal_line, note)
+                    formal_end += 1
+            focus_ref = None
+            if (supplement and not file_only and not work_context_failed and not candidate_context_failed
+                    and eligible == len(delivered) < 3 and not any(pending_source_risk(i) for i in validated)):
+                cost = 0 if delivered else len(header) + 1
+                note = task_focus.deliver(self, project, conversation, supplement, manifest, effective,
+                    active_scope, environment, workspace, dedup, [*delivered, *candidate_delivered, *work_delivered],
+                    remaining() - cost)
+                if note:
+                    # Keep JSON with formal references, above the work-history
+                    # heading, even though it gets last priority for space.
+                    lines[formal_end:formal_end] = [note] if delivered else [header, note]
+                    delivered.append(supplement)
+                    if f"{supplement['knowledge_id']}@{supplement['revision']}" not in prior:
+                        new_delivered.append(supplement)
+                    focus_ref = {"knowledge_id": supplement["knowledge_id"], "revision": supplement["revision"],
+                                 "match": {"task_focus": True}}
             if new_delivered:
                 self._metric(project, "knowledge_injected", len(new_delivered))
             if delivered and delivery == "ephemeral":
@@ -1268,10 +1323,11 @@ class KnowledgeContextMixin:
                 if not tool_only and previous != dismissal:
                     self.db.execute(f"UPDATE {table} SET retrieval_signature=?,retrieval_refs='[]' WHERE {where}",
                                     (dismissal, *key))
-            elif should_search and (not file_only or fault) and not (previous == GOAL_READY and fault):
+            elif (should_search or resume_focus) and (not file_only or fault) and not (previous == GOAL_READY and fault):
                 refs = [{"knowledge_id": i["knowledge_id"], "revision": i["revision"], "match": i.get("match", {})} for i in recalled[:10]]
+                if focus_ref:
+                    refs.append(focus_ref)
                 saved_signature = signature
-                diagnostics = search_result.get("recall_diagnostics", {})
                 if retryable:
                     # 最短五秒、最长一分钟；提醒链在冷却期间仍独立运行。
                     delay = search_result.get("retrieval", {}).get("retry_after_seconds", 5)
@@ -1281,6 +1337,8 @@ class KnowledgeContextMixin:
                                              or search_result.get("retrieval", {}).get("scan_truncated")):
                     # 扫描未完成或记录不可读时，只在本次执行版本内复用。
                     saved_signature = "partial:" + digest([signature, self._task_key(task)])
+                elif focus and delivery == "ephemeral" and not _query_available:
+                    saved_signature = "await-input:" + signature
                 self.db.execute(f"UPDATE {table} SET retrieval_signature=?,retrieval_refs=? WHERE {where}",
                                 (replay_prefix + saved_signature, encode(refs), *key))
             if not file_only and not empty_start and (_query_available or effective.strip()):
@@ -1312,12 +1370,6 @@ class KnowledgeContextMixin:
                                 retryable=retryable, delivered_cards=len(delivered),
                                 delivery_pending=bool(eligible and not delivered),
                                 delivered_work_indices=len(work_delivered))
-            # Quote the complete registered goal only in spare space. Never
-            # displace a warning, an unresolved handoff or a current solution.
-            if goal_line is not None:
-                note = "[Agent Learning] 已登记任务目标 " + encode(clean(goal))
-                if len(note) <= remaining():
-                    lines.insert(goal_line, note)
             output = "\n".join(lines)
         # Cache failures cannot roll back notification acknowledgements or
         # authoritative exposure bookkeeping for the complete rendered output.

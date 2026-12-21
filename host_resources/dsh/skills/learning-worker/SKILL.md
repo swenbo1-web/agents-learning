@@ -9,6 +9,7 @@ Proceed with the user's task. Use Agent Learning when the current project is con
 
 ## Task state and delivery
 
+- Start `goal` with the main subject and objective. Keep edit boundaries in a separate sentence. Put checks in `scope.verification` and stop conditions in `scope.stop_conditions`.
 - Use the current Hook handle for conversation-bound calls. Register substantial new work with `task_update(new_task=true)` before the first write, execution or delegation. Continue an active task in place or use `resume=true` to resume the same inactive work after checking the request. Answer ordinary questions directly.
 - For a write to an existing task, including replacement, pass `expected_task_id` and `expected_write_version` from the latest task receipt. Use `session_context` when these are missing or stale. Prior events and delegations keep their original task attribution.
 - `subagent`, `subagent_fork` and `workflow` children use their fixed assignment to read the parent scope and report their own evidence.

@@ -98,6 +98,8 @@ def describe(output, *, work_delivered=()):
                 "revision": value.get("revision", value.get("reference_version")),
                 "chars": len(line), "digest": digest(line),
                 "member_count": 1 + len(value.get("related_memories", []))}
+        if channel == "formal" and value.get("reference_role") == "task_focus" and value.get("read_required"):
+            card["reference_role"] = "task_focus"
         if kind == "file_update":
             if value.get("source_files_unverified"):
                 observation = work_item.get("file_observation") if isinstance(work_item, dict) else None

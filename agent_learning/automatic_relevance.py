@@ -244,7 +244,7 @@ _REUSABLE_METHOD = re.compile(
 _RULE_TITLE = re.compile(r"规则|规范|约定|约束|方法|原则|机制|方案$|\b(?:policy|rules?|constraints?|procedure)\b", re.I)
 
 
-def _reusable_guidance(title, text):
+def reusable_guidance(title, text):
     return _RULE_TITLE.search(title) or _GUIDANCE.search(text) or has_constraint(text) or _REUSABLE_METHOD.search(text)
 
 
@@ -269,6 +269,24 @@ def _phase_number(marker):
     digits = (marker[1] or marker[2]).translate(_PHASE_DIGITS)
     tens, sep, ones = digits.partition("十")
     return int(tens or 1) * 10 + int(ones or 0) if sep else int(digits)
+
+
+def task_phrases(detail, *, from_baseline=False):
+    """Only the objective clause can supply phrases for a spare fact title."""
+    if _PHASE.search(detail):
+        return ()
+    if from_baseline:
+        # In “从 K2 上轮实验继续，改进管线调度”, the first clause is history.
+        parts = re.split(r"[，,]\s*(?=优化|改进|调整|只改|推进)", detail, maxsplit=1)
+        if len(parts) != 2:
+            return ()
+        detail = parts[1]
+    detail = re.split(r"[，,。.;；\n]", detail.casefold(), maxsplit=1)[0]
+    detail = _ZH_GENERIC.sub(" ", _EN_GENERIC.sub(" ", detail))
+    detail = re.sub(r"改进|推进|调整|模块|研发|开发|优化", " ", detail)
+    phrases = re.findall(r"(?=([\u3400-\u9fff]{4}))", detail)
+    phrases.extend(re.findall(r"(?=\b([a-z]{3,} [a-z]{3,})\b)", detail))
+    return tuple(dict.fromkeys(phrases))[:12]
 
 
 def stage_focus(query):
@@ -302,7 +320,7 @@ def stage_background(focus, body, topic):
     if ("保留" in content and "分母" in content and (_STAGE_STATUS.search(title) or _TALLY.search(content))
             and not _RETENTION_INTENT.search(guidance)):
         guidance = title + "\n" + _DENOMINATOR_OBSERVATION.sub(" ", content)
-    if _reusable_guidance(title, guidance):
+    if reusable_guidance(title, guidance):
         return False
     if any(_phase_number(match) == number for match in _PHASE.finditer(topic["content"])):
         return False
@@ -323,7 +341,7 @@ def report_expiry(body, created, *, evidence=()):
     if not ((_TEST_SUBJECT.search(text) and _TEST_OUTCOME.search(text)) or
             (_STAGE_STATUS.search(title) and (_STATE_CLAIM.search(content) or _STAGE_RESULT.search(content)))):
         return None
-    if _reusable_guidance(title, text):
+    if reusable_guidance(title, text):
         return None
     # Delayed review or publication does not renew a past test result.
     latest = max((event["created"] for event in evidence

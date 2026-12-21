@@ -224,6 +224,10 @@ def match_terms(text):
     return terms(canonical_text(text))
 
 
+def query_weights(selected):
+    return {word: 2 if len(word) > 1 and _CHINESE.fullmatch(word) else 1 for word in selected}
+
+
 def _index_text(body):
     parts = [body.get(field, "solution" if field == "knowledge_kind" else "")
              for field in _FIELD_WEIGHTS]
@@ -439,7 +443,8 @@ def _match_info(body_json, query_weights, denominator, query, *, _values=None, _
     return result
 
 
-def lexical_rows(db, project, plan, filters=None, *, page=0, diagnostics=None, max_candidates=None):
+def lexical_rows(db, project, plan, filters=None, *, page=0, diagnostics=None, max_candidates=None,
+                 title_phrases=()):
     """Bound FTS recall without installing per-query SQLite functions.
 
     Manual queries retain the broad lane. Automatic queries that require every
@@ -448,6 +453,11 @@ def lexical_rows(db, project, plan, filters=None, *, page=0, diagnostics=None, m
     """
     filters = filters or {}
     conditions = _filter_sql(filters)
+    if title_phrases:
+        # A title-only fallback cannot use body-only matches. Apply that
+        # condition before LIMIT so noisy bodies cannot fill the whole page.
+        title = "lower(CASE WHEN json_valid(k.body) THEN json_extract(k.body,'$.title') END)"
+        conditions += " AND (" + " OR ".join(f"instr({title},?)" for _ in title_phrases) + ")"
     base = ("SELECT k.* FROM knowledge_fts JOIN active a ON "
             "knowledge_fts.project=a.project AND knowledge_fts.id=a.id AND "
             "CAST(knowledge_fts.revision AS INTEGER)=a.revision JOIN knowledge k ON "
@@ -458,7 +468,13 @@ def lexical_rows(db, project, plan, filters=None, *, page=0, diagnostics=None, m
     anchors = plan.get("exact_anchors", [])
     lanes = []
     if anchors:
-        lanes.append((" AND ".join(quote(word) for word in anchors), _LEXICAL_CANDIDATES // 2))
+        expression = " AND ".join(quote(word) for word in anchors)
+        if title_phrases:
+            # Use the existing FTS terms to narrow the title checks first.
+            groups = ["(" + " AND ".join(quote(w) for w in terms(p) if len(w) > 1) + ")"
+                      for p in title_phrases]
+            expression += " AND (" + " OR ".join(groups) + ")"
+        lanes.append((expression, _LEXICAL_CANDIDATES // 2))
     if not (anchors and plan.get("required_anchor_recall")):
         lanes.append((" OR ".join(quote(word) for word in plan["recall_terms"]),
                       _LEXICAL_CANDIDATES // 2 if anchors else _LEXICAL_CANDIDATES))
@@ -471,7 +487,8 @@ def lexical_rows(db, project, plan, filters=None, *, page=0, diagnostics=None, m
                 break
             maximum = min(maximum, remaining)
         if expression:
-            found = db.execute(base, (expression, project, *filters.values(), maximum, offset)).fetchall()
+            values = (expression, project, *filters.values(), *title_phrases, maximum, offset)
+            found = db.execute(base, values).fetchall()
             if remaining is not None:
                 remaining -= len(found)
             if diagnostics is not None and len(found) == maximum:
@@ -643,7 +660,7 @@ class KnowledgeIndexMixin(SemanticRetrievalMixin):
                     references = None
 
             conditions = _filter_sql(filters)
-            weights = {word: 2 if _CHINESE.fullmatch(word) and len(word) > 1 else 1 for word in selected}
+            weights = query_weights(selected)
             denominator = sum(weights.values())
             # 只在本次快照中复用分析结果；缓存校验、解释和语义门槛共用同一修订的词元。
             analyses = {}

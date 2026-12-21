@@ -488,7 +488,7 @@ const WORKER_TOOL_SPECS = [
         },
         "goal": {
           "type": "string",
-          "description": "Current user-authorized goal; ordinary questions do not need a synthetic task."
+          "description": "State the authorized subject and concrete objective first. Keep edit boundaries in a separate sentence and checks in scope.verification. Ordinary questions need no task."
         },
         "scope": {
           "type": "object",

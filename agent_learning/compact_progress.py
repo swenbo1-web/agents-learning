@@ -27,6 +27,16 @@ def prior_references(runtime, project, conversation, task, workspace, previous, 
         # must not make a different selection look like the previous set.
         if len(rows) != len(injected) or {f"{row[0]}@{row[1]}" for row in rows} != set(injected):
             return {}
+        # A spare task-focus title is neither a complete fact nor a missing
+        # receipt. Exclude only that exact, demonstrably index-only entry,
+        # after checking the complete set of cached delivery identities.
+        if len(rows) > 1 and any(not row[4] for row in rows):
+            refs = json.loads(previous["retrieval_refs"])
+            extra = [(ref.get("knowledge_id"), str(ref.get("revision"))) for ref in refs
+                     if isinstance(ref, dict) and ref.get("match") == {"task_focus": True}]
+            if len(extra) == 1:
+                rows = [r for r in rows if not (tuple(r[:2]) == extra[0] and not r[4]
+                                               and isinstance(r[3], str) and r[3].endswith(":[]"))]
         now = time.time()
         if any(not row[4] or type(row[5]) not in (int, float) or not 0 < row[5] <= now for row in rows):
             return {}
