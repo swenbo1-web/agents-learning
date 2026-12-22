@@ -1,5 +1,7 @@
 # agents-learning
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-swenbo1-web-agents-learning-bfce4daf/badge.svg)](https://www.tensorblock.co/mcp/servers/github-swenbo1-web-agents-learning-bfce4daf)
+
 [简体中文](README.md) | [English](https://github.com/swenbo1-web/agents-learning/blob/main/README.en.md)
 
 [![Offline plugin checks](https://github.com/swenbo1-web/agents-learning/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/swenbo1-web/agents-learning/actions/workflows/ci.yml)
