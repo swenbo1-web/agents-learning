@@ -440,6 +440,9 @@ def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, e
                 locked = inspect_installation(target, _hook_commands, expected_release_id, target_host=host)
                 if locked["snapshot"] != previous["snapshot"]:
                     raise ContractError("installation changed before update lock was acquired")
+                if host == "codex" and previous["receipt"].get("panel_workspace"):
+                    from .codex_rollout import protect_pair
+                    protect_pair(target, Path(previous["receipt"]["panel_workspace"]))
             elif target.exists():
                 raise ContractError("installation destination appeared during export; it was preserved")
             stage = "runtime_release"
@@ -488,6 +491,8 @@ def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, e
                     "protocol_version": release["protocol_version"], "content_digest": release["content_digest"],
                     "python": selected_python, "hook_mode": hook_mode, "target_host": host}
                 if panel_workspace is not None:
+                    from .codex_rollout import compatibility
+                    receipt["codex_rollout"] = compatibility()
                     receipt["panel_workspace"] = str(panel_workspace)
                 if host == "antigravity":
                     receipt.update(workspace=str(workspace), home=str(home))

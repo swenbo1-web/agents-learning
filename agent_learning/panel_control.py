@@ -75,12 +75,14 @@ def _project_for_workspace(runtime, workspace):
 
 
 class PanelControl:
-    def __init__(self, runtime, project, workspace, installation, require_context=True, *, project_ui=False):
+    def __init__(self, runtime, project, workspace, installation, require_context=True, *, project_ui=False,
+                 rollout_binding=None):
         if type(project_ui) is not bool or project_ui and runtime.host != "codex":
             raise ContractError("project UI authorization is available only for Codex")
         self.runtime, self.project = runtime, project
         self.workspace, self.installation = workspace, installation
         self.project_ui = project_ui
+        self.rollout_binding = rollout_binding
         self.require_context = require_context and not project_ui
         self.epoch, self.governance_epoch = runtime.session_epoch(), runtime.host_epoch()
         self.leases, self.requests = OrderedDict(), OrderedDict()
@@ -96,6 +98,9 @@ class PanelControl:
     def _installation(self):
         if self.installation is None:
             raise ContractError("project_panel_not_installed")
+        if self.rollout_binding:
+            from .codex_rollout import recheck
+            recheck(self.workspace, self.installation, self.rollout_binding)
         from .install import _hook_commands
         from .install_update import inspect_installation
         cache = _inspection_scope.get()
@@ -129,6 +134,7 @@ class PanelControl:
         if _project_for_workspace(self.runtime, bound) != self.project:
             raise ContractError("panel_project_mismatch")
         return {"workspace": str(_path(bound)), "release_id": receipt["release_id"],
+                **({"rollout_binding": self.rollout_binding} if self.rollout_binding else {}),
                 "installation": str(Path(self.installation).resolve()),
                 **({"checkout": str(worktree.checkout), "worktree": worktree} if worktree else {}),
                 "receipt_digest": hashlib.sha256(encode(receipt).encode("utf-8")).hexdigest()}

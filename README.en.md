@@ -846,7 +846,7 @@ Default installations can share the same default directory. For a custom directo
 
 Review cases manually through a separate administrator interface, or configure a CLI knowledge reviewer for the corresponding host; DSH supports v1.4.40 or later. An admin skill is guidance; the default native MCP role remains worker. See [administrator setup](#optional-administrator-executor). Automatic review, scheduling, publication and remote services remain disabled by default. Local SQLite sharing is on one device; sharing across devices needs separate synchronization.
 
-Current source v1.4.102 uses schema **27**, internal publication protocol **25**, and formal/work/semantic indexes **7/3/1**. Routine deferral, terminal capture and phase backlogs are checked separately. Manual historical queries, guides, risk notices and strict task handoffs remain available. Partial public responses are not complete phase delivery. Update and reload shared-database hosts together. Installation enables no administrator, history or publication policy. Real-task acceptance is separate.
+Current source v1.4.103 uses schema **27**, internal publication protocol **25**, and formal/work/semantic indexes **7/3/1**. Routine deferral, terminal capture and phase backlogs are checked separately. Manual historical queries, guides, risk notices and strict task handoffs remain available. Partial public responses are not complete phase delivery. Update and reload shared-database hosts together. Installation enables no administrator, history or publication policy. Real-task acceptance is separate.
 
 Upgrade Antigravity or DSH with its matching `--host` and `--upgrade`. Omitted workspace/home bindings are preserved; explicit changes update both MCP and Hooks. Update a custom Codex MCP entry's runtime paths as described below. Old exports and runtime copies are retained, and external knowledge/configuration is untouched. Reload or reinstall host caches and review changed entries. Hosts can share one fixed runtime release but update their own export directories.
 
@@ -896,6 +896,36 @@ To make covered tool calls fail closed even when configuration is damaged, expli
 The source `.mcp.json` is a template; installation renders actual absolute paths into the exported copy. Native Codex catalog loading and installation commands have been checked locally with isolated configuration, without changing the current user's plugin configuration.
 
 The standard wheel includes export resources and supports `python -m agent_learning.cli`. The runtime, CLI and MCP use UTF-8; Chinese requests do not need ASCII escaping to work around system encoding.
+
+### Upgrade Codex with conversations in progress
+
+Starting with 1.4.103, a project already wired with `codex-connect` can retain its old installation while new processes use a sibling export. Check the version loaded by each connection with `learning_status`. Codex still requires the user to review changed Hooks.
+
+Use the existing project, knowledge directory, interpreter and Hook mode. This example uses observe mode and an external project installation.
+
+```powershell
+$project = "D:\Projects\my-project"
+$homePath = "D:\AgentLearning"
+$old = Join-Path $env:USERPROFILE "agent-learning-plugins/codex-my-project"
+$new = "$old-1.4.103"
+$receipt = Get-Content -LiteralPath (Join-Path $old "runtime-release.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+$py = $receipt.python
+$baseArgs = @("-B", "scripts/learning.py", "--workspace", $project, "--home", $homePath)
+& $py @baseArgs install $new --host codex --hook-mode observe --runtime-store (Split-Path $receipt.runtime_directory -Parent)
+if ($LASTEXITCODE) { return }
+$linkArgs = @("codex-connect", "--installation", $new, "--rolling-from", $old)
+# Keep the next line when linked worktrees still use an inherited 1.4.101 or 1.4.102 connection
+$linkArgs += "--keep-project-launcher"
+& $py @baseArgs @linkArgs --check
+if ($LASTEXITCODE) { return }
+& $py @baseArgs @linkArgs
+```
+
+Omit `--keep-project-launcher` to switch new primary connections immediately. Keeping it preserves the primary's command while the updated global launcher can serve registered worktrees. Pass the original `--config` for a custom `ALP_CONFIG`. Verify each existing project before updating the separate marketplace export and refreshing the shared plugin cache once. Let running connections finish.
+
+Both installations must match the project, interpreter, runtime store, storage paths and Hook mode. Their protocols and database formats must be compatible. Each process runs its own verified code. Failed wiring attempts restore files where possible and preserve concurrent edits and backups.
+
+Once the project is idle and old processes have exited, run `& $py @baseArgs codex-connect --installation $new --rolling-from $old --finish-rollout` and reload the project connection. This retires the overlap registration and leaves the old export and shared runtimes intact. Keep both exports in place during the transition. No administrator is started or Hook trust granted.
 
 ### Update an existing installation
 
@@ -1242,7 +1272,7 @@ Immutable sanitized source versions, locations and receipts live in the independ
 
 ## Current version and compatibility
 
-**Current source version 1.4.102 uses schema 27, internal publication protocol 25 and formal/work/optional semantic indexes 7/3/1.** It records protocol completion, business results, capture acknowledgements, task delivery and phase eligibility separately. The upgrade preserves existing call locks, unknown usage, publication policy and completed receipts. Update and reload shared-database hosts together.
+**Current source version 1.4.103 uses schema 27, internal publication protocol 25 and formal/work/optional semantic indexes 7/3/1.** It records protocol completion, business results, capture acknowledgements, task delivery and phase eligibility separately. The upgrade preserves existing call locks, unknown usage, publication policy and completed receipts. Update and reload shared-database hosts together.
 
 The following entries describe changes and release status at the time of each historical version:
 
@@ -2024,7 +2054,11 @@ Live desktop Hook trust, automatic account event wiring, parent/child MCP connec
 ## Release notes
 
 <details>
-<summary>Expand feature changes and compatibility notes for 1.3.0–1.4.102</summary>
+<summary>Expand feature changes and compatibility notes for 1.3.0–1.4.103</summary>
+
+## Overlapping Codex connections (1.4.103)
+
+Register a compatible second release for an existing project, preserve the legacy launcher for linked worktrees, and explicitly retire the overlap. Unregistered mismatches still fail closed. Database schema 27 is unchanged.
 
 ## Grouped reminders for older work summaries (1.4.102)
 

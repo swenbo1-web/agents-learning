@@ -146,6 +146,11 @@ def parser():
     codex_connect.add_argument("--config", help="与Hooks一致的Agent Learning配置文件")
     codex_connect.add_argument("--codex-home", help="Codex配置目录；默认CODEX_HOME或~/.codex")
     codex_connect.add_argument("--check", action="store_true", help="只读核对接线，不创建数据或调用模型")
+    codex_connect.add_argument("--rolling-from", help="保留同一项目旧安装，为已验证的新副本登记并行接入")
+    codex_connect.add_argument("--keep-project-launcher", action="store_true",
+                               help="旧工作树仍在运行时保留主项目原启动参数，与 --rolling-from 合用")
+    codex_connect.add_argument("--finish-rollout", action="store_true",
+                               help="旧连接退出后切换为单版本接线，保留原导出和固定副本")
     codex_connect.add_argument("--all-worktrees", action="store_true",
                                help="旧宿主兼容模式，显式写入各工作树独立配置。通常只需连接主项目")
     codex_connect.add_argument("--consolidate-worktrees", action="store_true",
@@ -551,7 +556,9 @@ def main(argv=None):
                 from .codex_connect import connect
                 result = connect(args.installation, workspace=args.workspace, home=args.home, config=args.config,
                     codex_home=args.codex_home, check=args.check, repair_python=args.repair_python,
-                    all_worktrees=args.all_worktrees, consolidate_worktrees=args.consolidate_worktrees)
+                    all_worktrees=args.all_worktrees, consolidate_worktrees=args.consolidate_worktrees,
+                    rolling_from=args.rolling_from, keep_project_launcher=args.keep_project_launcher,
+                    finish_rollout=args.finish_rollout)
                 print(encode(result))
                 return 1 if result["status"] == "partial" else 0
             elif args.command == "codex-action":
@@ -643,6 +650,9 @@ def main(argv=None):
                 fixed_runtime = source if (source / "release.json").is_file() or RELEASE_DIRECTORY.fullmatch(source.name) else None
                 project_installation = require_project_installation(args.workspace or str(Path.cwd()), installation,
                                                                      host=args.host, runtime_directory=fixed_runtime)
+            if project_installation and "rollout" in project_installation:
+                from .codex_rollout import verify_environment
+                verify_environment(project_installation, args.home)
         if args.command == "panel-serve":
             from .panel_control import serve_panel
             if hasattr(sys.stdin, "reconfigure"):

@@ -329,6 +329,11 @@ def main(arguments: list[str] | None = None) -> int:
             _failure(kind, _mode(explicit_mode), code)
         return 0
     mode = _mode(explicit_mode)
+    required_mode = binding.get("rollout", {}).get("hook_mode")
+    if required_mode and required_mode != (explicit_mode or environment_mode):
+        # A shared launcher must not drop either side's enforcement during overlap.
+        _failure(kind, "enforce" if "enforce" in (mode, required_mode) else mode, "release_unverified")
+        return 0
     try:
         from agent_learning.release import validate_entry
 
@@ -349,6 +354,9 @@ def main(arguments: list[str] | None = None) -> int:
             # The short-lived Hook process and its workers share the primary
             # installation's storage and policy paths.
             os.environ.update(ALP_HOME=str(home), ALP_CONFIG=str(config))
+        if "rollout" in binding:
+            from agent_learning.codex_rollout import verify_environment
+            verify_environment(binding)
         runtime = Runtime()
         try:
             with hook_writes(runtime, kind):

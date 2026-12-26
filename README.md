@@ -850,7 +850,7 @@ python -B scripts/learning.py --workspace "D:\Projects\my-project" --host antigr
 
 可用单独的管理员接口人工整理案例，或按对应宿主配置 CLI 自动知识审核；DSH 使用 v1.4.40 或后续版本。native admin skill 只是操作说明，默认 MCP 仍是 worker；具体开启方法见[管理员执行器](#可选管理员执行器)。自动审核、后台调度、发布和远端服务继续默认关闭；本地 SQLite 共享限于同一台机器，跨设备共享仍需独立同步设计。
 
-当前源码 v1.4.102 使用数据库 schema **27**、内部发布协议 **25**，正式／工作／语义索引为 **7／3／1**。状态流水暂存、终态采集与阶段待办分别验收；手动历史查询、指南、风险通知及严格任务交接仍可用。部分公开回复仍不等于完整阶段交付。共库宿主一起更新再重载，安装不启用管理员、历史吸收或发布策略；真实任务验收需独立进行。
+当前源码 v1.4.103 使用数据库 schema **27**、内部发布协议 **25**，正式／工作／语义索引为 **7／3／1**。状态流水暂存、终态采集与阶段待办分别验收；手动历史查询、指南、风险通知及严格任务交接仍可用。部分公开回复仍不等于完整阶段交付。共库宿主一起更新再重载，安装不启用管理员、历史吸收或发布策略；真实任务验收需独立进行。
 
 Antigravity／DSH 升级使用各自的 `--host` 与 `--upgrade`；省略工作区和数据路径会保留原绑定，显式修改会同时更新 Hook／MCP。Codex 自定义 MCP 入口需按下节同步新运行路径。升级保留旧导出和固定副本，不覆盖外部知识与配置；宿主有缓存时需要重新加载／安装并审阅新入口。多个宿主可复用同一固定运行 release，但需分别更新各自的安装目录。
 
@@ -900,6 +900,36 @@ Antigravity／DSH 升级使用各自的 `--host` 与 `--upgrade`；省略工作�
 源码中的 `.mcp.json` 是模板，安装副本会将路径渲染为实际绝对路径。本机已用隔离配置验证 Codex 原生加载与安装命令，未改当前用户的插件配置。
 
 标准 wheel 包含导出资源，也支持 `python -m agent_learning.cli` 入口。运行时、CLI 和 MCP 均使用 UTF-8；无需把中文请求转义成 ASCII 来绕过系统编码。
+
+### Codex 有对话在运行时怎样升级
+
+从 1.4.103 起，已用 `codex-connect` 接入的项目可以保留旧安装，给新进程登记一份同级的新安装。旧进程继续用原副本。新连接实际加载哪个版本取决于宿主何时重载，可用 `learning_status` 查看。新 Hook 仍需由用户在 Codex 中审阅。
+
+下面以已有的外部项目安装为例。将路径换成自己的项目和现用知识目录。请保留原来的解释器、配置路径和 Hook 模式。示例使用观察模式。
+
+```powershell
+$project = "D:\Projects\my-project"
+$homePath = "D:\AgentLearning"
+$old = Join-Path $env:USERPROFILE "agent-learning-plugins/codex-my-project"
+$new = "$old-1.4.103"
+$receipt = Get-Content -LiteralPath (Join-Path $old "runtime-release.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+$py = $receipt.python
+$baseArgs = @("-B", "scripts/learning.py", "--workspace", $project, "--home", $homePath)
+& $py @baseArgs install $new --host codex --hook-mode observe --runtime-store (Split-Path $receipt.runtime_directory -Parent)
+if ($LASTEXITCODE) { return }
+$linkArgs = @("codex-connect", "--installation", $new, "--rolling-from", $old)
+# 1.4.101、1.4.102 仍有继承主项目连接的 Git 工作树在运行时，保留下一行
+$linkArgs += "--keep-project-launcher"
+& $py @baseArgs @linkArgs --check
+if ($LASTEXITCODE) { return }
+& $py @baseArgs @linkArgs
+```
+
+普通项目可省略 `--keep-project-launcher`，让主项目的新连接直接加载新版。保留它时，主项目启动参数不变，新版全局入口可以为已登记的工作树提供新版连接。自定义 `ALP_CONFIG` 时在接线参数中传入原 `--config`。每个现用项目都要分别核对，最后更新独立的市场导出并刷新一次共享插件缓存。不要在工作中强制重载旧连接。
+
+新旧安装必须属于同一项目，解释器、运行目录的父目录、数据路径、Hook 模式、协议和数据库版本必须兼容。两边只运行各自已经校验的代码。涉及未确认的自定义权限时保留原配置。接线失败会尝试恢复已修改的文件，保留并发编辑和备份。
+
+等使用这对安装的会话空闲、旧进程退出后，执行 `& $py @baseArgs codex-connect --installation $new --rolling-from $old --finish-rollout`，再重载项目连接。收尾会撤下并行登记，保留旧目录和共用的固定副本。并行期间不要覆盖、移动或删除其中任一安装。此流程不修改宿主信任，不启动管理员。
 
 ### 覆盖更新已有安装
 
@@ -1195,7 +1225,7 @@ python -B scripts/learning.py --workspace "D:\Projects\your-project" history-ski
 
 ## 当前版本与兼容
 
-**当前源码版本为1.4.102，数据库 schema 为27，内部发布协议为25，正式／工作／可选语义索引为7／3／1。** 区分协议完成与业务成功、采集确认与任务交付、当前可执行队列与受保护阶段待办。旧调用锁、未知用量和原发布策略保留，不重试旧模型请求或补写已完成回执。共库宿主一起更新再重载；源码更新不等于已更新现用安装或发布新下载包。
+**当前源码版本为1.4.103，数据库 schema 为27，内部发布协议为25，正式／工作／可选语义索引为7／3／1。** 区分协议完成与业务成功、采集确认与任务交付、当前可执行队列与受保护阶段待办。旧调用锁、未知用量和原发布策略保留，不重试旧模型请求或补写已完成回执。共库宿主一起更新再重载；源码更新不等于已更新现用安装或发布新下载包。
 
 以下为历次版本变更，描述各版本发布时的状态：
 
@@ -1989,7 +2019,11 @@ Windows、Python 3.12.14 下 **736 项离线回归全套通过**，零失败、�
 ## 版本更新记录
 
 <details>
-<summary>展开 1.3.0～1.4.102 的功能变更与兼容说明</summary>
+<summary>展开 1.3.0～1.4.103 的功能变更与兼容说明</summary>
+
+## Codex 新旧连接并存（1.4.103）
+
+新增按项目登记并行版本、保留旧工作树启动参数及显式收尾的流程。旧连接与新连接各自验证安装和权限。未登记的旧入口仍按原有规则拒绝版本不匹配。数据库沿用 schema 27。
 
 ## 合并旧工作摘要提醒（1.4.102）
 

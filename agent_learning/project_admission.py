@@ -126,7 +126,8 @@ def _binding(workspace, installation, owner, host, runtime_directory, release, l
     if receipt.get("target_host", "codex") != host:
         raise ContractError("project_not_installed")
     runtime = safe_path(receipt["runtime_directory"])
-    if runtime_directory is not None and runtime != safe_path(runtime_directory):
+    requested = safe_path(runtime_directory) if runtime_directory is not None else runtime
+    if runtime != requested and (host != "codex" or release is not None):
         raise ContractError("project_not_installed")
     if not runtime.is_dir() or runtime == installation or runtime in installation.parents or installation in runtime.parents:
         raise ContractError("project_not_installed")
@@ -183,6 +184,9 @@ def _binding(workspace, installation, owner, host, runtime_directory, release, l
     if inherited:
         result["checkout"] = str(linked.checkout)
         result["worktree_registration"] = (str(linked.git_dir), linked.git_dir_identity)
+    if runtime != requested:
+        from .codex_rollout import admit
+        return admit(result, requested, workspace, linked)
     return result
 
 

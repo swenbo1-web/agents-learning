@@ -34,6 +34,9 @@ def repair_python(destination, python=None, *, expected_release_id=None, allow_v
             result["next_steps"].append("Refresh any registered UI bridge with install-ui --upgrade.")
         if receipt["python"] == selected:
             return result
+        if host == "codex" and receipt.get("panel_workspace"):
+            from .codex_rollout import protect_pair
+            protect_pair(target, Path(receipt["panel_workspace"]))
         try:
             staging = Path(tempfile.mkdtemp(prefix=".alp-staging-", dir=target.parent))
             info = staging.stat()

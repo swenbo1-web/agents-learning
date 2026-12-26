@@ -52,6 +52,17 @@ def inherited_binding(cwd):
         # customized launcher. Those require their own explicit connection.
         server = {"command": sys.executable, "cwd": link.primary,
                   "args": _server_args(runtime, binding["installation"])}
-        return binding if _matches_connection(fields, server, os.environ) else None
+        if not _matches_connection(fields, server, os.environ):
+            if "rollout" in binding:
+                alternate = binding["rollout"]["previous_runtime"]
+            else:
+                # A retained worker may see the primary launcher's path change.
+                # Accept only the exact verified successor command.
+                from .codex_rollout import admit
+                alternate = admit(binding, None, cwd, link)["runtime_directory"]
+            server["args"] = _server_args(Path(alternate), binding["installation"])
+            if not _matches_connection(fields, server, os.environ):
+                return None
+        return binding
     except (ContractError, KeyError, ValueError, TypeError, OSError, RecursionError):
         return None

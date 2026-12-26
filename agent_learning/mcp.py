@@ -305,13 +305,16 @@ class Server:
         self.panel_discovery = panel_discovery
         if panel_installation is not None and role == "worker":
             from .panel_control import PanelControl
-            self.panel = PanelControl(runtime, project, workspace, panel_installation, require_context=True)
+            options = ({"rollout_binding": self.installation_identity}
+                       if (self.installation_identity or {}).get("rollout") else {})
+            self.panel = PanelControl(runtime, project, workspace, panel_installation, require_context=True,
+                                      **options)
             if self.panel.eligible():
                 self.tools[PANEL_TOOLS[0][0]] = PANEL_TOOLS[0][1:]
                 if runtime.host == "codex":
                     # Codex 的本地桥不一定声明 iframe 扩展；原生菜单描述与旧卡片协商分别处理。
                     self.direct_panel = PanelControl(runtime, project, workspace, panel_installation,
-                                                     require_context=False, project_ui=True)
+                                                     require_context=False, project_ui=True, **options)
                     if self._direct_panel_eligible():
                         self.tools.update({name: (description, contract) for name, description, contract in DIRECT_PANEL_TOOLS})
 

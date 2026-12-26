@@ -385,15 +385,24 @@ def _generated_connector(raw, desired, receipt):
 
 
 def connect(installation, workspace=None, *, home=None, config=None, codex_home=None, check=False,
-            repair_python=False, all_worktrees=False, consolidate_worktrees=False):
+            repair_python=False, all_worktrees=False, consolidate_worktrees=False,
+            rolling_from=None, keep_project_launcher=False, finish_rollout=False):
     """Wire one project. Separate connectors are an explicit compatibility option."""
-    if any(type(flag) is not bool for flag in (check, repair_python, all_worktrees, consolidate_worktrees)):
+    if any(type(flag) is not bool for flag in (check, repair_python, all_worktrees, consolidate_worktrees,
+                                                keep_project_launcher, finish_rollout)):
         raise ContractError("Codex connection options must be boolean")
+    if (((keep_project_launcher or finish_rollout) and not rolling_from)
+            or (keep_project_launcher and finish_rollout)):
+        raise ContractError("choose one rollout step with --rolling-from")
     if consolidate_worktrees and (all_worktrees or repair_python):
         raise ContractError("consolidate worktree connections separately from batch wiring or Python repair")
     receipt, installation, workspace = _binding(installation, workspace, allow_linked=True, use_current_checkout=True)
     runtime_package = Path(receipt["runtime_directory"]) / "agent_learning"
     primary = safe_path(receipt["panel_workspace"])
+    anchor = safe_path(rolling_from) if rolling_from is not None else None
+    if anchor and (repair_python or all_worktrees or consolidate_worktrees or primary != workspace
+                   or anchor == installation or anchor.parent != installation.parent):
+        raise ContractError("roll out only sibling installations at the primary workspace")
     if not (runtime_package / "codex_connect.py").is_file():
         raise ContractError("upgrade the project plugin before connecting native UI discovery")
     inheritance = (runtime_package / "codex_inheritance.py").is_file()
@@ -431,7 +440,7 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
     if consolidate_worktrees and not (global_path.is_file() and project_path.is_file()):
         raise ContractError("connect the primary project first; configuration preserved")
     discovery = _server_args(runtime_package.parent, inherit_worktrees=inheritance)
-    worker = _server_args(runtime_package.parent, installation)
+    worker = _server_args(runtime_package.parent, anchor if anchor and not finish_rollout else installation)
     projects = {project_path: workspace}
     registrations = {}
     for link in links:
@@ -447,14 +456,22 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
         raise ContractError("Codex home and project configuration must be separate")
     # Lock in a common order. Publish the primary before checking inherited admission.
     paths = [global_path, *projects]
+    if anchor:
+        from .codex_rollout import marker, plan
+        route = marker(anchor)
+        if route in paths:
+            raise ContractError("rollout registration must be separate from Codex configuration")
     with ExitStack() as stack:
         if not check:
-            for path in sorted(paths, key=str):
+            for path in sorted(paths + ([anchor, installation, route] if anchor else []), key=str):
                 link = registrations.get(path)
                 if link and linked_worktree_identity(link.checkout) != link:
                     raise ContractError(f"linked Git worktree changed during connection: {link.checkout}")
                 stack.enter_context(installation_lock(path))
         before, after = {}, {}
+        if not anchor and not check:
+            from .codex_rollout import protect_pair
+            protect_pair(installation, primary, reconnect=True)
         inheritable = inheritance
         for path in paths:
             root = projects.get(path)
@@ -463,6 +480,9 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                                 "cwd": str(root) if root else None, "enabled": True},
                        ENV: {"ALP_HOME": str(home), "ALP_CONFIG": str(config)}, PLUGIN: {"enabled": False}}
             before[path] = _read_config(path)
+            if keep_project_launcher and path == project_path:
+                after[path] = before[path]
+                continue
             if consolidate_worktrees and path in registrations:
                 after[path] = before[path]
                 if _generated_connector(before[path], desired, receipt):
@@ -495,6 +515,12 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                 raise ContractError(f"{exc} ({path})") from None
             except (ValueError, UnicodeError, RecursionError):
                 raise ContractError(f"Codex configuration could not be verified; preserved: {path}") from None
+        if anchor:
+            before[route] = _read_config(route)
+            after[route] = plan(anchor, installation, workspace, home, config, before, project_path, global_path,
+                                keep=keep_project_launcher, finish=finish_rollout, expected=receipt)
+            # Publish permission before the new command. Remove it last when retiring the old link.
+            paths = [*paths, route] if finish_rollout else [route, *paths]
         changed = [path for path in paths if before[path] != after[path]]
         result = {"status": "needs_connection" if check and changed else "connected", "workspace": str(workspace),
                   "project_config": str(project_path), "host_config": str(global_path), "changes_needed": [str(p) for p in changed],
@@ -502,6 +528,10 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                   "restart_required": bool(changed), "administrator_started": False, "interpreter": interpreter}
         result["worktree_inheritance"] = inheritable
         result["changed_configs"] = []
+        if anchor:
+            result.update(rollout="finish" if finish_rollout else "overlap", previous_installation=str(anchor),
+                          installation=str(installation), project_launcher="previous" if keep_project_launcher else "current",
+                          hook_trust_verified=False)
         if consolidate_worktrees:
             result["redundant_configs"] = [str(path) for path in changed if after[path] is None]
             result["preserved_configs"] = retained
@@ -528,6 +558,12 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                 result["connect_argv"].append("--consolidate-worktrees")
             if repair_python:
                 result["connect_argv"].append("--repair-python")
+            if anchor:
+                result["connect_argv"].extend(["--rolling-from", str(anchor)])
+                if keep_project_launcher:
+                    result["connect_argv"].append("--keep-project-launcher")
+                if finish_rollout:
+                    result["connect_argv"].append("--finish-rollout")
         if check or not changed:
             return result
         backup = safe_path(codex_home / "agent-learning-backups" / uuid.uuid4().hex)
@@ -546,7 +582,7 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                     if (_read_config(global_path) != after[global_path]
                             or _read_config(project_path) != after[project_path]):
                         raise ContractError("project wiring changed during consolidation")
-                    if (linked_worktree_identity(registrations[path].checkout) != registrations[path]
+                    if ((path in registrations and linked_worktree_identity(registrations[path].checkout) != registrations[path])
                             or _read_config(path) != before[path]):
                         raise ContractError("worktree changed during consolidation; configuration preserved")
                     path.unlink()
@@ -554,6 +590,8 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                     path.parent.mkdir(parents=True, exist_ok=True)
                     _write_atomic(path, after[path])
                 written.append(path)
+            if anchor and any(_read_config(path) != after[path] for path in paths):
+                raise ContractError("Codex rollout changed while publishing; preserved concurrent edits")
         except BaseException as cause:
             unresolved = []
             for path in reversed(written):

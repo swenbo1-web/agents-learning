@@ -92,6 +92,9 @@ def make_panel_guard(installation, binding, database, host_scope, session_epoch,
                 workspace = safe_path(expected_binding["workspace"])
                 if not workspace.is_dir():
                     raise ContractError("panel project is unavailable")
+                if expected_binding.get("rollout_binding"):
+                    from .codex_rollout import recheck
+                    recheck(expected_binding.get("checkout", workspace), root, expected_binding["rollout_binding"])
                 if expected_binding.get("checkout"):
                     checkout = safe_path(expected_binding["checkout"])
                     worktree = linked_worktree_identity(checkout)
