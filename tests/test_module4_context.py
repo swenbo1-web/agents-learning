@@ -150,6 +150,101 @@ class Module4ContextTests(unittest.TestCase):
         self.assertNotIn(fresh, self.text(self.hook("SessionStart", source="startup")))
         self.assertIn(fresh, self.text(self.hook("UserPromptSubmit", prompt="继续推进优化", turn_id="followup")))
 
+    def test_empty_codex_resume_after_delivery_recalls_only_the_new_goal_once(self):
+        fresh = self.publish("shadercache")["knowledge_id"]
+        self.hook("UserPromptSubmit", prompt="diskcache", turn_id="old")
+        old = self.r.task_update(self.p, "chat", "diskcache", status="delivered")
+        with patch.object(self.r, "search", wraps=self.r.search) as search:
+            self.hook("SessionStart", source="resume")
+            self.hook("PreToolUse", tool_use_id="switch", tool_name="mcp__agent_learning__task_update")
+            self.assertEqual(self.r.task(self.p, "chat"), old)
+            writer = Runtime(self.home)
+            self.addCleanup(writer.close)
+            current = writer.task_update(self.p, "chat", "shadercache", new_task=True,
+                context_handle=writer.registered_context_handle(self.p, "chat"),
+                expected_task_id=old["id"], expected_write_version=old["write_version"])
+            self.hook("PreToolUse", tool_use_id="child", tool_name="Read", agent_id="other")
+            search.assert_not_called()
+            with patch.object(self.r, "work_context_items", wraps=self.r.work_context_items) as work:
+                first = self.text(self.hook("PreToolUse", tool_use_id="first", tool_name="Read"))
+                self.assertIn(fresh, first)
+                self.assertEqual(work.call_args.kwargs["query"], "shadercache")
+            self.assertNotIn(fresh, self.text(self.hook("PreToolUse", tool_use_id="again", tool_name="Read")))
+            self.assertEqual([call.args[1] for call in search.call_args_list], ["shadercache"])
+        self.assertEqual(self.r.task(self.p, "chat"), current)
+        self.assertEqual(self.r.db.execute("SELECT count(*) FROM events WHERE type='UserPromptSubmit'").fetchone()[0], 1)
+
+    def test_resume_refresh_requires_an_uninterrupted_empty_root_resume_and_delivered_version(self):
+        for i, (status, start, boundary) in enumerate((
+                ("active", {}, None), ("paused", {}, None), ("cancelled", {}, None),
+                ("delivered", {"agent_id": "child"}, None),
+                ("delivered", {"agent_type": "worker"}, None),
+                ("delivered", {"prompt": "diskcache"}, None),
+                ("delivered", {"prompt_truncated": True}, None),
+                ("delivered", {"prompt_chars": 12}, None),
+                ("delivered", {"source": "startup"}, None),
+                ("delivered", {}, ("UserPromptSubmit", {"prompt": "继续"})),
+                ("delivered", {}, ("SessionStart", {"source": "clear"})),
+                ("delivered", {}, ("SessionStart", {"source": "fork"})),
+                ("delivered", {}, ("SessionStart", {"source": "compact"})),
+                ("delivered", {}, ("Stop", {})))):
+            with self.subTest(status=status, start=start, boundary=boundary):
+                chat = f"chat-{i}"
+                base = {"session_id": chat, "cwd": str(self.workspace)}
+                self.r.task_update(self.p, chat, "diskcache", status=status)
+                self.r.handle_hook({**base, "hook_event_name": "SessionStart", "source": "resume", **start})
+                if boundary:
+                    kind, fields = boundary
+                    self.r.handle_hook({**base, "hook_event_name": kind, **fields})
+                self.r.task_update(self.p, chat, "shadercache", new_task=True)
+                with patch.object(self.r, "search", side_effect=AssertionError("unrelated goal refresh")):
+                    self.r.handle_hook({**base, "hook_event_name": "PreToolUse", "tool_name": "Read", "tool_use_id": "next"})
+
+    def test_resume_refresh_ignores_legacy_or_foreign_receipts(self):
+        for i, payload in enumerate(({"source": "resume", "host_epoch": self.r.session_epoch()},
+                                     {"source": "resume", "agent_identity_known": False, "host_epoch": -1})):
+            self.r.task_update(self.p, "chat", "diskcache", new_task=True, status="delivered")
+            self.hook("SessionStart", source="resume")
+            with self.r.transaction():
+                self.r.db.execute("UPDATE events SET payload=? WHERE type='SessionStart'", (json.dumps(payload),))
+            self.r.task_update(self.p, "chat", "shadercache", new_task=True)
+            with patch.object(self.r, "search", side_effect=AssertionError("unverified resume")):
+                self.hook("PreToolUse", tool_name="Read", tool_use_id=f"next-{i}")
+
+    def test_other_hosts_do_not_treat_resume_as_a_new_prompt(self):
+        for host in ("dsh", "antigravity"):
+            with self.subTest(host=host):
+                runtime = Runtime(self.home, host=host)
+                self.addCleanup(runtime.close)
+                chat = runtime.host_conversation("chat")
+                base = {"session_id": chat, "cwd": str(self.workspace)}
+                runtime.task_update(self.p, chat, "diskcache", status="delivered")
+                runtime.handle_hook({**base, "hook_event_name": "SessionStart", "source": "resume"})
+                runtime.task_update(self.p, chat, "shadercache", new_task=True)
+                with patch.object(runtime, "search", side_effect=AssertionError("non-Codex goal refresh")):
+                    runtime.handle_hook({**base, "hook_event_name": "PreToolUse", "tool_name": "Read", "tool_use_id": "next"})
+
+    def test_resume_refresh_cannot_cross_a_changed_delivery_or_another_replacement(self):
+        for i, changed_delivery in enumerate((True, False)):
+            self.r.task_update(self.p, "chat", "diskcache", new_task=True, status="delivered")
+            self.hook("SessionStart", source="resume")
+            if changed_delivery:
+                self.r.task_update(self.p, "chat", "diskcache", {"result": "amended"})
+            else:
+                self.r.task_update(self.p, "chat", "shadercache", new_task=True)
+            self.r.task_update(self.p, "chat", "replacement", new_task=True)
+            with patch.object(self.r, "search", side_effect=AssertionError("stale resume")):
+                self.hook("PreToolUse", tool_name="Read", tool_use_id=f"next-{i}")
+
+    def test_explicit_prompt_overrides_pending_resume_refresh(self):
+        self.r.task_update(self.p, "chat", "diskcache", status="delivered")
+        self.hook("SessionStart", source="resume")
+        self.r.task_update(self.p, "chat", "shadercache", new_task=True)
+        with patch.object(self.r, "search", wraps=self.r.search) as lookup:
+            self.hook("UserPromptSubmit", prompt="compiler", turn_id="explicit")
+            self.hook("PreToolUse", tool_name="Read", tool_use_id="next")
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], ["compiler"])
+
     def test_revocation_waits_for_complete_notification_under_small_budget(self):
         knowledge = self.publish("compiler")
         self.hook("UserPromptSubmit", prompt="compiler", turn_id="inject")

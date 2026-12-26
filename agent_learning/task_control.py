@@ -20,6 +20,34 @@ def _contract_scope(scope):
 
 
 class TaskControlMixin:
+    def _empty_delivery_resume(self, previous):
+        """The last root boundary must resume this exact delivered task version."""
+        if self.host != "codex" or not previous or previous["status"] != "delivered":
+            return False
+        # Look only in the delivered suffix. Intervening tools (including the
+        # task_update call itself) are not new prompts or session boundaries.
+        event = self.db.execute(
+            "WITH recent AS (SELECT rowid AS n FROM events "
+            "WHERE project=? AND conversation=? AND created>=? ORDER BY created DESC,rowid DESC LIMIT 64) "
+            "SELECT type,task_id,task_revision,task_write_version,task_status,outcome,payload "
+            "FROM recent CROSS JOIN events ON events.rowid=recent.n WHERE agent IS NULL "
+            "AND type IN ('SessionStart','UserPromptSubmit','Interrupt','Stop') "
+            "ORDER BY created DESC,events.rowid DESC LIMIT 1",
+            (previous["project"], previous["conversation"], previous["updated"])).fetchone()
+        if (not event or event["type"] != "SessionStart" or event["outcome"] == "invalidated"
+                or event["task_status"] != "delivered" or event["task_id"] != previous["id"]
+                or event["task_revision"] != previous["revision"]
+                or event["task_write_version"] != previous["write_version"]):
+            return False
+        try:
+            payload = json.loads(event["payload"])
+        except (ValueError, RecursionError):
+            return False
+        return (isinstance(payload, dict) and payload.get("source") == "resume"
+                and type(payload.get("host_epoch")) is int and payload["host_epoch"] == self.session_epoch()
+                and payload.get("agent_identity_known") is False and not payload.get("agent_type")
+                and not any(payload.get(k) for k in ("prompt", "prompt_chars", "prompt_truncated", "truncated")))
+
     def task_update(self, project, conversation_id, goal, scope=None, expected_revision=None, status=None,
                     new_task=False, context_handle=None, expected_epoch=None, *, expected_task_id=None,
                     expected_write_version=None, resume=False, _switch_input_digest=None):
@@ -129,15 +157,18 @@ class TaskControlMixin:
                         task_id=task_id, task_revision=next_revision)
             if changed_contract:
                 from .automatic_relevance import AWAITING_GOAL, GOAL_READY
-                # Defer exactly one root recall only when the preceding prompt
-                # lacked a subject. Ordinary task changes keep the empty cache.
+                # An empty resume supplies no subject. Only an explicit new
+                # active task can supply it, and a second replacement cannot
+                # inherit an unconsumed refresh from the first.
+                resumed = new_task and effective_status == "active" and self._empty_delivery_resume(previous)
+                pending = None if self.host == "codex" and new_task else GOAL_READY
                 self.db.execute("UPDATE contexts SET epoch=epoch+1,injected='[]',last_query='',"
                                 "retrieval_signature=CASE WHEN ? AND (retrieval_signature IN (?,?) "
-                                "OR retrieval_signature GLOB ?) THEN replace(retrieval_signature,?,?) ELSE '' END,"
+                                "OR retrieval_signature GLOB ?) THEN replace(retrieval_signature,?,?) ELSE ? END,"
                                 "retrieval_refs='[]' WHERE project=? AND conversation=?",
-                                (effective_status == "active", AWAITING_GOAL, GOAL_READY,
+                                (effective_status == "active", AWAITING_GOAL, pending,
                                  AWAITING_GOAL + ':*', AWAITING_GOAL, GOAL_READY,
-                                 project, conversation_id))
+                                 GOAL_READY if resumed else "", project, conversation_id))
                 # A dispatched child retrieves its immutable assignment snapshot,
                 # not this new parent contract. Keep its delivery coverage; real
                 # compaction, assignment/host changes and risk notices retain

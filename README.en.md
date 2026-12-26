@@ -1085,6 +1085,12 @@ The first `status` registers the project and creates a separate database with an
 
 ## Working observations, file context and progressive reading
 
+**State the main objective first and give edit limits separately.** For example, “Optimize K2 queue scheduling. Do not modify K7.” All hosts keep the full query for shared constraints. A clearly separated edit limit allows a spare fact title for the main topic. Comparisons and dependency investigations retain the full set of identifiers.
+
+For supported numbered stages, the plugin can prioritize the preceding delivery from the same conversation and checkout. It checks that the latest public delivery is complete, relevant and still valid. A later user correction blocks this extra lookup. Follow the history index with `work_memory_read` to verify the source. Form questions and approval choices stay in the original record. Automatic recall can use a self-contained answer or a separate follow-up request.
+
+When Codex resumes a delivered task without a new prompt event, registering a new active task in the parent conversation allows one lookup before a subsequent tool call. A new prompt supersedes the pending lookup. Faults take priority. The lookup uses the existing context budget and does not start an administrator review.
+
 **Find past work before deciding whether it should become published knowledge.** Deterministic indexing is enabled by default for file modifications, tool failures, verification, public work notes and user corrections. Ordinary reads help file relations without a model call for each read. Observations, candidates and published knowledge are separate records; tool success does not establish domain correctness or user acceptance.
 
 ### Index, details, visible evidence

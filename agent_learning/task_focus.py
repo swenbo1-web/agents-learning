@@ -1,4 +1,4 @@
-"""A title-only local reference for an explicitly delimited main task.
+"""Title-only local references for an explicit main task and prior stage.
 
 Strict search owns the complete goal. This path never changes that request,
 generates a semantic query, or supplies a recipe for execution.
@@ -11,7 +11,7 @@ import sqlite3
 from typing import NamedTuple
 
 from . import knowledge_index as index
-from .automatic_relevance import report_expiry, reusable_guidance, task_phrases
+from .automatic_relevance import report_expiry, reusable_guidance, single_stage, task_phrases
 from .knowledge_applicability import automatic_applicability, automatic_version_usable
 from .knowledge_output import automatic_source_usable, reference_status
 from .knowledge_topics import topic_body
@@ -28,21 +28,33 @@ class Focus(NamedTuple):
 
 # Recognize a positive assignment followed by one independent no-edit clause.
 # Never infer a topic by removing negative words from arbitrary user prose.
+_RESOURCE = r"(?:主线|主分支|默认配置|正式环境|生产环境|部署|用户原件)"
+_SEPARATOR = r"\s*[、和或]\s*"
 _GOAL = re.compile(
-    r"(?P<objective>(?:优化|改进|调整|只改|推进|从|optimize |improve )\s*(?P<primary>[a-z]\d{1,3})"
-    r"(?P<detail>.+?))[，,。.;；]\s*(?:不改动?|不修改|不要修改|禁止修改|不得修改|do not modify )\s*"
-    r"(?P<boundary>[a-z]\d{1,3})(?:[、和](?:主线|主分支|默认配置|正式环境|生产环境))*"
+    r"(?P<objective>(?:优化|改进|调整|只改|推进|研究|延续|从|optimize |improve )\s*(?P<primary>[a-z]\d{1,3})"
+    r"(?P<detail>.+?))[，,。.;；]\s*(?:限定(?:原|当前)?(?:隔离)?(?:研究|实验)?分支[，,]\s*)?"
+    r"(?:不改动?|不修改|不要修改|禁止修改|不得修改|do not modify )\s*"
+    rf"(?:{_RESOURCE}{_SEPARATOR})*(?P<boundary>[a-z]\d{{1,3}})(?:{_SEPARATOR}{_RESOURCE})*"
     r"(?:[，,]不公开[\u3400-\u9fff]{1,12})?[。.]?")
-_AMBIGUOUS = re.compile(r"[?？!！：:\n]|兼容|依赖|比较|排查|报错|如果|除非|为什么|不改|不能|"
+_AMBIGUOUS = re.compile(r"[?？!！：:\n]|兼容|依赖|比较|对比|排查|报错|如果|除非|为什么|不改|不能|"
                         r"\b(?:compare|compatibility|dependency|unless|if|why)\b")
 
 
-def task_focus(goal, plan):
-    if (len(plan["exact_anchors"]) != 2 or len(goal) > 512 or not plan["automatic_safe"]
+def _stage_subject(detail):
+    clause = re.split(r"[，,。.;；\n]", detail, maxsplit=1)[0]
+    return re.sub(r"^(?:研究|验证|分析|测试)(?:可复核的)?", "", clause)
+
+
+def _bounded_goal(goal, plan):
+    if (len(goal) > 512 or not plan["automatic_safe"]
             or plan["query_diagnostics"]["terms_truncated"] or plan["focused_settings"]):
-        return None
+        return False
     named = plan["named_query"]
-    if any(named[key] for key in ("specific", "diagnosis", "editions", "symptoms", "quoted", "dismissed")):
+    return not any(named[key] for key in ("specific", "diagnosis", "editions", "symptoms", "quoted", "dismissed"))
+
+
+def task_focus(goal, plan):
+    if len(plan["exact_anchors"]) != 2 or not _bounded_goal(goal, plan):
         return None
     match = _GOAL.fullmatch(goal.lower())
     if not match or _AMBIGUOUS.search(match["objective"]):
@@ -51,9 +63,57 @@ def task_focus(goal, plan):
     if (primary[0] != boundary[0] or primary[0] in "ev" or plan["exact_anchors"] != [primary, boundary]
             or re.search(rf"(?<![a-z0-9]){boundary}(?![a-z0-9])", match["objective"])):
         return None
-    phrases = task_phrases(match["detail"], from_baseline=goal.startswith("从"))
+    stage = single_stage(match["objective"])
+    if stage and not goal.startswith("从"):
+        phrases = task_phrases(_stage_subject(stage[1]))
+    else:
+        phrases = task_phrases(match["detail"], from_baseline=goal.startswith("从"))
     if phrases:
         return Focus(primary, boundary, match["objective"], phrases)
+
+
+class StageTransition(NamedTuple):
+    previous: int
+    primary: str
+    phrases: tuple[str, ...]
+    pair: tuple[str, ...]
+
+    def matches(self, body):
+        topic = topic_body({"title": body["title"], "content": body["summary"]})
+        stage = single_stage(topic["title"])
+        if (not stage or stage[0] != self.previous
+                or not re.search(rf"(?<![a-z0-9_./]){self.primary}(?![a-z0-9_./])", topic["title"].lower())):
+            return False
+        text = topic["content"].casefold()
+        if any(phrase in text for phrase in self.phrases):
+            return True
+        # A sparse delivery can name two independent subjects in separate
+        # clauses. Never accept two fragments of the same word as two topics.
+        return bool(self.pair and all(part[:2] in text or part[2:] in text for part in self.pair))
+
+
+def stage_transition(goal, plan, focus):
+    """Identify the subject of a named next stage without changing strict search."""
+    if focus:
+        objective, primary = focus.objective, focus.primary
+    else:
+        if len(plan["exact_anchors"]) != 1 or not _bounded_goal(goal, plan) or _AMBIGUOUS.search(goal):
+            return None
+        primary = plan["exact_anchors"][0]
+        if (not re.fullmatch(r"[a-z]\d{1,3}", primary) or primary[0] in "ev"
+                or not re.match(rf"^(?:研究|延续|推进|优化|继续)?\s*{primary}(?![a-z0-9_./])", goal.lower())):
+            return None
+        objective = goal
+    stage = single_stage(objective)
+    if stage and stage[0] > 1:
+        subject = _stage_subject(stage[1])
+        phrases = task_phrases(subject)
+        if phrases:
+            pair = re.fullmatch(r"([\u3400-\u9fff]{4})[与和及]([\u3400-\u9fff]{4})", subject)
+            parts = pair.groups() if pair and all(part in phrases for part in pair.groups()) else ()
+            if parts and {parts[0][:2], parts[0][2:]} & {parts[1][:2], parts[1][2:]}:
+                parts = ()
+            return StageTransition(stage[0] - 1, primary, phrases, parts)
 
 
 def _hits(text, focus):

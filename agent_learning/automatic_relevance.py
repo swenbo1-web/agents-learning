@@ -271,6 +271,13 @@ def _phase_number(marker):
     return int(tens or 1) * 10 + int(ones or 0) if sep else int(digits)
 
 
+def single_stage(text):
+    """A phase label and its following text, only for an unambiguous stage."""
+    marker = _PHASE.search(text)
+    if marker and not _PHASE.search(text, marker.end()) and not _RETROSPECTIVE.search(text):
+        return _phase_number(marker), text[marker.end():].lstrip(" \t，,。.;；")
+
+
 def task_phrases(detail, *, from_baseline=False):
     """Only the objective clause can supply phrases for a spare fact title."""
     if _PHASE.search(detail):
@@ -291,14 +298,14 @@ def task_phrases(detail, *, from_baseline=False):
 
 def stage_focus(query):
     """Use a single explicit stage and its objective, not the shared project prefix."""
-    marker = _PHASE.search(query)
-    if not marker or _PHASE.search(query, marker.end()) or _RETROSPECTIVE.search(query):
+    stage = single_stage(query)
+    if not stage:
         return None
-    detail = _ZH_GENERIC.sub(" ", _EN_GENERIC.sub(" ", query[marker.end():].casefold()))
+    detail = _ZH_GENERIC.sub(" ", _EN_GENERIC.sub(" ", stage[1].casefold()))
     phrases = set(re.findall(r"(?=([\u3400-\u9fff]{4}))", detail))
     words = set(re.findall(r"\b[a-z][a-z0-9]{3,}\b", detail))
     if phrases or len(words) >= 2:
-        return _phase_number(marker), phrases, words
+        return stage[0], phrases, words
     return None
 
 

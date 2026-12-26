@@ -331,13 +331,13 @@ class KnowledgeContextMixin:
                 from .dsh import pending_orphan_fault
                 orphan_fault = pending_orphan_fault(self, project, conversation, epoch)
         original_query = clean(query).strip()
-        prompt = _prompt_text(original_query)
+        prompt = _prompt_text(original_query, for_recall=True)
         query = automatic_query_focus(prompt).strip()
         wrapper_only = bool(original_query and not query)
         if not _query_available and original_query:
             raise ContractError("unavailable context query must be empty")
         previous = initial["retrieval_signature"]
-        last_query = automatic_query_focus(_prompt_text(initial["last_query"]))
+        last_query = automatic_query_focus(_prompt_text(initial["last_query"], for_recall=True))
         if coordination_only(last_query):
             last_query = ""
         goal = automatic_query_focus(task["goal"]).strip() if task else ""
@@ -425,15 +425,18 @@ class KnowledgeContextMixin:
                                              manifest, epoch, semantic_signature, environment])
         signature = digest([retrieval_plan, filters, recall_scope, manifest,
                             epoch, self.config["injection_max_chars"], semantic_signature, environment])
-        focus = None
+        focus = transition = None
         if (active_goal and not queued_fault and not file_only
                 and effective == goal == task["goal"].strip()
-                and len(effective_plan["exact_anchors"]) == 2
+                and len(effective_plan["exact_anchors"]) in (1, 2)
                 and task.get("scope", {}).get("knowledge_filters", {}) == filters):
             from . import task_focus
             focus = task_focus.task_focus(goal, effective_plan)
             if focus:
-                signature = digest([signature, "task-focus-v1", focus])
+                signature = digest([signature, "task-focus-v2", focus])
+            if (_query_available and not filters and (raw or {}).get("source") != "clear"
+                    and (compact or goal_refresh or query == goal)):
+                transition = task_focus.stage_transition(goal, effective_plan, focus)
         # An ephemeral host can alternate between a verified prompt and no
         # input. Keep strict retrieval stable. A missing first prompt defers
         # only the optional probe until the same goal is verified.
@@ -535,7 +538,8 @@ class KnowledgeContextMixin:
                         exclude_event_id=_source_event_id,
                         allow_unfocused_history=_query_available or bool(effective.strip()),
                         handoff_only=bool(work_query and not work_plan["automatic_safe"]),
-                        conclusion_max_chars=240, applicability_query=work_focus, _notice_gate=work_notices)
+                        conclusion_max_chars=240, applicability_query=work_focus, _notice_gate=work_notices,
+                        _transition=transition if work_query else None)
                     if (compact and active_goal and not queued_fault and not tool_only and not file_only
                             and work_query.strip() and work_plan["automatic_safe"]):
                         from .compact_progress import prior_references, recent_write

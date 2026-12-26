@@ -1339,6 +1339,9 @@ class Runtime(HostSessionMixin, TaskControlMixin, ExecutionMixin, AssignmentMixi
         # partial even when its digest fits the local event storage budget.
         if kind == "PostToolUse" and raw.get("truncated") is True:
             payload["truncated"] = True
+        if self.host == "codex" and kind == "SessionStart" and raw.get("source") == "resume":
+            # A later task switch must distinguish no prompt from a partial one.
+            payload.update({key: raw[key] for key in ("truncated", "prompt_truncated", "prompt_chars") if key in raw})
         if kind in {"UserPromptSubmit", "Stop"}:
             from .public_observations import observed_public
             payload.update({key: raw[key] for key in ("completion", "capture_coverage", "truncated",

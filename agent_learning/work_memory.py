@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import sqlite3
 import time
 from typing import NamedTuple
 
@@ -49,18 +50,65 @@ def _available_memory_sql(memory):
 
 _THREAD_HEADERS = ("## Referenced chats with Codex:", "## Referenced ChatGPT conversation:")
 _REQUEST_MARKER = re.compile(r"^## (?:My request|我的请求):?[ \t]*\r?$", re.M)
+_FORM_START = "<send_user_message_question_reply>"
+_FORM_END = "</send_user_message_question_reply>"
+_FORM_SELECTION = re.compile(
+    r"^(?:是(?:的)?(?:\W|$)|我?已?(?:同意|确认|授权|允许|批准)|"
+    r"(?:yes|ok(?:ay)?|approve|authorize|allow|confirm)\b)|[（(](?:推荐|recommended)[）)]$", re.I)
 
 
 def _is_thread_wrapper(text):
     return text.lstrip().split("\n", 1)[0].rstrip() in _THREAD_HEADERS
 
 
-def _prompt_text(text):
-    """Use the explicit request, keeping the original event as the source."""
-    if not _is_thread_wrapper(text):
+def _is_form_wrapper(text):
+    text = text.lstrip()
+    if not text.startswith(_FORM_START):
+        return False
+    # A request about the tag itself can begin with its literal spelling.
+    tail = text[len(_FORM_START):].lstrip(" \t")
+    return not tail or tail.startswith(("\r", "\n", "[", "{"))
+
+
+def _form_prompt(text):
+    """Project only independent user text. Opaque selections remain searchable by ID."""
+    from .context_handle_redaction import redact_context_handle_text
+    from .runtime import clean
+    if len(text) > 65536:
         return text
-    match = _REQUEST_MARKER.search(text)
-    return text[match.end():].lstrip() if match else ""
+    payload = text.lstrip()[len(_FORM_START):].lstrip()
+    try:
+        # Locate the closing tag outside JSON strings, including quoted questions.
+        replies, end = json.JSONDecoder().raw_decode(payload)
+    except (ValueError, RecursionError):
+        return text
+    tail = payload[end:].lstrip()
+    if not isinstance(replies, list) or not tail.startswith(_FORM_END):
+        return text
+    request = tail[len(_FORM_END):].strip()
+    if request:
+        return request
+    answers = []
+    for reply in replies:
+        if not isinstance(reply, dict) or not isinstance(reply.get("answer"), str):
+            return text
+        answer = redact_context_handle_text(clean(reply["answer"].strip()))
+        if re.search(r"[\ud800-\udfff]", answer):
+            return text
+        if _correction(answer) or (not _FORM_SELECTION.search(answer) and _request_has_context(answer)):
+            answers.append(answer)
+    return "\n".join(answers) or text
+
+
+def _prompt_text(text, *, for_recall=False):
+    """Keep opaque forms in history, but never query with the host's question."""
+    if _is_thread_wrapper(text):
+        match = _REQUEST_MARKER.search(text)
+        text = text[match.end():].lstrip() if match else ""
+    if not _is_form_wrapper(text):
+        return text
+    prompt = _form_prompt(text)
+    return "" if for_recall and _is_form_wrapper(prompt) else prompt
 
 
 def _work_file_risk(item):
@@ -78,9 +126,14 @@ def _work_source_recheck(item):
 
 
 def _work_prompt_metadata(item):
-    return item.get("type") in {"user_request", "user_correction"} and (
-        _is_thread_wrapper(item.get("summary", ""))
-        or item.get("title", "").partition("：")[2].startswith(_THREAD_HEADERS))
+    if item.get("type") not in {"user_request", "user_correction"}:
+        return False
+    summary = item.get("summary", "")
+    # Later segments retain the generated title, even when the opening tag
+    # has fallen outside the stored summary or its short preview.
+    title = item.get("title", "").partition("：")[2]
+    return (_is_thread_wrapper(summary) or title.startswith(_THREAD_HEADERS)
+            or _is_form_wrapper(summary) or _is_form_wrapper(title))
 
 
 def _read_file_version(relative_path, workspace, *, file_checkout=None, roots=None):
@@ -2061,11 +2114,51 @@ class WorkMemoryMixin:
             return selected + ordinary[:limit - len(selected)]
         return (risks + ordinary)[:limit]
 
+    def _previous_stage_row(self, project, reader, transition):
+        """Check only the last public delivery before this task, never search back past a correction."""
+        try:
+            return self._latest_stage_match(project, reader, transition)
+        except (sqlite3.Error, KeyError, TypeError, ValueError, RecursionError):
+            # An optional index cannot take down the strict matches or risk notices.
+            return None
+
+    def _latest_stage_match(self, project, reader, transition):
+        conversation, agent, task, revision, assignment = reader.binding
+        if agent or assignment or not task or not reader.checkout:
+            return None
+        # Bound the window *before* filtering. Several phase updates and tool
+        # receipts may separate two deliveries, even in a very large project.
+        row = self.db.execute(
+            "WITH recent AS (SELECT rowid AS n FROM work_memories "
+            "WHERE project=? AND conversation=? AND created>? ORDER BY created DESC,rowid DESC LIMIT 16), "
+            "last_report AS (SELECT m.* FROM recent r CROSS JOIN work_memories m ON m.rowid=r.n "
+            " WHERE m.agent IS NULL AND m.event_id IS NOT NULL "
+            " AND json_extract(m.body,'$.type') IN ('public_summary','user_correction') "
+            " ORDER BY m.created DESC,r.n DESC LIMIT 1) "
+            "SELECT m.*,0 AS history_only FROM last_report m JOIN events e ON e.project=m.project AND e.id=m.event_id "
+            "WHERE m.created<(SELECT updated FROM task_snapshots WHERE project=? AND conversation=? AND id=? AND revision=?) "
+            "AND m.workspace_key=? AND m.task_id<>? AND e.type='Stop' AND e.task_status='delivered' "
+            "AND e.conversation=m.conversation AND e.agent IS NULL AND e.assignment_id IS NULL "
+            "AND e.task_id=m.task_id AND e.task_revision=m.task_revision "
+            "AND e.task_write_version=json_extract(m.body,'$.task_write_version') AND " + _available_memory_sql("m"),
+            (project, conversation, time.time() - BACKGROUND_SUMMARY_AGE, project, conversation,
+             task, revision, reader.checkout, task)).fetchone()
+        if row is None:
+            return None
+        body = _body_projection(row)
+        if (not isinstance(body, dict) or body.get("assignment_id")
+                or not isinstance(body.get("coverage"), dict)
+                or body["coverage"].get("full_original_available") is not True
+                or not isinstance(body.get("title"), str) or not isinstance(body.get("summary"), str)):
+            return None
+        if transition.matches(body):
+            return row
+
     def work_context_items(self, project, conversation, query="", *, workspace=None, raw=None,
                            agent_id=None, limit=3, task_state=None, delivery="persistent", compact=False,
                            context_epoch=None, file_only=False, exclude_event_id=None, handoff_only=False,
                            allow_unfocused_history=True, conclusion_max_chars=80, applicability_query="",
-                           _notice_gate=None):
+                           _notice_gate=None, _transition=None):
         if not _config(self)["enabled"] or not _config(self)["automatic_context"]:
             return []
         with _snapshot(self):
@@ -2183,6 +2276,24 @@ class WorkMemoryMixin:
                     else:
                         rows = [row] + others
                     break
+            # A previous phase is a history lookup, never a current-task handoff.
+            # Keep strict matches with current evidence, constraints and corrections ahead of it.
+            prior_index = None
+            if (_transition and not (file_only or links or handoff_only or agent_id)
+                    and not _request_history_topic(query) and len(result) < limit):
+                prior = self._previous_stage_row(project, reader, _transition)
+                if prior is not None and prior["event_id"] != exclude_event_id:
+                    before, background_rows = [], []
+                    for match in rows:
+                        if match["id"] == prior["id"]:
+                            continue
+                        body = _body_projection(match)
+                        protected = (reader.owns(match, body) or _work_priority(body) >= 4
+                                     or has_constraint(body.get("summary", "")))
+                        (before if protected else background_rows).append(match)
+                    if not any(match["id"] == prior["id"] for match in rows):
+                        prior_index = prior["id"]
+                    rows = before + [prior] + background_rows
             rows, prepared = self._work_prefer_complete_ag_delivery(project, rows, workspace=workspace,
                 file_paths=[_file_focus_key(link) for link in links[:3]], query=query,
                 handoff_scopes=handoff_scopes)
@@ -2214,6 +2325,11 @@ class WorkMemoryMixin:
                     item.update(title="工作历史来源需复核", summary="", reference_status="source_recheck",
                                 automatic_eligible=False)
                 item["_preview_query"] = preview_query
+                if row["id"] == prior_index:
+                    if not self._work_handoff_usable(item) or _work_file_risk(item):
+                        continue
+                    item["_previous_stage"] = (reader, _transition)
+                    item["summary"] = ""
                 if handoff_scope:
                     if not self._work_handoff_usable(item):
                         continue
@@ -2569,7 +2685,15 @@ class WorkMemoryMixin:
                         and not _work_version_applicable(body, applicability_query or item.get("_preview_query"),
                                                          workspace, handoff=current.get("reference_role") == "task_handoff")):
                     continue
-                if item.get("reference_status") == "historical":
+                if item.get("_previous_stage"):
+                    reader, transition = item["_previous_stage"]
+                    prior = self._previous_stage_row(project, reader, transition)
+                    if (not prior or prior["id"] != row["id"] or not workspace
+                            or checkout_key(workspace) != reader.checkout
+                            or not self._work_handoff_usable(current) or _work_file_risk(current)):
+                        continue
+                    current["summary"] = ""
+                elif item.get("reference_status") == "historical":
                     _history_pointer(current)
                 elif _work_conclusion_upgrade_eligible(current, item.get("_preview_query"), conclusion_max_chars):
                     expanded = _work_conclusion_preview(body.get("summary", ""), item["_preview_query"],
