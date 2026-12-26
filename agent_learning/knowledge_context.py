@@ -990,6 +990,7 @@ class KnowledgeContextMixin:
                     work_budget = min(remaining(), max(0, optional_budget - candidate_used))
                     work_used = 0
                     conclusion_used = False
+                    summary_gap_included = False
                     from .antigravity_work_context import observed_tool_failure
                     from .work_memory import _work_file_risk
                     from .work_notice_delivery import (file_notice, join_recheck, join_reports, recheck_identity,
@@ -1152,6 +1153,10 @@ class KnowledgeContextMixin:
                             continue  # A pathless progress card cannot convey the observation.
                         recheck_key = recheck_identity(work_item, card, group_gaps=delivery == "persistent")
                         join = join_recheck(recheck_key, work_item, card, work_delivered, lines, work_budget - work_used)
+                        passive_gap = (work_item.get("_passive_summary_gap") and recheck_key is not None
+                                       and recheck_key[0] == "identity_missing")
+                        if passive_gap and (notices.summary_gap_shown() or (summary_gap_included and not join)):
+                            continue
                         if join:
                             position, note, cost, members = join
                         if cost > work_budget - work_used and "source_coverage" in card and not preserve_coverage:
@@ -1263,6 +1268,8 @@ class KnowledgeContextMixin:
                             work_delivered.append(dict(work_item, _visible_file_paths=visible_paths,
                                                        _recheck_identity=recheck_key if visible_paths or not files else None))
                         work_used += cost
+                        if passive_gap:
+                            summary_gap_included = True
                         notices.record(work_item, card)
                         notices.record_index(work_item, card)
                         notices.record_update(update_receipt)
@@ -1270,10 +1277,13 @@ class KnowledgeContextMixin:
                             conclusion_used = True
                         dedup.record(delivery_entry)
                     if work_delivered:
-                        self.work_record_exposure(
-                            project, conversation, visible_exposures(work_delivered), agent_id=agent_id, delivery=delivery,
+                        visible = visible_exposures(work_delivered)
+                        recorded = self.work_record_exposure(
+                            project, conversation, visible, agent_id=agent_id, delivery=delivery,
                             task_state=task_state, compact=compact, context_epoch=work_context_epoch, workspace=workspace,
                             method="hook", context_handle=context_handle, expected_epoch=epoch)
+                        if summary_gap_included and recorded["recorded"] == len(visible):
+                            notices.record_summary_gap()
                         self._metric(project, "work_indices_delivered", len(work_delivered))
                 except ContractError:
                     dedup.entries = work_coverage

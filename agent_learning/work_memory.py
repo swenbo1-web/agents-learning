@@ -794,16 +794,11 @@ def _shown_task_id(row):
     return task_id if isinstance(task_id, str) and task_id else None
 
 
-def _older_hook_gap(row, stored, unresolved, primary, task_id):
-    """A pre-upgrade token is only a relevance hint, never a delivery receipt."""
-    if (row["shown_method"] != "hook" or row["task_id"] == task_id
-            or stored.get("primary_checkout") != primary or not unresolved
-            or not re.fullmatch(r"[0-9a-f]{64}", stored["uncertainty_token"])):
+def _retained_gap(stored, unresolved, primary):
+    """A missing or broken schedule is not evidence of an old, stable gap."""
+    if not unresolved or stored.get("primary_checkout") != primary:
         return False
     try:
-        prior_id = _shown_task_id(row)
-        if not prior_id or prior_id == task_id:
-            return False
         saved = json.loads(stored.get("file_states"))
     except (ValueError, TypeError):
         return False
@@ -812,6 +807,45 @@ def _older_hook_gap(row, stored, unresolved, primary, task_id):
     return (isinstance(saved, dict) and len(saved) <= WORK_EXPOSURE_FILE_CHECK_LIMIT
             and all(saved.get("legacy:" + path) == {"status": "unknown", "fingerprint": version}
                     for path, version in unresolved.items()))
+
+
+def _older_hook_gap(row, stored, unresolved, primary, task_id):
+    """A pre-upgrade token is only a relevance hint, never a delivery receipt."""
+    if (row["shown_method"] != "hook" or row["task_id"] == task_id
+            or not re.fullmatch(r"[0-9a-f]{64}", stored["uncertainty_token"])):
+        return False
+    try:
+        prior_id = _shown_task_id(row)
+    except (ValueError, TypeError):
+        return False
+    return bool(prior_id and prior_id != task_id and _retained_gap(stored, unresolved, primary))
+
+
+def _gap_in_focus(paths, focus_paths, query):
+    names = {key.rsplit("/", 1)[-1].split(":")[-1].casefold() for key in focus_paths}
+    return any(path.rsplit("/", 1)[-1].casefold() in names or _file_named(path, query) for path in paths)
+
+
+def _passive_summary_gap(item, row, stored, unresolved, primary, focus_id, focus_paths, query):
+    """Only old automatic summaries with no new evidence may share a session reminder."""
+    from .work_notice_delivery import identity_receipt
+    if (not focus_id or not primary or not row["task_id"] or row["task_id"] == focus_id
+            or row["shown_method"] != "hook" or row["shown_delivery"] != "persistent"
+            or row["workspace_key"] != primary or item["type"] != "work_summary"
+            or item["state"] != "model_reported" or item["validation_level"] != "model_reported"
+            or item["completion"] != "complete" or item["source_version"] != row["shown_version"]
+            or any(item.get(k) for k in ("source_changed", "_source_risk_kind", "_changed_file_paths",
+                "_unseen_file_paths", "file_projection_incomplete", "file_state_restored",
+                "candidate_reference_risk", "published_knowledge_risk", "pending_counterexample_count"))):
+        return False
+    prior = stored.get("uncertainty_token")
+    if prior is not None:
+        previous = identity_receipt(prior)
+        current = identity_receipt(item.get("_uncertainty_token"))
+        if not previous or not current or previous[0] != current[0] or primary not in previous[3]:
+            return False  # Changed fingerprints and damaged receipts need their own check.
+    return (_retained_gap(stored, unresolved, primary)
+            and not _gap_in_focus(unresolved, focus_paths, query))
 
 
 def _passive_old_gap(item, row, focus_id):
@@ -875,9 +909,7 @@ def _identity_reminder(item, row, stored, unresolved, scope, *, focus_id, focus_
             return False
     except (ValueError, TypeError):
         return False
-    names = {key.rsplit("/", 1)[-1].split(":")[-1].casefold() for key in focus_paths}
-    return not any(path.rsplit("/", 1)[-1].casefold() in names or _file_named(path, query)
-                   for path in unresolved)
+    return not _gap_in_focus(unresolved, focus_paths, query)
 
 
 def _passive_foreign_write(row, item, focus_id, observer, paths, query):
@@ -1986,7 +2018,7 @@ class WorkMemoryMixin:
                               _notice_gate=None, _focus_paths=(), _focus_query="", context_epoch=None,
                               _passive_tool=False):
         from .work_notice_delivery import mark_file_transition, canonical_file_states, pending_source_risk
-        result, risks, ordinary = [], [], []
+        summary_gaps, risks, ordinary = [], [], []
         from .work_file_rotation import FileCheckRotation
         # Hook recall must stay read-only, including schedule maintenance.
         # A direct check without a delivery transaction owns its own writer.
@@ -2077,6 +2109,11 @@ class WorkMemoryMixin:
                     # known path on this receipt may have just changed.
                     if repeated and not item["_changed_file_paths"] and item["source_version"] == row["shown_version"]:
                         continue
+                    if _passive_summary_gap(item, row, stored, unresolved, primary, focus_id, _focus_paths, focus_query):
+                        if len(summary_gaps) < limit and not _notice_gate.summary_gap_shown():
+                            item["_passive_summary_gap"] = True
+                            summary_gaps.append(item)
+                        continue  # A passive gap cannot displace a concrete change or a focused lookup.
                 file_changed = bool(item.get("file_state_changed"))
                 source_changed = item["source_version"] != row["shown_version"]
                 item["_pending_source_risk"] = source_risk and source_changed
@@ -2111,8 +2148,8 @@ class WorkMemoryMixin:
                 _notice_gate.file_rotation = rotation
         if ordinary and risks and limit > 1:
             selected = risks[:risk_slots]
-            return selected + ordinary[:limit - len(selected)]
-        return (risks + ordinary)[:limit]
+            return (selected + ordinary + summary_gaps)[:limit]
+        return (risks + ordinary + summary_gaps)[:limit]
 
     def _previous_stage_row(self, project, reader, transition):
         """Check only the last public delivery before this task, never search back past a correction."""
@@ -2630,6 +2667,8 @@ class WorkMemoryMixin:
                     current["file_observation"] = dict(item["file_observation"])
                 if item.get("_uncertainty_token"):
                     current["_uncertainty_token"] = item["_uncertainty_token"]
+                if item.get("_passive_summary_gap") and current["source_version"] == item["source_version"]:
+                    current["_passive_summary_gap"] = True
                 body = _body_projection(row)
                 coverage = body.get("coverage", {})
                 if body.get("type") == "file_change":

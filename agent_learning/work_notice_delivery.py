@@ -540,6 +540,8 @@ class FileNoticeGate:
         self.scope, self.delivery = scope, delivery
         self.observer_checkout = checkout_key(workspace) if workspace else None
         self._index_scope_computed, self._index_scope_value = False, None
+        self._generation = None
+        self._summary_gap_shown = None
         self._pathless_update_keys = None
         self._resolved_pathless_updates = []
         self._resolved_uncertainties = []
@@ -552,16 +554,44 @@ class FileNoticeGate:
         if not self._index_scope_computed:
             from .runtime import digest
             self._index_scope_computed = True
-            generation = None
             if self.r.host in {"antigravity", "dsh"}:
                 table = "antigravity_trajectories" if self.r.host == "antigravity" else "dsh_sessions"
                 row = self.r.db.execute(f"SELECT generation,ambiguous FROM {table} WHERE project=? AND conversation=?",
                                        (self.project, self.conversation)).fetchone()
                 if row is None or row["ambiguous"] or type(row["generation"]) is not int or row["generation"] < 1:
                     return None
-                generation = row["generation"]
-            self._index_scope_value = digest([self.scope, "file-index-v1", generation])
+                self._generation = row["generation"]
+            self._index_scope_value = digest([self.scope, "file-index-v1", self._generation])
         return self._index_scope_value
+
+    def _summary_gap_scope(self):
+        # Task revisions and context compaction don't change this generic
+        # warning. Use the same native generation check as file indexes.
+        if (self.agent or self.delivery != "persistent" or not self.observer_checkout
+                or self._index_scope() is None):
+            return None
+        from .runtime import digest
+        return digest(["summary-gap-v1", self.conversation, self.observer_checkout,
+                       self.r.host_scope, self.r.session_epoch(), self.r.host_epoch(), self._generation])
+
+    def summary_gap_shown(self):
+        """One lookup per snapshot. The delivery transaction uses a fresh gate."""
+        if self._summary_gap_shown is None:
+            try:
+                scope = self._summary_gap_scope()
+                self._summary_gap_shown = bool(scope and self._covered("summary-gap", scope, time.time()))
+            except sqlite3.Error:
+                self._summary_gap_shown = False
+        return self._summary_gap_shown
+
+    def record_summary_gap(self):
+        """Only the wording was delivered. Never grant another ID a receipt."""
+        try:
+            scope = self._summary_gap_scope()
+            if scope:
+                self._record_keys(["summary-gap"], scope)
+        except sqlite3.Error:
+            pass  # A missing optional cache leaves individual reminders available.
 
     def _index_key(self, item, card):
         from .runtime import digest
