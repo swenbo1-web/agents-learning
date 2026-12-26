@@ -1,4 +1,4 @@
-"""Optional, bounded read-only signal before replacing a live host export."""
+"""Bounded read-only signals before replacing a live export or Codex connection."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -120,3 +120,33 @@ def upgrade_activity(home, host, receipt):
         state, reason = "unknown", "database_unavailable"
     return {"state": state, "reason": reason, "scope": "bound_projects" if paths else "host",
             "lookback_seconds": LOOKBACK_SECONDS}
+
+
+def deferred_upgrade(host, activity):
+    active = activity["state"] == "active"
+    return {"status": "deferred", "target_host": host, "activity_check": activity,
+            "reason": "recent_host_activity" if active else "activity_unavailable",
+            "host_reload_required": False, "hook_review_required": False,
+            "next_step": ("检测到近期未结束的会话。请等本轮结束后重新执行升级。"
+                          if active else "无法确认会话状态。请核对数据目录和宿主状态后重试。")}
+
+
+def codex_upgrade_check(home, *, offline_rollout=False):
+    """Check the entire default host. A previous project's check is never reusable."""
+    activity = upgrade_activity(home, "codex", {})
+    if activity["state"] == "quiet":
+        return {"status": "quiet", "activity_check": activity}
+    if offline_rollout and activity["state"] == "unknown":
+        # Explicit offline setup can precede the very first Hook. A busy,
+        # inaccessible or incompatible database must still prevent a switch.
+        empty = activity["reason"] == "no_host_sessions"
+        if activity["reason"] == "database_unavailable":
+            try:
+                (home / "runtime.sqlite3").lstat()
+            except FileNotFoundError:
+                empty = True
+            except OSError:
+                pass
+        if empty:
+            return {"status": "offline", "activity_check": activity}
+    return deferred_upgrade("codex", activity)

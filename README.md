@@ -304,7 +304,7 @@ python -B scripts/learning.py --workspace "$learningProject" codex-connect --ins
 
 **重启 Codex → 确认插件启用并审阅、信任 Hooks → 在目标项目开启新对话。** [官方 CLI 插件命令](https://learn.chatgpt.com/docs/cli/reference#codex-plugin)
 
-将 `$learningProject` 换成已有项目的绝对路径。`codex-connect` 根据安装回执更新当前项目 `.codex/config.toml` 和 `CODEX_HOME/config.toml` 中的相关 MCP 字段，保留其他配置，原文备份到 `CODEX_HOME/agent-learning-backups/`；不修改 Hook 信任、不开启管理员。已有安装先用相同项目 `install "$learningPlugin" --host codex --upgrade` 更新，再执行 `codex-connect`。其他项目使用独立导出目录并分别接线；同一数据目录下的项目知识仍分别管理。
+将 `$learningProject` 换成已有项目的绝对路径。`codex-connect` 根据安装回执更新当前项目 `.codex/config.toml` 和 `CODEX_HOME/config.toml` 中的相关 MCP 字段，保留其他配置，原文备份到 `CODEX_HOME/agent-learning-backups/`；不修改 Hook 信任、不开启管理员。已有安装请先看[带活动检查的升级步骤](#覆盖更新已有安装)，确认升级完成后再执行 `codex-connect`。其他项目使用独立导出目录并分别接线；同一数据目录下的项目知识仍分别管理。
 
 ### Codex：点击打开，无需发送技能消息
 
@@ -903,7 +903,7 @@ Antigravity／DSH 升级使用各自的 `--host` 与 `--upgrade`；省略工作�
 
 ### Codex 有对话在运行时怎样升级
 
-从 1.4.103 起，已用 `codex-connect` 接入的项目可以保留旧安装，给新进程登记一份同级的新安装。旧进程继续用原副本。新连接实际加载哪个版本取决于宿主何时重载，可用 `learning_status` 查看。新 Hook 仍需由用户在 Codex 中审阅。
+**对话运行时可以准备新版，等各项目空闲后再切换。** 从 1.4.103 起，已用 `codex-connect` 接入的项目可以保留旧安装，给新进程登记一份同级的新安装。旧进程可以继续用原副本。共享 Hook 更新需要单独审阅，等待信任期间可能漏记工具操作。用 `learning_status` 核对连接实际加载的版本。
 
 下面以已有的外部项目安装为例。将路径换成自己的项目和现用知识目录。请保留原来的解释器、配置路径和 Hook 模式。示例使用观察模式。
 
@@ -911,7 +911,7 @@ Antigravity／DSH 升级使用各自的 `--host` 与 `--upgrade`；省略工作�
 $project = "D:\Projects\my-project"
 $homePath = "D:\AgentLearning"
 $old = Join-Path $env:USERPROFILE "agent-learning-plugins/codex-my-project"
-$new = "$old-1.4.103"
+$new = "$old-next"  # 选择尚未占用的同级目录
 $receipt = Get-Content -LiteralPath (Join-Path $old "runtime-release.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 $py = $receipt.python
 $baseArgs = @("-B", "scripts/learning.py", "--workspace", $project, "--home", $homePath)
@@ -923,9 +923,21 @@ $linkArgs += "--keep-project-launcher"
 & $py @baseArgs @linkArgs --check
 if ($LASTEXITCODE) { return }
 & $py @baseArgs @linkArgs
+if ($LASTEXITCODE) { return }
 ```
 
-普通项目可省略 `--keep-project-launcher`，让主项目的新连接直接加载新版。保留它时，主项目启动参数不变，新版全局入口可以为已登记的工作树提供新版连接。自定义 `ALP_CONFIG` 时在接线参数中传入原 `--config`。每个现用项目都要分别核对，最后更新独立的市场导出并刷新一次共享插件缓存。不要在工作中强制重载旧连接。
+普通项目可省略 `--keep-project-launcher`，让主项目的新连接直接加载新版。保留它时主项目启动参数不变，共享入口仍可能更新。自定义 `ALP_CONFIG` 时在接线参数中传入原 `--config`。
+
+当前源码在并行接线和收尾涉及变更时，预检和执行都会只读检查同一知识目录下 Codex 默认实例各项目最近 30 分钟的会话。`deferred`（退出码 3）会保留原配置和已准备好的新版目录。等会话结束后，在独立终端从 `$linkArgs` 这一步重试即可。发起升级的会话也在检查范围内。只有确认离线且从未建立数据库或尚无 Codex 会话时，才能在并行接线或收尾时加 `--offline-rollout`。它不能放行活跃会话、锁库或不兼容的数据库。
+
+每个现用项目都要分别核对。更新独立市场导出建议使用下节的 `--defer-if-active`。**在刷新共享插件缓存的前一刻运行以下检查，只有返回 `quiet` 才继续刷新。**
+
+```powershell
+& $py @baseArgs codex-upgrade-check
+if ($LASTEXITCODE) { return }
+```
+
+即使接线没有变化，也要单独检查。该命令只检查指定知识目录，无法拦截外部手动刷新，也无法发现未上报或检查后才开始的工作。请保持各项目空闲，直到确认 Hook 信任并重载连接。检查不会重跑工具或补录缺失事件。
 
 新旧安装必须属于同一项目，解释器、运行目录的父目录、数据路径、Hook 模式、协议和数据库版本必须兼容。两边只运行各自已经校验的代码。涉及未确认的自定义权限时保留原配置。接线失败会尝试恢复已修改的文件，保留并发编辑和备份。
 
@@ -1446,9 +1458,9 @@ python -B scripts/learning.py --workspace "D:\Projects\your-project" quality-rep
 - 先查 `formal.examples` 中的来源变化、证据失效、未解决反例。候选的来源版本和引用证据分别看 `candidates.problem_examples`、`candidates.evidence_examples`，`candidates.with_findings` 按候选 ID 去重。反馈引用、操作冲突和未恢复的失败分别列出。用 `--examples 100` 可把每类示例从默认 5 条提高到 100 条。
 - 每项目按 ID 检查前 512 条现行正式知识和 256 条工作历史，核对所有待审候选的来源版本及最近 512 条的引用证据。加 `--deep-work` 可将工作历史上限提高到每项目 2 万条，保留查询时限。先看 `truncated` 和实际检查数量。工作历史查询超时会保留已查完的结果。按 ID 核对原始依据和适用范围，同正文异标题仅供人工比对。
 - 用 `page_summary.context.repeats_by_kind` 区分文件提醒、工作历史与正式知识的重复次数。`repeat_chars_by_kind` 按字符统计。再查各项目的 `context.repeat_examples`。最近 30 天每项目最多抽取 512 次仍保留的输出，统计同一持久上下文内相同条目、版本与卡片文字的重复。压缩后恢复、跨任务与临时上下文分别处理。相同文字可能对应不同文件状态。仅来源陈述、仅适用于历史阶段和未报告采用，都不能单独作为删除理由。
-- `context.file_updates_by_evidence` 按依据统计文件提醒。`verified_metadata` 有可比的文件元数据，`identity_missing` 缺少工作树标识，`outside_workspace` 表示关联文件均在当前核查范围外，`unverified` 表示其他未能核实的情况，`unknown` 表示记录不足。持久主会话为同一条缺失标识提醒保留最近四个工作树的展示回执，来回切换和普通进度上报不会反复提醒。压缩或任务修订后可再次提示。已提醒过的旧任务未确认写入会等到明确涉及该文件时再显示。标识补齐后再次丢失、其他文件发生变化或出现新的来源风险时，仍会提示。
+- `context.file_updates_by_evidence` 按依据统计文件提醒。`verified_metadata` 有可比的文件元数据，`identity_missing` 缺少工作树标识，`identity_missing_with_metadata` 表示部分旧文件缺标识、但本次展示的文件有可比元数据，`outside_workspace` 表示关联文件均在当前核查范围外，`unverified` 表示其他未能核实的情况，`unknown` 表示记录不足。持久主会话为同一条缺失标识提醒保留最近四个工作树的展示回执，来回切换和普通进度上报不会反复提醒。压缩或任务修订后可再次提示。已提醒过的旧任务未确认写入会等到明确涉及该文件时再显示。标识补齐后再次丢失、其他文件发生变化或出现新的来源风险时，仍会提示。
 - `tool_receipts.by_status` 从项目最近保留的 512 条工具前置事件中，核对近 30 天内的操作，按操作去重。`awaiting_post` 仍在等回执，`missing_post_unknown` 表示操作已收口但缺少后置回执，`post_unknown` 表示收到回执但结果未知，`running` 表示已上报后台运行。迟到的回执按原操作归属重新统计。`call_completed` 仅说明调用完成。未知结果不能作为验证成功的证据。`truncated` 表示样本受限，`available=false` 表示缺少采样索引。
-- 看 `context.file_update_repeats_by_state` 区分同文文件提醒。可见文件的检出、路径、大小和修改时间一致记为 `same`，变化记为 `changed`，旧记录或任一侧无法核实记为 `unknown`。对应字符数见 `file_update_repeat_chars_by_state`。观测只增加指纹，不记录路径或正文，也不推断文件内容相同。提醒被裁剪时，仅登记实际展示的路径。相同的无路径提醒可以去重，后续真实变化、恢复和新来源风险仍需提示。
+- 看 `context.file_update_repeats_by_state` 区分同文文件提醒。可见文件的检出、路径、大小和修改时间一致记为 `same`，变化记为 `changed`，旧记录或任一侧无法核实记为 `unknown`。对应字符数见 `file_update_repeat_chars_by_state`。观测只增加指纹，不记录路径或正文，也不推断文件内容相同。提醒被裁剪时，仅登记实际展示的路径。同一批旧工作摘要如果指向同一个已核实的文件版本变化，可合并为一条提醒并保留各自编号。只比较实际展示的文件元数据，其他未核实文件仍保留未知状态。后续真实变化、恢复和新来源风险仍需提示。
 - 多条文件操作记录遇到相同的文件不可用状态时，只在本次输出内合并提醒。检出位置、全部路径、状态和证据须一致，每张卡最多列出四个来源。只给实际展示的来源和路径登记回执，后续恢复与独立来源风险仍会提示。
 - `awaiting_stop` 单列当前和历史周期。Codex 跨对话派发可能缺少用户提示事件。只有能核对主代理同轮、同一次任务交付操作的前后回执、任务版本变化和完整 Stop 时，才会补充交付关联。复用旧子代理不会变更原派发归属，`session_context` 在父任务已变更时提示重新派发。
 

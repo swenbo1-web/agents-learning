@@ -307,7 +307,7 @@ python -B scripts/learning.py --workspace "$learningProject" codex-connect --ins
 
 **Restart Codex → enable Agent Learning and review/trust its Hooks → start a new project conversation.** [Official CLI plugin commands](https://learn.chatgpt.com/docs/cli/reference#codex-plugin)
 
-Replace `$learningProject` with your existing project's absolute path. `codex-connect` updates the relevant MCP fields in the project's `.codex/config.toml` and `CODEX_HOME/config.toml`, preserves unrelated configuration, and backs up originals under `CODEX_HOME/agent-learning-backups/`. It does not change Hook trust or enable an administrator. After upgrading an existing export, run `codex-connect` again. Use a separate export and connection for each project.
+Replace `$learningProject` with your existing project's absolute path. `codex-connect` updates the relevant MCP fields in the project's `.codex/config.toml` and `CODEX_HOME/config.toml`, preserves unrelated configuration, and backs up originals under `CODEX_HOME/agent-learning-backups/`. It does not change Hook trust or enable an administrator. For existing exports, follow the [guarded upgrade steps](#update-an-existing-installation) before running `codex-connect` again. Use a separate export and connection for each project.
 
 ### Codex: click to open without a skill message
 
@@ -899,7 +899,7 @@ The standard wheel includes export resources and supports `python -m agent_learn
 
 ### Upgrade Codex with conversations in progress
 
-Starting with 1.4.103, a project already wired with `codex-connect` can retain its old installation while new processes use a sibling export. Check the version loaded by each connection with `learning_status`. Codex still requires the user to review changed Hooks.
+**Prepare the new export during ongoing work. Switch when all projects are idle.** Starting with 1.4.103, a project already wired with `codex-connect` can retain its old installation while new processes use a sibling export. Check the version loaded by each connection with `learning_status`. Shared Hooks require separate review. Codex may skip events while changed Hooks await trust.
 
 Use the existing project, knowledge directory, interpreter and Hook mode. This example uses observe mode and an external project installation.
 
@@ -907,7 +907,7 @@ Use the existing project, knowledge directory, interpreter and Hook mode. This e
 $project = "D:\Projects\my-project"
 $homePath = "D:\AgentLearning"
 $old = Join-Path $env:USERPROFILE "agent-learning-plugins/codex-my-project"
-$new = "$old-1.4.103"
+$new = "$old-next"  # Choose an unused sibling directory
 $receipt = Get-Content -LiteralPath (Join-Path $old "runtime-release.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 $py = $receipt.python
 $baseArgs = @("-B", "scripts/learning.py", "--workspace", $project, "--home", $homePath)
@@ -919,9 +919,21 @@ $linkArgs += "--keep-project-launcher"
 & $py @baseArgs @linkArgs --check
 if ($LASTEXITCODE) { return }
 & $py @baseArgs @linkArgs
+if ($LASTEXITCODE) { return }
 ```
 
-Omit `--keep-project-launcher` to switch new primary connections immediately. Keeping it preserves the primary's command while the updated global launcher can serve registered worktrees. Pass the original `--config` for a custom `ALP_CONFIG`. Verify each existing project before updating the separate marketplace export and refreshing the shared plugin cache once. Let running connections finish.
+Omit `--keep-project-launcher` to switch new primary connections immediately. Keeping it preserves the primary's command while the updated global launcher can serve registered worktrees. Pass the original `--config` for a custom `ALP_CONFIG`. Verify each existing project.
+
+When a rollout or its final step would change files, both preview and apply check the last 30 minutes of activity across projects using the default Codex instance in this knowledge directory. A `deferred` result (exit 3) preserves the current configuration and the staged export. Retry from `$linkArgs` in a separate terminal once conversations finish. The conversation that requested the upgrade counts too. Use `--offline-rollout` only for confirmed offline setups with no database or no Codex session history. Active sessions, database locks and incompatible schemas still block the switch.
+
+Use `--defer-if-active` below when updating the separate marketplace export. **Immediately before refreshing the shared plugin cache, run the following check and proceed only on `quiet`.**
+
+```powershell
+& $py @baseArgs codex-upgrade-check
+if ($LASTEXITCODE) { return }
+```
+
+Run this check even if no wiring changes were needed. It only observes the selected knowledge directory. It cannot intercept an external refresh or detect missing events or work started after the check. Keep the projects idle through Hook review and reconnection. No tools are replayed or missing receipts synthesized.
 
 Both installations must match the project, interpreter, runtime store, storage paths and Hook mode. Their protocols and database formats must be compatible. Each process runs its own verified code. Failed wiring attempts restore files where possible and preserve concurrent edits and backups.
 
@@ -1524,9 +1536,9 @@ Inspect up to 50 registered projects per page, one snapshot per project. Pass `-
 - Review `formal.examples` for source changes, withdrawn evidence and unresolved counterexamples. Check `candidates.problem_examples` for changed versions and `candidates.evidence_examples` for feedback, conflicts and unresolved failures. The count in `candidates.with_findings` includes each candidate once. Use `--examples 100` to increase the default of five examples per list.
 - Each project checks up to 512 active revisions and 256 work memories in ID order, source versions for all pending candidates, and citations for the 512 most recent ones. Use `--deep-work` to raise the work memory limit to 20,000 per project. The report keeps completed checks when the work memory deadline expires. Matching passages under different titles deserve comparison. A reported fact, historical scope, or missing adoption receipt alone cannot justify deletion.
 - Check `page_summary.context.repeats_by_kind` and `repeat_chars_by_kind` for counts and character totals by card type. Each project's `context.repeat_examples` uses the latest 512 retained outputs in the past 30 days. Only matching items, versions and text in the same persistent context count as repeats. Identical cards may still reflect a file change.
-- `context.file_updates_by_evidence` separates comparable file metadata (`verified_metadata`), missing checkout identity (`identity_missing`), files entirely outside the current scope (`outside_workspace`), other unverified files (`unverified`) and insufficient records (`unknown`). Persistent main sessions keep display receipts for up to four recent checkouts per missing-identity warning. Switching back or reporting progress does not repeat the warning. Compaction or a revised task can restore it. An earlier task's unconfirmed write waits for a relevant file request after its first warning. A new gap after recovery, changes to other files and new source risks remain visible.
+- `context.file_updates_by_evidence` separates comparable file metadata (`verified_metadata`), missing checkout identity (`identity_missing`), verified visible metadata with unresolved legacy paths elsewhere (`identity_missing_with_metadata`), files entirely outside the current scope (`outside_workspace`), other unverified files (`unverified`) and insufficient records (`unknown`). Persistent main sessions keep display receipts for up to four recent checkouts per missing-identity warning. Switching back or reporting progress does not repeat the warning. Compaction or a revised task can restore it. An earlier task's unconfirmed write waits for a relevant file request after its first warning. A new gap after recovery, changes to other files and new source risks remain visible.
 - `tool_receipts.by_status` samples the project's latest 512 retained Pre callbacks, selects those from the last 30 days and counts each operation once. `awaiting_post` is pending, `missing_post_unknown` has closed without a Post, `post_unknown` has a Post with no known outcome and `running` has reported background execution. Late callbacks update the original operation's classification. `call_completed` only confirms completion. Unknown outcomes cannot verify success. Check `truncated` for limited samples and `available=false` for an unavailable sampling index.
-- Use `context.file_update_repeats_by_state` for repeated file notices. Matching visible checkout, path, size and modification time produce `same`. Different metadata produces `changed`. Older records or missing verification on either side produce `unknown`. See `file_update_repeat_chars_by_state` for character totals. Only a fingerprint is added to diagnostics. It cannot prove identical file content. Trimming a card leaves omitted paths pending. Repeated pathless warnings can be suppressed while new changes, restorations and source risks remain eligible.
+- Use `context.file_update_repeats_by_state` for repeated file notices. Matching visible checkout, path, size and modification time produce `same`. Different metadata produces `changed`. Older records or missing verification on either side produce `unknown`. See `file_update_repeat_chars_by_state` for character totals. Only a fingerprint is added to diagnostics. It cannot prove identical file content. Trimming a card leaves omitted paths pending. Older summaries that share the same verified change to one file in a delivery can share a notice while retaining their individual IDs. Only visible metadata counts for comparison. Unverified paths remain unknown. New changes, restorations and source risks remain eligible.
 - Within a single output, up to four file-operation records can share a warning about unavailable files when the checkout, full path set, observed states and evidence level agree. Only displayed sources and paths receive receipts. Restorations and independent source risks still prompt a fresh check.
 - `awaiting_stop` separates current and historical epochs. For Codex handoffs without a new user prompt, the matching parent task update, both tool receipts, version transition and complete Stop must agree. Reusing a child preserves its original assignment. A stale assignment appears on explicit session inspection.
 

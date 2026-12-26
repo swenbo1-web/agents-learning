@@ -17,14 +17,14 @@ class SummaryGapTests(unittest.TestCase):
     item = fixtures.WorkNoticeFocusTests.item
     new_task = fixtures.WorkNoticeFocusTests.new_task
 
-    def seed(self, count=7, *, switch=True, method="hook"):
+    def seed(self, count=7, *, switch=True, method="hook", shared="beta.py"):
         self.r.config["work_memory"].update(max_context_chars=600, max_items=3)
         self.sources = {}
         for i in range(count):
             name = f"archive{i}.py"
             self.change(name, "original")
             raw = {"tool_name": "apply_patch", "tool_input": "*** Begin Patch\n" +
-                   f"*** Update File: {name}\n*** Update File: beta.py\n*** End Patch",
+                   f"*** Update File: {name}\n*** Update File: {shared}\n*** End Patch",
                    "tool_response": {"exit_code": 0, "output": "edits completed"}}
             with self.r.transaction():
                 event, _ = self.r._event(self.p, self.conversation, "PostToolUse", raw,
@@ -87,6 +87,125 @@ class SummaryGapTests(unittest.TestCase):
                 break
         else:
             self.fail("a known file changed on an undisplayed summary")
+
+    def test_same_visible_change_shares_one_warning_per_version_with_independent_legacy_gaps(self):
+        target = "ControllerForLocalAndRemotePlayerInputs.py"
+        self.change(target, "original")
+        self.seed(3, shared=target)
+
+        def states():
+            return {mid: json.loads(raw) for mid, raw in self.r.db.execute(
+                "SELECT memory_id,file_states FROM work_file_check_schedule")}
+
+        before = states()
+        versions = []
+        for seconds in (0, 240):
+            self.change(target, "changed " + str(seconds))
+            card, = self.context(seconds=seconds, path=target)
+            shown = [member["memory_id"] for member in [card, *card.get("related_memories", [])]]
+            self.assertCountEqual(shown, self.sources)
+            self.assertEqual([file["path"] for file in card["files"]], [target])
+            self.assertTrue(card["source_files_unverified"] and card["file_version_changed"] and card["read_required"])
+            chars, raw = self.r.db.execute("SELECT output_chars,cards FROM context_output_observations "
+                                          "ORDER BY rowid DESC LIMIT 1").fetchone()
+            self.assertLessEqual(chars, 600)
+            notice, = json.loads(raw)
+            self.assertEqual((notice["member_count"], notice["file_warning"]), (3, "identity_missing"))
+            self.assertNotIn(target, raw)
+            versions.append(notice["file_state_digest"])
+            after = states()
+            for mid in shown:
+                unknown = "legacy:" + self.sources[mid][0]
+                self.assertEqual(after[mid][unknown], before[mid][unknown])
+                self.assertNotEqual(after[mid], before[mid])
+            before = after
+            self.assertEqual(self.receipts(), set(shown))
+            for offset in (14, 29):
+                self.assertFalse(self.context(seconds + offset, path=target))
+            self.assertEqual(states(), after)
+            self.assertFalse(any(c.get("file_state_changed") for c in self.context(seconds + 31)))
+        self.assertNotEqual(*versions)
+
+    def test_mixed_warning_does_not_cover_an_explicit_request_for_the_unknown_file(self):
+        self.seed(1)
+        self.change("beta.py", "changed")
+        warning, = self.context(path="beta.py")
+        self.assertTrue(warning["source_files_unverified"])
+        # The tool's own observation is separate evidence, not a replay
+        # of the earlier model-reported summary.
+        again = self.context(10, path="beta.py")
+        self.assertFalse(any(c["memory_id"] == warning["memory_id"] for c in again))
+        self.assertTrue(any(c["validation_level"] == "tool_observed" for c in again))
+        explicit, = self.context(15, path="archive0.py")
+        self.assertEqual(explicit["memory_id"], warning["memory_id"])
+        self.assertIn("archive0.py", [f["path"] for f in explicit["files"]])
+
+    def test_changed_unresolved_companion_is_not_silenced_by_a_known_file_receipt(self):
+        self.seed(1)
+        self.change("beta.py", "changed")
+        warning, = self.context(path="beta.py")
+        self.change("archive0.py", "new contents")
+        refreshed, = self.context(10, path="beta.py")
+        self.assertEqual(refreshed["memory_id"], warning["memory_id"])
+        self.assertIn("archive0.py", [f["path"] for f in refreshed["files"]])
+
+    def test_mixed_transition_never_acknowledges_a_member_omitted_by_budget(self):
+        self.seed(3)
+        self.r.config["work_memory"]["max_context_chars"] = 430
+        self.change("beta.py", "new contents")
+        first, = self.context()
+        self.assertEqual(first["files"][0]["path"], "beta.py")
+        self.assertNotIn("related_memories", first)
+        self.assertEqual(self.receipts(), {first["memory_id"]})
+        self.r.config["work_memory"]["max_context_chars"] = 600
+        second, = self.context(2)
+        self.assertCountEqual([m["memory_id"] for m in [second, *second["related_memories"]]],
+                              self.sources.keys() - {first["memory_id"]})
+        self.assertFalse(self.context(35))
+
+    def test_same_path_changed_during_revalidation_keeps_distinct_versions(self):
+        self.seed(2)
+        self.r.config["work_memory"]["max_context_chars"] = 1800
+        self.change("beta.py", "first")
+        validate = self.r.work_validate_items
+
+        def split_versions(project, items, *args, **kwargs):
+            self.assertEqual(len(items), 2)
+            first = validate(project, items[:1], *args, **kwargs)
+            self.change("beta.py", "second longer version")
+            return first + validate(project, items[1:], *args, **kwargs)
+
+        with patch.object(self.r, "work_validate_items", side_effect=split_versions):
+            first, second = self.context()
+        self.assertCountEqual([first["memory_id"], second["memory_id"]], self.sources)
+        self.assertEqual(first["files"], second["files"])
+        self.assertFalse(any("related_memories" in c for c in (first, second)))
+        # Only the earlier record should still need the second version.
+        pending, = self.context(31)
+        self.assertEqual(pending["memory_id"], first["memory_id"])
+
+    def test_changed_source_stays_independent_of_mixed_file_warnings(self):
+        self.seed(3)
+        self.r.config["work_memory"]["max_context_chars"] = 1800
+        risk = next(iter(self.sources))
+        self.r.db.execute("UPDATE events SET payload=? WHERE id=?",
+                          (json.dumps({"tool_response": "correction"}), self.sources[risk][1]))
+        self.change("beta.py", "new contents")
+        changes = self.context()
+        changed, = [card for card in changes if card.get("source_changed")]
+        self.assertEqual(changed["memory_id"], risk)
+        self.assertNotIn("related_memories", changed)
+        shared, = [card for card in changes if not card.get("source_changed")]
+        self.assertCountEqual([m["memory_id"] for m in [shared, *shared["related_memories"]]],
+                              self.sources.keys() - {risk})
+
+    def test_ephemeral_input_never_uses_mixed_summary_grouping(self):
+        self.seed(3)
+        self.r.config["work_memory"]["max_context_chars"] = 1800
+        self.change("beta.py", "new contents")
+        changes = self.context(delivery="ephemeral")
+        self.assertCountEqual([card["memory_id"] for card in changes], self.sources)
+        self.assertFalse(any("related_memories" in card for card in changes))
 
     def test_individual_warnings_survive_for_manual_exposures(self):
         self.seed(5, method="mcp")

@@ -1,5 +1,6 @@
 """Run both fixed releases against one isolated project during a Codex rollout."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -12,12 +13,12 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from agent_learning import install as installer
+from agent_learning import cli, install as installer
 from agent_learning.codex_actions import _write_atomic
 from agent_learning.codex_connect import ENV, SERVER, _document, _string, _strings, connect
 from agent_learning.codex_rollout import marker
 from agent_learning.panel_ui import MIME_TYPE, UI_EXTENSION
-from agent_learning.runtime import ContractError
+from agent_learning.runtime import ContractError, Runtime
 
 
 class CodexRolloutEntryTests(unittest.TestCase):
@@ -133,10 +134,81 @@ class CodexRolloutEntryTests(unittest.TestCase):
         connect(self.old, self.workspace, **wiring)
         return old, new, wiring
 
+    def test_rollout_rechecks_all_projects_before_changing_any_files(self):
+        _, _, wiring = self.prepare()
+        host = self.codex_home / "config.toml"
+        project = self.workspace / ".codex/config.toml"
+        backups = self.codex_home / "agent-learning-backups"
+        route = marker(self.old)
+
+        def snapshot():
+            return (host.read_bytes(), project.read_bytes(), route.read_bytes() if route.exists() else None,
+                    set(backups.iterdir()))
+
+        def run(*args):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = cli.main(["--home", str(self.home), "--workspace", str(self.workspace), *args])
+            return code, json.loads(out.getvalue())
+
+        args = ["codex-connect", "--installation", str(self.new), "--rolling-from", str(self.old),
+                "--config", str(self.config), "--codex-home", str(self.codex_home)]
+        before = snapshot()
+        code, result = run(*args)
+        self.assertEqual((code, result["status"]), (3, "deferred"))
+        self.assertEqual(result["pending_installation"], str(self.new))
+        self.assertEqual(result["planned_project_launcher"], "current")
+        self.assertNotIn("project_launcher", result)
+        self.assertNotIn("installation", result)
+        self.assertFalse((self.home / "runtime.sqlite3").exists())
+        self.assertEqual(snapshot(), before)
+        r = Runtime(self.home, config={"admin": {"enabled": False}, "scheduler": {"enabled": False}})
+        self.addCleanup(r.close)
+
+        def event(path, name, kind, agent=None):
+            pid = r.project(path)
+            with r.transaction():
+                r.bind_session(pid, name)
+                r._event(pid, name, kind, {"prompt": "private-test-marker"}, agent_id=agent)
+
+        event(self.workspace, "one", "Stop")
+        code, preview = run(*args, "--check")
+        self.assertEqual((code, preview["status"]), (0, "needs_connection"))
+        self.assertEqual(preview["activity_check"]["state"], "quiet")
+        self.assertEqual(snapshot(), before)
+        # A different project starts between a clean preview and the actual switch.
+        event(self.other, "other", "UserPromptSubmit")
+        event(self.other, "other", "Stop", "child")
+        version = r.db.execute("PRAGMA data_version").fetchone()
+        for extra in ([], ["--keep-project-launcher"], ["--check"], ["--offline-rollout"]):
+            code, blocked = run(*args, *extra)
+            self.assertEqual((code, blocked["status"], blocked["reason"]), (3, "deferred", "recent_host_activity"))
+            self.assertEqual(blocked["changed_configs"], [])
+            self.assertFalse(blocked["restart_required"])
+            self.assertNotIn("private-test-marker", json.dumps(blocked))
+            self.assertEqual(snapshot(), before)
+        self.assertEqual(r.db.execute("PRAGMA data_version").fetchone(), version)
+        event(self.other, "other", "Stop")
+        code, switched = run(*args)
+        self.assertEqual((code, switched["status"]), (0, "connected"))
+        self.assertTrue(route.is_file())
+        before = snapshot()
+        event(self.workspace, "one", "UserPromptSubmit")
+        self.assertEqual(run(*args)[1]["changed_configs"], [])
+        self.assertEqual(run("codex-upgrade-check")[0], 3)
+        code, pending = run(*args, "--finish-rollout")
+        self.assertEqual((code, pending["pending_rollout"]), (3, "finish"))
+        self.assertNotIn("rollout", pending)
+        self.assertEqual(snapshot(), before)
+        event(self.workspace, "one", "Stop")
+        self.assertEqual(run("codex-upgrade-check")[0], 0)
+        self.assertEqual(run(*args, "--finish-rollout")[0], 0)
+        self.assertFalse(route.exists())
+
     def test_existing_and_fresh_workers_and_hooks_share_only_the_wired_project(self):
         old, new, wiring = self.prepare()
         existing = self.client(old)
-        connect(self.new, self.workspace, rolling_from=self.old, **wiring)
+        connect(self.new, self.workspace, rolling_from=self.old, offline_rollout=True, **wiring)
         self.assertIn("learning_status", {tool["name"] for tool in existing("tools/list")["tools"]})
         status = existing("tools/call", {"name": "learning_status", "arguments": {"view": "summary"}})
         self.assertFalse(status["isError"], status)
@@ -173,8 +245,11 @@ class CodexRolloutEntryTests(unittest.TestCase):
         host = self.codex_home / "config.toml"
         route = marker(self.old)
         before = project.read_bytes(), host.read_bytes()
-        options = dict(wiring, rolling_from=self.old)
-        self.assertEqual(connect(self.new, self.workspace, check=True, **options)["status"], "needs_connection")
+        options = dict(wiring, rolling_from=self.old, offline_rollout=True)
+        plan = connect(self.new, self.workspace, check=True, **options)
+        self.assertEqual(plan["status"], "needs_connection")
+        self.assertIn("--offline-rollout", plan["connect_argv"])
+        self.assertTrue(plan["offline_rollout"])
         self.assertFalse(route.exists())
         self.assertEqual((project.read_bytes(), host.read_bytes()), before)
 
@@ -234,7 +309,7 @@ class CodexRolloutEntryTests(unittest.TestCase):
 
     def test_shared_entry_cannot_relax_a_pinned_enforcement_mode(self):
         _, new, wiring = self.prepare("enforce")
-        connect(self.new, self.workspace, rolling_from=self.old, **wiring)
+        connect(self.new, self.workspace, rolling_from=self.old, offline_rollout=True, **wiring)
         event = {"hook_event_name": "PreToolUse", "session_id": "a", "cwd": str(self.workspace),
                  "tool_name": "Bash", "tool_use_id": "one", "tool_input": {"command": "example"}}
         script = Path(new["runtime_directory"]) / "hooks/dispatch.py"

@@ -520,18 +520,13 @@ def install(destination, runtime_store=None, hook_mode=None, *, upgrade=False, e
                         validate_release_root(runtime_directory)
                     else:
                         if defer_if_active:
-                            from .upgrade_activity import upgrade_activity
+                            from .upgrade_activity import deferred_upgrade, upgrade_activity
                             stage = "activity_check"
                             activity = upgrade_activity(activity_home, host, previous["receipt"])
                             if activity["state"] != "quiet":
-                                active = activity["state"] == "active"
-                                return {"status": "deferred", "target_host": host, "activity_check": activity,
-                                        "reason": "recent_host_activity" if active else "activity_unavailable",
+                                return {**deferred_upgrade(host, activity),
                                         "version": previous["release"]["version"], "pending_version": __version__,
-                                        "release_id": previous["release"]["release_id"],
-                                        "host_reload_required": False, "hook_review_required": False,
-                                        "next_step": ("检测到近期未结束的会话。请等本轮结束后重新执行升级。"
-                                                      if active else "无法确认会话状态。请核对数据目录和宿主状态后重试。")}
+                                        "release_id": previous["release"]["release_id"]}
                         stage = "switch"
                         backup = switch_installation(previous, staging)
                 else:

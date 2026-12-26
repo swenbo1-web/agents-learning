@@ -239,6 +239,16 @@ class ProjectQualityTests(unittest.TestCase):
         self.assertEqual(result["file_update_repeats_by_state"], {"unknown": 5})
         self.assertNotIn("PRIVATE_TEXT", json.dumps(result))
 
+    def test_mixed_legacy_warnings_compare_only_the_visible_file_metadata(self):
+        for number, stamp in enumerate((None, "a" * 64, "a" * 64, "b" * 64)):
+            card = dict(kind="file_update", item_id="m", digest="same", chars=20, revision=1,
+                        file_warning="identity_missing", file_state_digest=stamp)
+            self.observation(number, "a", raw=json.dumps([card]))
+        result = self.inspect()["context"]
+        self.assertEqual(result["file_updates_by_evidence"],
+                         {"identity_missing": 1, "identity_missing_with_metadata": 3})
+        self.assertEqual(result["file_update_repeats_by_state"], {"unknown": 1, "same": 1, "changed": 1})
+
     def test_identical_text_compares_only_adjacent_file_metadata_in_the_same_scope_and_revision(self):
         def add(n, state, *, text="same", revision=1, **options):
             card = {"kind": "file_update", "item_id": "m", "revision": revision, "chars": 110, "digest": text}

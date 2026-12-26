@@ -826,15 +826,15 @@ def _gap_in_focus(paths, focus_paths, query):
     return any(path.rsplit("/", 1)[-1].casefold() in names or _file_named(path, query) for path in paths)
 
 
-def _passive_summary_gap(item, row, stored, unresolved, primary, focus_id, focus_paths, query):
-    """Only old automatic summaries with no new evidence may share a session reminder."""
+def _retained_summary_gap(item, row, stored, unresolved, primary, focus_id):
+    """A stable legacy gap on an old automatic summary, independent of known files."""
     from .work_notice_delivery import identity_receipt
     if (not focus_id or not primary or not row["task_id"] or row["task_id"] == focus_id
             or row["shown_method"] != "hook" or row["shown_delivery"] != "persistent"
             or row["workspace_key"] != primary or item["type"] != "work_summary"
             or item["state"] != "model_reported" or item["validation_level"] != "model_reported"
             or item["completion"] != "complete" or item["source_version"] != row["shown_version"]
-            or any(item.get(k) for k in ("source_changed", "_source_risk_kind", "_changed_file_paths",
+            or any(item.get(k) for k in ("source_changed", "_source_risk_kind",
                 "_unseen_file_paths", "file_projection_incomplete", "file_state_restored",
                 "candidate_reference_risk", "published_knowledge_risk", "pending_counterexample_count"))):
         return False
@@ -844,8 +844,7 @@ def _passive_summary_gap(item, row, stored, unresolved, primary, focus_id, focus
         current = identity_receipt(item.get("_uncertainty_token"))
         if not previous or not current or previous[0] != current[0] or primary not in previous[3]:
             return False  # Changed fingerprints and damaged receipts need their own check.
-    return (_retained_gap(stored, unresolved, primary)
-            and not _gap_in_focus(unresolved, focus_paths, query))
+    return _retained_gap(stored, unresolved, primary)
 
 
 def _passive_old_gap(item, row, focus_id):
@@ -856,6 +855,32 @@ def _passive_old_gap(item, row, focus_id):
             and item.get("validation_level") == "tool_observed"
             and not any(item.get(key) for key in ("_source_risk_kind", "file_state_restored", "_unseen_file_paths",
                     "pending_counterexample_count", "candidate_reference_risk", "published_knowledge_risk")))
+
+
+def _only_retained_companions(item, unresolved, primary):
+    """An automatic lookup on the known path must not replay a just-shown warning."""
+    unseen = set(item.get("_unseen_file_paths", ()))
+    if not unresolved or not unseen or not primary or item.get("source_files_unverified"):
+        return False
+    # No new file, restoration, metadata drift or partial projection. We
+    # still do not know the original checkout of the legacy companions.
+    files = item.get("files", ())
+    if len(files) != item.get("files_count", len(files)) or len(files) != len(item["file_state"]):
+        return False
+    changed = False
+    for file in files:
+        path = file.get("relative_path")
+        if (file.get("checkout_key") != primary or file.get("version_unverified")
+                or file.get("current_version", {}).get("status") != "stat_observed"
+                or path not in item["file_state"]):
+            return False
+        if path in unseen:
+            if file.get("version_changed") is not False or unresolved.get(path) != item["file_state"][path]:
+                return False
+            unseen.remove(path)
+        elif file.get("version_changed") is True:
+            changed = True
+    return changed and not unseen
 
 
 def _identity_reminder(item, row, stored, unresolved, scope, *, focus_id, focus_paths, query):
@@ -2108,12 +2133,22 @@ class WorkMemoryMixin:
                     # The warning covers only the missing identity. Another
                     # known path on this receipt may have just changed.
                     if repeated and not item["_changed_file_paths"] and item["source_version"] == row["shown_version"]:
+                        if (_passive_tool and _focus_paths and not source_risk and old_files and can_check
+                                and _retained_summary_gap(item, row, stored, unresolved, primary, focus_id)
+                                and not _gap_in_focus(unresolved, _focus_paths, focus_query)
+                                and any(primary + ":" + path in _focus_paths for path in old_files)):
+                            _notice_gate.passive_summary_gaps[row["id"]] = unresolved
                         continue
-                    if _passive_summary_gap(item, row, stored, unresolved, primary, focus_id, _focus_paths, focus_query):
-                        if len(summary_gaps) < limit and not _notice_gate.summary_gap_shown():
-                            item["_passive_summary_gap"] = True
-                            summary_gaps.append(item)
-                        continue  # A passive gap cannot displace a concrete change or a focused lookup.
+                    if _retained_summary_gap(item, row, stored, unresolved, primary, focus_id):
+                        if item["_changed_file_paths"]:
+                            # A visible change may share wording only with the same
+                            # change in this delivery. Never use the passive gate.
+                            item["_summary_gap"] = "mixed"
+                        elif not _gap_in_focus(unresolved, _focus_paths, focus_query):
+                            if len(summary_gaps) < limit and not _notice_gate.summary_gap_shown():
+                                item["_summary_gap"] = "passive"
+                                summary_gaps.append(item)
+                            continue
                 file_changed = bool(item.get("file_state_changed"))
                 source_changed = item["source_version"] != row["shown_version"]
                 item["_pending_source_risk"] = source_risk and source_changed
@@ -2391,7 +2426,9 @@ class WorkMemoryMixin:
                 file_changed = bool(item.get("file_state_changed"))
                 file_unseen = bool(current_files) and any(path not in previous_files for path in current_files)
                 if (previous and delivery == "persistent" and not compact and previous["source_version"] == item["source_version"]
-                        and not file_changed and not file_unseen and previous["context_epoch"] == int(context_epoch or 0)
+                        and not file_changed and previous["context_epoch"] == int(context_epoch or 0)
+                        and (not file_unseen or (_notice_gate is not None and _only_retained_companions(
+                            item, _notice_gate.passive_summary_gaps.get(row["id"]), observer)))
                         and _same_exposure_task(previous["task_key"], task_state)):
                     # A past short index is not proof that a complete labelled
                     # conclusion was delivered. Only the context renderer asks
@@ -2667,8 +2704,8 @@ class WorkMemoryMixin:
                     current["file_observation"] = dict(item["file_observation"])
                 if item.get("_uncertainty_token"):
                     current["_uncertainty_token"] = item["_uncertainty_token"]
-                if item.get("_passive_summary_gap") and current["source_version"] == item["source_version"]:
-                    current["_passive_summary_gap"] = True
+                if item.get("_summary_gap") and current["source_version"] == item["source_version"]:
+                    current["_summary_gap"] = item["_summary_gap"]
                 body = _body_projection(row)
                 coverage = body.get("coverage", {})
                 if body.get("type") == "file_change":

@@ -153,9 +153,30 @@ class UpgradeActivityTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.home / "runtime.sqlite3")) as db:
             db.execute("PRAGMA user_version=999")
             self.assertEqual(upgrade_activity(self.home, "codex", {})["reason"], "unsupported_schema")
+            self.assertEqual(activity.codex_upgrade_check(self.home, offline_rollout=True)["status"], "deferred")
             db.execute("BEGIN EXCLUSIVE")
             self.assertEqual(upgrade_activity(self.home, "codex", {})["reason"], "database_unavailable")
+            self.assertEqual(activity.codex_upgrade_check(self.home, offline_rollout=True)["status"], "deferred")
             self.assertTrue(db.in_transaction)
+
+    def test_cache_check_cannot_claim_an_empty_or_misdirected_history_is_quiet(self):
+        def check(*args):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = cli.main([*args, "codex-upgrade-check"])
+            return code, json.loads(output.getvalue())
+
+        for opts in (["--home", "."], ["--host", "dsh"], ["--host-instance", "other"]):
+            self.assertEqual(check(*opts)[0], 1)
+        self.assertEqual(check("--home", str(self.home))[0], 3)
+        self.assertFalse(self.home.exists())
+        self.event(self.runtime("dsh"), "Stop")
+        code, result = check("--home", str(self.home))
+        self.assertEqual((code, result["activity_check"]["reason"]), (3, "no_host_sessions"))
+        self.assertEqual(activity.codex_upgrade_check(self.home, offline_rollout=True)["status"], "offline")
+        self.event(self.runtime(), "Stop")
+        with patch.dict(os.environ, {"ALP_HOME": str(self.home)}):
+            self.assertEqual(check()[0], 0)
 
     @unittest.skipUnless(os.name == "nt", "Windows short path aliases")
     def test_short_workspace_name_finds_the_registered_project(self):

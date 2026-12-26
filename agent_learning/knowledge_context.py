@@ -1146,14 +1146,20 @@ class KnowledgeContextMixin:
                                 card = shortened
                         if progress_card is not None:
                             card = progress_card
+                        recheck_key = recheck_identity(work_item, card, group_gaps=delivery == "persistent")
+                        if recheck_key and recheck_key[0] == "identity_with_change":
+                            # The single changed path is verified. The scope
+                            # warning applies to the other files in each summary.
+                            card["title"] = "文件元数据已变，引用前核对各旧记录的其他文件范围"
+                            card.pop("recheck", None)
+                            card["files"] = [{k: v for k, v in card["files"][0].items() if k != "version_changed"}]
                         note = "[工作历史] " + encode(card)
                         prefix_cost = len(work_header) + 1 if not work_delivered else 0
                         cost = len(note) + 1 + prefix_cost
                         if progress_card is not None and cost > work_budget - work_used:
                             continue  # A pathless progress card cannot convey the observation.
-                        recheck_key = recheck_identity(work_item, card, group_gaps=delivery == "persistent")
                         join = join_recheck(recheck_key, work_item, card, work_delivered, lines, work_budget - work_used)
-                        passive_gap = (work_item.get("_passive_summary_gap") and recheck_key is not None
+                        passive_gap = (work_item.get("_summary_gap") == "passive" and recheck_key is not None
                                        and recheck_key[0] == "identity_missing")
                         if passive_gap and (notices.summary_gap_shown() or (summary_gap_included and not join)):
                             continue

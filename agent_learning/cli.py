@@ -140,6 +140,7 @@ def parser():
     codex_action.add_argument("--installation", required=True, help="已绑定当前项目的Codex插件导出目录")
     codex_action.add_argument("--config", help="与该项目Hooks及MCP一致的配置文件；省略沿用ALP_CONFIG")
     codex_action.add_argument("--remove", action="store_true", help="仅移除未被修改的受管Actions环境文件")
+    sub.add_parser("codex-upgrade-check", help="刷新共享插件缓存前只读检查 Codex 默认实例，忙或无法确认时返回 3")
     codex_connect = sub.add_parser("codex-connect", help="接线当前项目MCP和宿主级只读面板入口，保留其他配置")
     codex_connect.add_argument("--repair-python", action="store_true", help="显式替换已验证旧连接的Python路径；不接管其他程序或项目")
     codex_connect.add_argument("--installation", required=True, help="已绑定当前项目的Codex插件导出目录")
@@ -151,6 +152,8 @@ def parser():
                                help="旧工作树仍在运行时保留主项目原启动参数，与 --rolling-from 合用")
     codex_connect.add_argument("--finish-rollout", action="store_true",
                                help="旧连接退出后切换为单版本接线，保留原导出和固定副本")
+    codex_connect.add_argument("--offline-rollout", action="store_true",
+                               help="仅限确认离线且尚无 Codex 会话记录的并行接线，不能绕过活动或数据库异常")
     codex_connect.add_argument("--all-worktrees", action="store_true",
                                help="旧宿主兼容模式，显式写入各工作树独立配置。通常只需连接主项目")
     codex_connect.add_argument("--consolidate-worktrees", action="store_true",
@@ -548,18 +551,32 @@ def main(argv=None):
         except (ContractError, OSError) as exc:
             print(encode({"status": "error", "reason": str(exc)}), file=sys.stderr)
             return 1
-    if args.command in {"codex-action", "codex-panel", "codex-connect"}:
+    if args.command in {"codex-action", "codex-panel", "codex-connect", "codex-upgrade-check"}:
         try:
             if args.host != "codex":
                 raise ContractError("Codex visual controls require --host codex")
+            if args.host_instance != "default" and (args.command == "codex-upgrade-check"
+                                                     or (args.command == "codex-connect" and args.rolling_from)):
+                raise ContractError("Codex rollout and upgrade checks require the default host instance")
+            if args.command == "codex-upgrade-check":
+                from .install_update import safe_path
+                from .upgrade_activity import codex_upgrade_check
+                home = args.home if args.home is not None else os.environ.get("ALP_HOME")
+                if not home or not Path(home).is_absolute():
+                    raise ContractError("Codex upgrade check requires absolute --home or ALP_HOME")
+                result = codex_upgrade_check(safe_path(home))
+                print(encode(result))
+                return 3 if result["status"] == "deferred" else 0
             if args.command == "codex-connect":
                 from .codex_connect import connect
                 result = connect(args.installation, workspace=args.workspace, home=args.home, config=args.config,
                     codex_home=args.codex_home, check=args.check, repair_python=args.repair_python,
                     all_worktrees=args.all_worktrees, consolidate_worktrees=args.consolidate_worktrees,
                     rolling_from=args.rolling_from, keep_project_launcher=args.keep_project_launcher,
-                    finish_rollout=args.finish_rollout)
+                    finish_rollout=args.finish_rollout, offline_rollout=args.offline_rollout)
                 print(encode(result))
+                if result["status"] == "deferred":
+                    return 3
                 return 1 if result["status"] == "partial" else 0
             elif args.command == "codex-action":
                 from .codex_actions import install_action

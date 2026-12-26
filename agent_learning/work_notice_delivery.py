@@ -415,6 +415,21 @@ def recheck_identity(item, card, *, group_gaps=False):
             or not card.get("read_required") or card.get("related_memories") or card.get("summary")):
         return None
     coverage, observation = item.get("coverage"), item.get("file_observation")
+    if (group_gaps and item.get("_summary_gap") == "mixed" and isinstance(coverage, dict)
+            and isinstance(observation, dict) and observation.get("reason") == "file_identity_unavailable"
+            and identity_receipt(item.get("_uncertainty_token")) and card.get("file_version_changed")
+            and item.get("_changed_file_paths") == item.get("_metadata_changed_file_paths")
+            and len(item.get("_changed_file_paths") or ()) == 1 and len(card.get("files", ())) == 1):
+        # Only the fully displayed stat transition is common. Other legacy
+        # paths retain independent uncertainty tokens and never gain a baseline.
+        path, = item["_changed_file_paths"]
+        states = item.get("file_state") or {}
+        matches = [f for f in item.get("files", ()) if file_state_key(f, states) == path]
+        if (visible_file_keys(card) == {path} and len(matches) == 1 and matches[0].get("checkout_key")
+                and not matches[0].get("version_unverified") and states.get(path)
+                and matches[0].get("current_version", {}).get("status") == "stat_observed"):
+            return ("identity_with_change", matches[0]["checkout_key"], states[path], coverage,
+                    {k: v for k, v in card.items() if k not in {"memory_id", "revision"}})
     if (group_gaps and not card.get("files") and not item.get("_changed_file_paths")
             and not card.get("file_version_changed") and item.get("file_state_changed")
             and isinstance(observation, dict) and observation.get("reason") == "file_identity_unavailable"
@@ -542,6 +557,9 @@ class FileNoticeGate:
         self._index_scope_computed, self._index_scope_value = False, None
         self._generation = None
         self._summary_gap_shown = None
+        # Only for the current recall pass. Never promote an unverified
+        # companion to an observed file or a durable presentation receipt.
+        self.passive_summary_gaps = {}
         self._pathless_update_keys = None
         self._resolved_pathless_updates = []
         self._resolved_uncertainties = []

@@ -77,7 +77,7 @@ class CodexRolloutWorktreeTests(unittest.TestCase):
         original = project.read_bytes()
         local = self.checkout / ".codex/config.toml"
         self.assertIsNone(self.probe(new))
-        connect(self.new, self.primary, rolling_from=self.old, keep_project_launcher=True, **paths)
+        connect(self.new, self.primary, rolling_from=self.old, keep_project_launcher=True, offline_rollout=True, **paths)
         self.assertEqual(project.read_bytes(), original)
         self.assertFalse(local.exists())
 

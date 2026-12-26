@@ -386,12 +386,12 @@ def _generated_connector(raw, desired, receipt):
 
 def connect(installation, workspace=None, *, home=None, config=None, codex_home=None, check=False,
             repair_python=False, all_worktrees=False, consolidate_worktrees=False,
-            rolling_from=None, keep_project_launcher=False, finish_rollout=False):
+            rolling_from=None, keep_project_launcher=False, finish_rollout=False, offline_rollout=False):
     """Wire one project. Separate connectors are an explicit compatibility option."""
     if any(type(flag) is not bool for flag in (check, repair_python, all_worktrees, consolidate_worktrees,
-                                                keep_project_launcher, finish_rollout)):
+                                                keep_project_launcher, finish_rollout, offline_rollout)):
         raise ContractError("Codex connection options must be boolean")
-    if (((keep_project_launcher or finish_rollout) and not rolling_from)
+    if (((keep_project_launcher or finish_rollout or offline_rollout) and not rolling_from)
             or (keep_project_launcher and finish_rollout)):
         raise ContractError("choose one rollout step with --rolling-from")
     if consolidate_worktrees and (all_worktrees or repair_python):
@@ -529,9 +529,21 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
         result["worktree_inheritance"] = inheritable
         result["changed_configs"] = []
         if anchor:
-            result.update(rollout="finish" if finish_rollout else "overlap", previous_installation=str(anchor),
-                          installation=str(installation), project_launcher="previous" if keep_project_launcher else "current",
-                          hook_trust_verified=False)
+            step = "finish" if finish_rollout else "overlap"
+            launcher = "previous" if keep_project_launcher else "current"
+            result.update(previous_installation=str(anchor), hook_trust_verified=False)
+            if changed:
+                # Even --keep-project-launcher can change the shared discovery command.
+                # Recheck on apply under the installation/config locks, before backups.
+                from .upgrade_activity import codex_upgrade_check
+                guard = codex_upgrade_check(home, offline_rollout=offline_rollout)
+                if guard["status"] == "deferred":
+                    return {**result, **guard, "restart_required": False, "pending_rollout": step,
+                            "pending_installation": str(installation), "planned_project_launcher": launcher}
+                result["activity_check"] = guard["activity_check"]
+                if guard["status"] == "offline":
+                    result["offline_rollout"] = True
+            result.update(rollout=step, installation=str(installation), project_launcher=launcher)
         if consolidate_worktrees:
             result["redundant_configs"] = [str(path) for path in changed if after[path] is None]
             result["preserved_configs"] = retained
@@ -564,6 +576,8 @@ def connect(installation, workspace=None, *, home=None, config=None, codex_home=
                     result["connect_argv"].append("--keep-project-launcher")
                 if finish_rollout:
                     result["connect_argv"].append("--finish-rollout")
+                if offline_rollout:
+                    result["connect_argv"].append("--offline-rollout")
         if check or not changed:
             return result
         backup = safe_path(codex_home / "agent-learning-backups" / uuid.uuid4().hex)

@@ -305,9 +305,12 @@ def _context(db, project, since, until, examples):
             if kind == "file_update":
                 warning = card.get("file_warning")
                 state = card.get("file_state_digest")
-                if warning in ("identity_missing", "outside_workspace", "unverified"):
+                verified = isinstance(state, str) and re.fullmatch(r"[0-9a-f]{64}", state)
+                if warning == "identity_missing" and verified:
+                    file_evidence["identity_missing_with_metadata"] += 1
+                elif warning in ("identity_missing", "outside_workspace", "unverified"):
                     file_evidence[warning] += 1
-                elif warning is None and isinstance(state, str) and re.fullmatch(r"[0-9a-f]{64}", state):
+                elif warning is None and verified:
                     file_evidence["verified_metadata"] += 1
                 else:
                     file_evidence["unknown"] += 1

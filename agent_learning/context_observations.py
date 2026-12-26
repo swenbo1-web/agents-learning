@@ -27,8 +27,7 @@ def _file_state_digest(card, item):
     from .work_notice_delivery import file_state_key, visible_exposures, visible_file_keys
 
     paths = visible_file_keys(card)
-    if (not item or not item.get("file_state_changed") or not paths or paths != item.get("_visible_file_paths")
-            or card.get("source_files_unverified")):
+    if not item or not item.get("file_state_changed") or not paths or paths != item.get("_visible_file_paths"):
         return None
     # Reuse the renderer's final selection after member and path trimming. A
     # fresh stat here could describe a later edit than the one that was shown.
@@ -39,6 +38,14 @@ def _file_state_digest(card, item):
         return None
     facts = {}
     for member in members:
+        if card.get("source_files_unverified"):
+            # A missing identity elsewhere in the summary does not invalidate
+            # metadata for a fully shown, independently checked transition.
+            if (member.get("file_observation", {}).get("reason") != "file_identity_unavailable"
+                    or not card.get("file_version_changed") or member.get("source_changed")
+                    or paths != set(member.get("_metadata_changed_file_paths", ()))
+                    or paths != set(member.get("_changed_file_paths", ()))):
+                return None
         states = member.get("file_state")
         if not states or set(states) != paths or member.get("file_projection_incomplete"):
             return None
