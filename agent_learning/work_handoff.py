@@ -28,10 +28,10 @@ _NO_OPEN_ITEM = re.compile(
     r"(?:没有|[暂已并]?无)(?:任何)?(?:待办|未完成|未解决|阻塞|待验证|下一步)|"
     r"\b(?:no|nothing)\s+(?:pending|remaining|unresolved|unfinished|next steps?|follow[ -]up)\b", re.I)
 _CONDITIONAL = re.compile(
-    r"仅在|仅当|只有|除非|未经|前提|条件|"
+    r"如果|仅在|仅当|仅适用|只有|除非|未经|前提|条件|"
     r"\b(?:if|unless|until|before|after|without|provided|except|only)\b", re.I)
-_CORRECTION = re.compile(r"更正|纠正|撤回|\b(?:correction|retracted|withdrawn)\b", re.I)
-_RISK = re.compile(r"反例|失效|撤销|冲突|风险|失败|不适用|作废|有误|未通过|无效|不成立|已废弃|"
+_CORRECTION = re.compile(r"更正|纠正|撤回|已放弃|已废弃|作废|\b(?:correction|retracted|withdrawn|discarded)\b", re.I)
+_RISK = re.compile(r"反例|失效|撤销|冲突|风险|失败|不适用|有误|未通过|无效|不成立|"
                    r"\b(?:counter[- ]?examples?|invalid(?:ated)?|revoked|conflicts?|risks?|failed|failures?|"
                    r"incorrect|superseded|obsolete|not approved|did not pass)\b", re.I)
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+\S")
@@ -87,6 +87,19 @@ def _groups(text):
             groups.append((priority, spans))
             current = None
 
+    def qualifier():
+        start, end, context, bullet, _ = current
+        paragraph = text[start:end]
+        if not (_CONDITIONAL.search(paragraph) or _CORRECTION.search(paragraph)):
+            return None
+        # Consecutive qualifications form a chain. Keep the contiguous
+        # span rather than just the last condition before an action.
+        if context and context[-1] != label and not bullet:
+            prior_start, prior_end = context[-1]
+            if not text[prior_end:start].strip():
+                start = prior_start
+        return start, end
+
     for number, match in enumerate(re.finditer(r"[^\n]+(?:\n|$)|\n", scan)):
         if number >= _MAX_SCAN_LINES:
             exhausted = False
@@ -137,8 +150,8 @@ def _groups(text):
             fence = (marker[1][0], len(marker[1]))
             continue
         if not stripped:
-            if current is not None and _CONDITIONAL.search(text[current[0]:current[1]]):
-                prelude = (current[0], current[1])
+            if current is not None:
+                prelude = qualifier() or prelude
             flush()
             continue
         # Quoted/log/code headers must not become context for following prose.
@@ -175,20 +188,23 @@ def _groups(text):
         bullet = bool(bullet_marker)
         nested = bool(bullet and current is not None and current[3] and indent > current[4])
         if bullet and current is not None and not nested:
-            if not current[3] and _CONDITIONAL.search(text[current[0]:current[1]]):
+            condition = None if current[3] else qualifier()
+            if condition:
                 # A condition immediately introducing a list applies to its items.
-                prelude = (current[0], current[1])
+                prelude = condition
                 current = None
             else:
                 flush()
         if current is None:
-            if not bullet:
-                prelude = None
             context = [span for _, span in headings]
             if label is not None:
                 context.append(label)
             if prelude is not None:
                 context.append(prelude)
+                # A plain paragraph can be the action too. Keep its qualifier
+                # indivisible even if a blank line separates them in Markdown.
+                if not bullet:
+                    prelude = None
             current = (start, end, context, bullet, indent)
         else:
             current = (current[0], end, current[2], current[3], current[4])

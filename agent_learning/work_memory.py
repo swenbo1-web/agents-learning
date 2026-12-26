@@ -496,12 +496,17 @@ class _WorkReader(NamedTuple):
     checkout: str | None
     compact: bool
     recovery_stage: int | None = None
+    protect_preview: bool = False
+
+    def prior_task(self, row, body):
+        conversation, agent, task, _, assignment = self.binding
+        return bool(self.checkout and task and not agent and not assignment and self.recovery_stage
+                    and row["workspace_key"] == self.checkout and row["conversation"] == conversation
+                    and not row["agent"] and not body.get("assignment_id")
+                    and row["task_id"] and row["task_id"] != task)
 
     def snapshot_stage(self, row, body):
-        conversation, agent, task, _, assignment = self.binding
-        if (not self.checkout or not task or agent or assignment or not self.recovery_stage
-                or row["workspace_key"] != self.checkout or row["conversation"] != conversation
-                or row["agent"] or body.get("assignment_id") or not row["task_id"] or row["task_id"] == task):
+        if not self.prior_task(row, body):
             return None
         from .compact_progress import earlier_snapshot
         return earlier_snapshot(body, self.recovery_stage)
@@ -712,7 +717,7 @@ def _work_conclusion_preview(text, query, max_chars):
     return None
 
 
-def _work_preview(text, query, max_chars=80):
+def _work_preview(text, query, max_chars=80, *, _plan=None):
     """Select a bounded original-text excerpt; never synthesize a conclusion."""
     from .knowledge_index import normalized_query_plan
     if len(text) <= max_chars:
@@ -720,7 +725,7 @@ def _work_preview(text, query, max_chars=80):
     projected = _work_conclusion_preview(text, query, max_chars)
     if projected is not None:
         return projected
-    plan = normalized_query_plan(query)
+    plan = _plan or normalized_query_plan(query)
     terms = [word for word in plan["terms"] if len(word) > 1]
     lowered = text.casefold()
     positions = [(lowered.find(word.casefold()), len(word)) for word in terms if word.casefold() in lowered]
@@ -1703,11 +1708,19 @@ class WorkMemoryMixin:
         if (query.strip() or automatic or file_path is not None) and not handoff:
             selected = plan["terms"][:64]
             from .knowledge_index import match_terms
+            # Identical public text can occur in many conversations. Reuse
+            # only lexical counts within this bounded query, never eligibility,
+            # task identity, source validation or delivery receipts.
+            lexical = {}
+
             def score(row):
                 body = json.loads(row["body"])
-                values = set(match_terms(body["title"] + " " + body["summary"]))
-                matches = sum(term in values for term in selected)
-                exact = all(anchor in values for anchor in plan["exact_anchors"])
+                key = (body["title"], body["summary"])
+                if key not in lexical:
+                    values = set(match_terms(body["title"] + " " + body["summary"]))
+                    lexical[key] = (sum(term in values for term in selected),
+                                    all(anchor in values for anchor in plan["exact_anchors"]))
+                matches, exact = lexical[key]
                 # A file acknowledgement is still an audit record, but a
                 # matching public explanation is a more useful answer. Exact
                 # technical identities and explicit receipt requests retain
@@ -1743,7 +1756,16 @@ class WorkMemoryMixin:
             weights = {word: 2 if re.fullmatch(r"[\u3400-\u9fff]+", word) and len(word) > 1 else 1
                        for word in plan["terms"]}
             denominator = sum(weights.values())
+        reports, alternative, verified_delivery = {}, None, None
+        if (query_gate and _reader and (_reader.recovery_stage or _reader.protect_preview)
+                and history_topic is None and not handoff):
+            from .compact_progress import stage_reports
+            reports = stage_reports(rows, _reader, query)
         for row in rows:
+            # Once full, consider at most one additional hit from this pool.
+            # It must pass the same lexical, scope and source gates.
+            if len(selected_rows) >= limit and row["event_id"] != alternative:
+                continue
             body = _body_projection(row)
             if automatic and _metadata_only_write(body):
                 continue
@@ -1784,7 +1806,10 @@ class WorkMemoryMixin:
             if automatic and _reader is not None and row["history_only"]:
                 history.append(row)
                 continue
-            if query_gate and _reader and _reader.recovery_stage and history_topic is None and not handoff:
+            report = reports.get(row["id"])
+            if report and report.guarded:
+                row = dict(row, guarded_stage=report.stage)
+            elif query_gate and _reader and _reader.recovery_stage and history_topic is None and not handoff:
                 stage = _reader.snapshot_stage(row, body)
                 if stage and body.get("coverage", {}).get("truncated"):
                     # Only a matching, complete local segment from this same
@@ -1814,9 +1839,22 @@ class WorkMemoryMixin:
                     continue
                 deliveries[parent] = candidate
             counts[parent] = counts.get(parent, 0) + 1
+            if report:
+                preferred = report.alternative(body, query, plan, _reader.recovery_stage)
+                if preferred and verified_delivery is None:
+                    # A later retraction need not repeat any search terms. Verify
+                    # the last public Stop once, independently of the FTS pool.
+                    latest = self._previous_stage_row(project, _reader, transition=None)
+                    verified_delivery = latest["event_id"] if latest else False
+                if preferred and preferred == verified_delivery:
+                    row = dict(row, history_stage=report.stage, replaced_by=preferred)
+                    alternative = preferred
             selected_rows.append(row)
-            if len(selected_rows) == limit:
+            if len(selected_rows) >= limit and (not alternative or alternative in deliveries):
                 break
+        if alternative and alternative in deliveries:
+            from .compact_progress import prefer_delivery
+            selected_rows = prefer_delivery(selected_rows, deliveries[alternative])[:limit]
         # Keep one fallback per uncovered source, behind direct matches. The
         # same source cannot take a second slot just by inheriting its title.
         for parent, row in title_only:
@@ -2249,7 +2287,8 @@ class WorkMemoryMixin:
             " WHERE m.agent IS NULL AND m.event_id IS NOT NULL "
             " AND json_extract(m.body,'$.type') IN ('public_summary','user_correction') "
             " ORDER BY m.created DESC,r.n DESC LIMIT 1) "
-            "SELECT m.*,0 AS history_only FROM last_report m JOIN events e ON e.project=m.project AND e.id=m.event_id "
+            "SELECT m.*,0 AS history_only,e.created=m.created AND e.capture_digest=m.source_hash AS same_capture "
+            "FROM last_report m JOIN events e ON e.project=m.project AND e.id=m.event_id "
             "WHERE m.created<(SELECT updated FROM task_snapshots WHERE project=? AND conversation=? AND id=? AND revision=?) "
             "AND m.workspace_key=? AND m.task_id<>? AND e.type='Stop' AND e.task_status='delivered' "
             "AND e.conversation=m.conversation AND e.agent IS NULL AND e.assignment_id IS NULL "
@@ -2259,6 +2298,10 @@ class WorkMemoryMixin:
              task, revision, reader.checkout, task)).fetchone()
         if row is None:
             return None
+        if transition is None:
+            # Identity check for a direct match only. Its own validated
+            # opening segment can account for local preview clipping.
+            return row if row["same_capture"] else None
         body = _body_projection(row)
         if (not isinstance(body, dict) or body.get("assignment_id")
                 or not isinstance(body.get("coverage"), dict)
@@ -2322,7 +2365,11 @@ class WorkMemoryMixin:
             # older conclusion. Progress writes do not change that identity.
             task = task_state if isinstance(task_state, dict) else {}
             binding = (conversation, agent_id, task.get("id"), task.get("revision"), task.get("assignment_id"))
-            reader = _WorkReader(binding, observer, compact and not links, _recovery_stage)
+            # The initial goal can expose the same clipped claim. Keep its
+            # qualifiers, but reserve reordering for actual recovery inputs.
+            reader = _WorkReader(binding, observer, compact and not links,
+                                 _recovery_stage if compact or delivery == "ephemeral" else None,
+                                 protect_preview=bool(_recovery_stage))
             row_gate = None
             if _notice_gate is not None and _notice_gate.delivery == "persistent":
                 focus_paths = {_file_focus_key(link) for link in links}
@@ -2413,6 +2460,7 @@ class WorkMemoryMixin:
                 handoff_scopes=handoff_scopes)
             seen = {item["memory_id"] for item in result}
             public_messages = set()
+            stage_delivery = None
             for row in rows:
                 body = _body_projection(row)
                 parent = body.get("public_message_id")
@@ -2453,6 +2501,10 @@ class WorkMemoryMixin:
                     item["reference_role"] = "task_handoff"
                 elif row["history_only"] and not _work_source_recheck(item):
                     _history_pointer(item, row["history_stage"] if "history_stage" in row.keys() else None)
+                elif "replaced_by" in row.keys() and row["replaced_by"] == stage_delivery:
+                    _history_pointer(item, row["history_stage"])
+                elif "guarded_stage" in row.keys():
+                    item["_guarded_stage"] = row["guarded_stage"]
                 if any(link.get("task_affinity") == "context_only" for link in links):
                     item["task_affinity"] = "context_only"
                 if item["memory_id"] in seen:
@@ -2491,6 +2543,9 @@ class WorkMemoryMixin:
                         item["_previous_background_at"] = previous["created"]
                 result.append(item)
                 seen.add(item["memory_id"])
+                if "stage_delivery" in row.keys():
+                    stage_delivery = row["stage_delivery"]
+                    item["_stage_delivery"] = (reader, stage_delivery)
                 if parent:
                     public_messages.add(parent)
                 if len(result) >= limit:
@@ -2803,6 +2858,16 @@ class WorkMemoryMixin:
                         and not _work_version_applicable(body, applicability_query or item.get("_preview_query"),
                                                          workspace, handoff=current.get("reference_role") == "task_handoff")):
                     continue
+                if item.get("_stage_delivery") and not pending_source_risk(current):
+                    # A correction without shared keywords may have arrived
+                    # after recall. Recheck the delivery at the output boundary.
+                    reader, expected = item["_stage_delivery"]
+                    latest = self._previous_stage_row(project, reader, transition=None)
+                    if (not latest or latest["event_id"] != expected or not workspace
+                            or checkout_key(workspace) != reader.checkout
+                            or (row["id"] != latest["id"] and not _same_delivery_preview(
+                                (latest, _body_projection(latest)), (row, body), item["_preview_query"]))):
+                        continue
                 if item.get("_previous_stage"):
                     reader, transition = item["_previous_stage"]
                     prior = self._previous_stage_row(project, reader, transition)
@@ -2813,6 +2878,19 @@ class WorkMemoryMixin:
                     current["summary"] = ""
                 elif item.get("reference_status") == "historical":
                     _history_pointer(current, item.get("_history_stage"))
+                elif item.get("_guarded_stage"):
+                    # Don't quote the progress claim without its qualification.
+                    # Use the complete projection or a neutral lookup title; the
+                    # renderer can still reject the whole quote on budget.
+                    current.update(title=f"第{item['_guarded_stage']}阶段记录（需核对完整原文）", summary="",
+                                   _guarded_stage=item["_guarded_stage"])
+                    if (coverage.get("full_original_available") and not coverage.get("truncated")
+                            and coverage.get("segments", 1) == 1):
+                        if len(body["summary"]) <= 80:
+                            current["summary"] = body["summary"]
+                        elif (_work_conclusion_upgrade_eligible(current, item.get("_preview_query"), conclusion_max_chars)
+                              and len(body["summary"]) <= conclusion_max_chars):
+                            current["_conclusion_preview"] = body["summary"]
                 elif _work_conclusion_upgrade_eligible(current, item.get("_preview_query"), conclusion_max_chars):
                     expanded = _work_conclusion_preview(body.get("summary", ""), item["_preview_query"],
                                                         conclusion_max_chars)

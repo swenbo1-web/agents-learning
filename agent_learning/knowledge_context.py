@@ -528,7 +528,7 @@ class KnowledgeContextMixin:
             work_query = ("" if file_only or (self.host == "antigravity" and delivery == "ephemeral"
                                               and not query.strip() and not fault_work) else work_focus)
             stage = None
-            if (active_goal and (compact or delivery == "ephemeral") and _query_available
+            if (active_goal and (compact or delivery == "ephemeral" or query == goal) and _query_available
                     and not queued_fault and not fault_work and not tool_only and not filters
                     and (raw or {}).get("source") != "clear" and work_plan["automatic_safe"]
                     and work_query == goal == task["goal"].strip()):
@@ -1036,6 +1036,8 @@ class KnowledgeContextMixin:
                                     if not conclusion_used and not handoff and not changed_work and not file_recheck else None)
                         if expanded:
                             card["summary"] = expanded
+                        elif work_item.get("_guarded_stage") and not card["summary"]:
+                            card.pop("summary")
                         if handoff:
                             card["reference_role"] = "task_handoff"
                         if work_item.get("_file_receipt_preview"):

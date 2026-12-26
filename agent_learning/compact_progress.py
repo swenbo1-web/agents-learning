@@ -6,12 +6,18 @@ import math
 import re
 import sqlite3
 import time
+from functools import cached_property
 
 from .work_files import checkout_key
 
 
 _STATUS = re.compile(r"进度|进展|完成度|\b(?:progress|status)\b", re.I)
 _AS_OF = re.compile(r"截至|截止到|\bas of\b", re.I)
+# A measurement perspective can look like a conditional instruction. Ignore
+# only this cue for ranking; directives, limitations and risks still apply.
+_MEASURE = re.compile(
+    r"如果按(?:照)?(?=(?:覆盖率|完成度|进度|百分比|比例)(?:计算|统计|衡量|估算|来算)?[，, ]?"
+    r"(?:完成度|进度|比例)?(?:大?约)?(?:为|是|有|达到)?(?:\d{1,3}[%％]|[一二三四五六七八九十]成)(?:[。！？\n]|$))")
 
 
 def recovery_stage(goal):
@@ -21,24 +27,216 @@ def recovery_stage(goal):
     return stage[0] if stage and not _STATUS.search(goal) else None
 
 
-def earlier_snapshot(body, current):
-    """Identify an explicitly dated progress heading, never infer age from rank."""
-    from .automatic_relevance import reusable_guidance, single_stage
-    from .work_handoff import carries_handoff_details
+def _progress_stage(body):
+    """Date the lead only. A mixed report is not a disposable snapshot."""
+    from .automatic_relevance import single_stage
     if (body.get("type") != "public_summary" or body.get("validation_level") != "reported"
             or body.get("completion", "complete") != "complete"):
         return None
-    title, text = body["title"], body["summary"]
-    lead = text[:180]
+    lead = body["summary"][:180]
     anchor = _AS_OF.search(lead)
-    if not anchor or not _STATUS.search(lead.partition("\n")[0]) or not single_stage(lead[anchor.end():]):
+    if not anchor or not _STATUS.search(lead.partition("\n")[0]):
         return None
-    if carries_handoff_details(text) or reusable_guidance(title, text):
-        return None
-    stage = single_stage(text)
-    if stage and stage[0] < current - 1:
-        return stage[0]
+    introduction = lead[anchor.end():].strip()
+    stage = single_stage(introduction)
+    if not stage:
+        clause = re.split(r"[，,。；;！？\n]|[.!?](?=\s|$)", introduction, maxsplit=1)[0]
+        stage = single_stage(clause)
+    return stage[0] if stage else None
+
+
+def earlier_snapshot(body, current):
+    """Only a wholly unambiguous, unprotected report can become a fallback."""
+    from .automatic_relevance import reusable_guidance, single_stage
+    from .work_handoff import carries_handoff_details
+    number = _progress_stage(body)
+    if number and number < current - 1:
+        text = body["summary"]
+        if single_stage(text) and not carries_handoff_details(text) and not reusable_guidance(body["title"], text):
+            return number
     return None
+
+
+def _protected_report(body):
+    from .automatic_relevance import reusable_guidance
+    from .work_handoff import carries_handoff_details
+    text = _MEASURE.sub("", body["summary"])
+    return carries_handoff_details(text) or reusable_guidance(body["title"], text)
+
+
+def _delivery_heading(body):
+    """Recognize a qualified report even when it cannot outrank another hit."""
+    from .automatic_relevance import _PHASE, _STAGE_RESULT, single_stage
+    from .work_handoff import needs_recovery
+    heading = body["summary"].strip().partition("\n")[0][:180]
+    stage = single_stage(heading)
+    if not stage or not _STAGE_RESULT.search(heading):
+        return None, None
+    if _STATUS.search(heading) or needs_recovery(heading) or not _STAGE_RESULT.match(stage[1]):
+        return stage[0], None
+    return stage[0], heading[:_PHASE.search(heading).start()].strip("#* _-:：").casefold()
+
+
+def _same_stage_subject(goal, report, subject, current):
+    """A literal shared subject is required in addition to the normal match gates."""
+    from .automatic_relevance import _PHASE, _phase_number
+    marker = _PHASE.search(goal)
+    if not marker or len(subject) < 4:
+        return False
+    prefix = goal[:marker.start()].rstrip().casefold()
+    if (not prefix.endswith(subject) or subject[0].isascii() and len(prefix) > len(subject)
+            and re.match(r"[a-z0-9_]", prefix[-len(subject) - 1])):
+        return False
+    # Never infer that a heading dates a report discussing current work.
+    text = report["summary"]
+    if any(_phase_number(m) >= current - 1 for m in _PHASE.finditer(text)):
+        return False
+    # A report can put a module name in the heading and its subject immediately
+    # after 'as of'. An arbitrary collection of terms in the body is insufficient.
+    lead = text[:_PHASE.search(text).start()].casefold()
+    return all((re.search(r"(?<![a-z0-9_])" + re.escape(part) + r"(?![a-z0-9_])", lead)
+                if part.isascii() else part in lead) for part in subject.split())
+
+
+class _Report:
+    """Visible projections of one report. Never join different source bindings."""
+
+    def __init__(self, local):
+        self.parts = []
+        self.local = local
+        self.previous = None
+
+    @cached_property
+    def primary(self):
+        from .work_memory import _body_projection
+        row = next((r for r, main in self.parts if main), self.parts[0][0])
+        return row, _body_projection(row)
+
+    @cached_property
+    def stage(self):
+        body = self.primary[1]
+        return _progress_stage(body) or _delivery_heading(body)[0]
+
+    @cached_property
+    def guarded(self):
+        # A segment can outrank its parent. Check every visible sibling for
+        # qualifications, but only for reports that can occupy an actual slot.
+        from .work_memory import _body_projection
+        row, body = self.primary
+        return bool(self.stage and (_protected_report(body) or any(
+            _protected_report(_body_projection(hit)) for hit, _ in self.parts if hit is not row)))
+
+    def intact_heading(self, query):
+        from .work_memory import _body_projection, _same_delivery_preview
+        row, body = self.primary
+        if row["event_id"] != body.get("public_message_id"):
+            return False
+        if body.get("coverage", {}).get("full_original_available"):
+            return True
+        # A matching local opening segment can explain clipping. Missing
+        # host text cannot. Neither kind of segment is a task handoff.
+        for hit, main in self.parts:
+            if not main:
+                part = _body_projection(hit)
+                coverage = part.get("coverage", {})
+                if (coverage.get("segment") == 0 and coverage.get("full_original_available")
+                        and _same_delivery_preview(self.primary, (hit, part), query)):
+                    return True
+        return False
+
+    def alternative(self, body, query, plan, current):
+        """Only weak status previews compete with the adjacent delivery."""
+        from .work_memory import _work_preview
+        if not self.previous or self.guarded or body.get("coverage", {}).get("segment"):
+            return None
+        row, original = self.primary
+        stage = _progress_stage(original)
+        prior, subject = self.previous
+        if (not stage or stage >= current - 1 or row["created"] >= prior["created"]
+                or row["task_id"] == prior["task_id"] or not _same_stage_subject(query, original, subject, current)
+                or not self.intact_heading(query)):
+            return None
+        preview = _work_preview(body["summary"], query, _plan=plan)
+        if preview and body["summary"].startswith(preview):
+            return prior["event_id"]
+        return None
+
+
+def stage_reports(rows, reader, goal):
+    """Index the bounded pool and prioritize corrections to identical leads."""
+    from .work_handoff import _CORRECTION
+    from .work_memory import _public_boundary
+    groups, reports, openings = {}, {}, {}
+    latest = latest_at = None
+    for i, row in enumerate(rows):
+        if row["history_only"] or row["agent"] or not row["event_id"]:
+            continue
+        body = json.loads(row["body"])
+        parent = body.get("public_message_id")
+        if (not parent or body.get("assignment_id")
+                or body.get("type") not in {"public_summary", "user_correction"}):
+            continue
+        key = (parent, _public_boundary(row, body), body.get("task_write_version"))
+        group = groups.get(key)
+        if group is None:
+            group = groups[key] = _Report(reader.prior_task(row, body))
+        main = parent == row["event_id"]
+        group.parts.append((row, main))
+        if main and row["conversation"] == reader.binding[0] and row["workspace_key"] == reader.checkout:
+            if latest_at is None or row["created"] > latest_at:
+                latest, latest_at = group, row["created"]
+            elif row["created"] == latest_at and group is not latest:
+                latest = None  # No reliable ordering between the two reports.
+        if (body.get("type") == "public_summary" and body.get("completion") == "complete"
+                and body.get("validation_level") == "reported"):
+            reports[row["id"]] = group
+            if main and group.local:
+                lead = body["summary"][:80]
+                if _STATUS.search(lead) and _AS_OF.search(lead):
+                    openings.setdefault((body["title"], lead), []).append((i, body))
+
+    # Interchange only the positions occupied by the same dated opening.
+    # The normal relevance and source checks still apply to every row.
+    for copies in openings.values():
+        if len(copies) < 2:
+            continue
+        first, original = copies[0]
+        stage = _progress_stage(original)
+        if not stage or stage >= reader.recovery_stage - 1 or reports[rows[first]["id"]].guarded:
+            continue
+        for index, body in copies:
+            if _CORRECTION.search(body["summary"]) and _progress_stage(body) == stage:
+                rows[first], rows[index] = rows[index], rows[first]
+                break
+
+    if latest:
+        row, body = latest.primary
+        if row["id"] in reports and latest.local:
+            completed, subject = _delivery_heading(body)
+            if completed == reader.recovery_stage - 1 and subject and latest.intact_heading(goal):
+                for group in groups.values():
+                    if group is not latest and group.local:
+                        group.previous = (row, subject)
+    return reports
+
+
+def prefer_delivery(rows, delivery):
+    """Use the first competing slot, then keep at most one pointer per stage."""
+    current, body = delivery
+    if body.get("coverage", {}).get("segment"):
+        return rows  # A continuation can match by title alone.
+    selected, pointers = [], {}
+    placed = False
+    for row in rows:
+        if "replaced_by" in row.keys():
+            pointers.setdefault(row["history_stage"], row)
+        elif row["id"] != current["id"]:
+            selected.append(row)
+            continue
+        if not placed:
+            selected.append(dict(current, stage_delivery=body["public_message_id"]))
+            placed = True
+    return selected + list(pointers.values())
 
 
 def prior_references(runtime, project, conversation, task, workspace, previous, environment):

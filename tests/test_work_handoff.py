@@ -68,6 +68,32 @@ class HandoffPreviewTests(unittest.TestCase):
         short = select_handoff_preview(text, 45)
         self.assertNotIn("run the 3 offline checks", short)
 
+    def test_conditions_also_travel_with_separate_action_paragraphs(self):
+        for condition in ("仅在验证通过后，才可以执行下列步骤。", "下述操作仅适用于测试环境。", "如果全部测试都通过。",
+                          "以下是现已放弃的备选方案。", "Only after offline checks pass."):
+            with self.subTest(condition=condition):
+                action = "下一步需要发布产物。"
+                text = "第一批已完成。\n\n" + condition + "\n\n" + action
+                preview = select_handoff_preview(text)
+                self.assertIn(condition + "\n\n" + action, preview)
+                self.assertNotIn(action, select_handoff_preview(text, len(action) + 4))
+
+    def test_consecutive_qualifiers_and_loose_nested_list_do_not_break_at_small_budgets(self):
+        for prefix, action in (("仅在测试分支。\n\n仅当用户确认后。", "下一步发布。"),
+                               ("以下操作已废弃。", "- 下一步发布。"),
+                               ("- Only if the operator approves the release.", "  - Next step: deploy.")):
+            source = prefix + "\n\n" + action
+            for budget in range(1, len(source) + 2):
+                preview = select_handoff_preview(source, budget)
+                if action.strip() in preview:
+                    self.assertIn(prefix, preview)
+            self.assertEqual(select_handoff_preview(source), source)
+
+    def test_qualifiers_also_stay_attached_to_a_list_without_a_blank_line(self):
+        source = "如果全部测试都通过。\n\n仅在演示环境。\n- 下一步发布产物。"
+        self.assertEqual(select_handoff_preview(source), source)
+        self.assertNotIn("发布", select_handoff_preview(source, len(source) - 1))
+
     def test_nested_conditional_bullet_keeps_parent(self):
         text = "- Only if schema remains 25:\n  - Next step: run offline checks."
         self.assertEqual(select_handoff_preview(text), text)
