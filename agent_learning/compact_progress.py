@@ -3,10 +3,42 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import time
 
 from .work_files import checkout_key
+
+
+_STATUS = re.compile(r"进度|进展|完成度|\b(?:progress|status)\b", re.I)
+_AS_OF = re.compile(r"截至|截止到|\bas of\b", re.I)
+
+
+def recovery_stage(goal):
+    """A request for a status report can legitimately need older reports."""
+    from .automatic_relevance import single_stage
+    stage = single_stage(goal)
+    return stage[0] if stage and not _STATUS.search(goal) else None
+
+
+def earlier_snapshot(body, current):
+    """Identify an explicitly dated progress heading, never infer age from rank."""
+    from .automatic_relevance import reusable_guidance, single_stage
+    from .work_handoff import carries_handoff_details
+    if (body.get("type") != "public_summary" or body.get("validation_level") != "reported"
+            or body.get("completion", "complete") != "complete"):
+        return None
+    title, text = body["title"], body["summary"]
+    lead = text[:180]
+    anchor = _AS_OF.search(lead)
+    if not anchor or not _STATUS.search(lead.partition("\n")[0]) or not single_stage(lead[anchor.end():]):
+        return None
+    if carries_handoff_details(text) or reusable_guidance(title, text):
+        return None
+    stage = single_stage(text)
+    if stage and stage[0] < current - 1:
+        return stage[0]
+    return None
 
 
 def prior_references(runtime, project, conversation, task, workspace, previous, environment):

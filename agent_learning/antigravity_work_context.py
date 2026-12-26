@@ -52,8 +52,8 @@ class AntigravityWorkRefresh:
             lookup_scope = digest([scope, self.boundary, self.verified_boundary])
             key_prefix = _VERIFIED_KEY_PREFIX
         else:
-            title = " ".join((item.get("title") or card["title"]).split())
-            short = dict(card, title=title[:32].rstrip() + ("…" if len(title) > 32 else ""))
+            from .compact_titles import compact_title
+            short = dict(card, title=compact_title(item if item.get("title") else card, 33, refresh=True))
             short.pop("summary", None)
             if len(encode(short)) >= len(original):
                 return card

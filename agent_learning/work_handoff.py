@@ -31,8 +31,9 @@ _CONDITIONAL = re.compile(
     r"仅在|仅当|只有|除非|未经|前提|条件|"
     r"\b(?:if|unless|until|before|after|without|provided|except|only)\b", re.I)
 _CORRECTION = re.compile(r"更正|纠正|撤回|\b(?:correction|retracted|withdrawn)\b", re.I)
-_RISK = re.compile(r"反例|失效|撤销|冲突|风险|失败|不适用|"
-                   r"\b(?:counter[- ]?examples?|invalidated|revoked|conflicts?|risks?|failed|failures?)\b", re.I)
+_RISK = re.compile(r"反例|失效|撤销|冲突|风险|失败|不适用|作废|有误|未通过|无效|不成立|已废弃|"
+                   r"\b(?:counter[- ]?examples?|invalid(?:ated)?|revoked|conflicts?|risks?|failed|failures?|"
+                   r"incorrect|superseded|obsolete|not approved|did not pass)\b", re.I)
 _HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+\S")
 _LABEL = re.compile(
     r"(?:未完成(?:事项|工作)?|待办(?:事项)?|待验证(?:事项)?|关键限制|约束(?:条件)?|"

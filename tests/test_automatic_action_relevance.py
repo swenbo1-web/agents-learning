@@ -72,7 +72,7 @@ class AutomaticActionRelevanceTests(unittest.TestCase):
         return [item["knowledge_id"] for item in self.r.search(
             self.p, self.QUERY if query is None else query, _automatic=True)["items"]]
 
-    def history_displays(self, runtime, project, query):
+    def history_displays(self, runtime, project, query, *, new_task=False):
         # Codex and DSH restore the focus on compaction. AG receives a fresh
         # ephemeral input per invocation, even within one user step.
         if runtime.host == "dsh":
@@ -82,7 +82,7 @@ class AutomaticActionRelevanceTests(unittest.TestCase):
             native["dsh_trajectory"] = start["dsh_trajectory"]
         elif runtime.host == "antigravity":
             adapter = AntigravityAdapter(runtime, self.workspace)
-        runtime.task_update(project, runtime.host_conversation("reader"), query)
+        runtime.task_update(project, runtime.host_conversation("reader"), query, new_task=new_task)
         for turn in (1, 2, 3):
             event = "UserPromptSubmit" if turn == 1 else "SessionStart"
             fields = {"prompt": query} if turn == 1 else {"source": "compact"}

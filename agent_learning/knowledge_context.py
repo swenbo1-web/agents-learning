@@ -527,6 +527,13 @@ class KnowledgeContextMixin:
             work_plan = retrieval_plan if fault_work else effective_plan
             work_query = ("" if file_only or (self.host == "antigravity" and delivery == "ephemeral"
                                               and not query.strip() and not fault_work) else work_focus)
+            stage = None
+            if (active_goal and (compact or delivery == "ephemeral") and _query_available
+                    and not queued_fault and not fault_work and not tool_only and not filters
+                    and (raw or {}).get("source") != "clear" and work_plan["automatic_safe"]
+                    and work_query == goal == task["goal"].strip()):
+                from .compact_progress import recovery_stage
+                stage = recovery_stage(goal)
             try:
                 if (not focus_missing or (file_only and awaiting_goal)) and (
                         work_plan["automatic_safe"] or not work_query or (compact and not tool_only)):
@@ -539,7 +546,7 @@ class KnowledgeContextMixin:
                         allow_unfocused_history=_query_available or bool(effective.strip()),
                         handoff_only=bool(work_query and not work_plan["automatic_safe"]),
                         conclusion_max_chars=240, applicability_query=work_focus, _notice_gate=work_notices,
-                        _transition=transition if work_query else None)
+                        _transition=transition if work_query else None, _recovery_stage=stage)
                     if (compact and active_goal and not queued_fault and not tool_only and not file_only
                             and work_query.strip() and work_plan["automatic_safe"]):
                         from .compact_progress import prior_references, recent_write
@@ -1009,8 +1016,12 @@ class KnowledgeContextMixin:
                                 and (("work", work_item["memory_id"]) in withheld or current_solutions
                                      and conflicting_recipe(work_item, current_solutions, effective))):
                             continue
+                        from .compact_titles import compact_title
+                        stage_title = (work_item.get("type") == "public_summary" and (compact or delivery == "ephemeral")
+                                       and not (source_risk or changed_work or file_recheck))
+                        heading = compact_title(work_item, 50) if stage_title else clip(work_item.get("title", ""), 50)
                         card = {"memory_id": work_item["memory_id"], "revision": work_item["revision"],
-                                "title": clip(work_item.get("title", ""), 50),
+                                "title": heading,
                                 "summary": clip(work_item.get("summary", ""), 160 if handoff else 80),
                                 "state": work_item.get("state", "reported"),
                                 "validation_level": work_item.get("validation_level", "reported"),
@@ -1201,6 +1212,8 @@ class KnowledgeContextMixin:
                         if cost > work_budget - work_used:
                             # Prefer a whole conclusion to optional file decoration.
                             card.pop("files", None)
+                            index_title = (compact_title(work_item, 40) if stage_title and card["title"] == heading
+                                           else clip(card["title"], 40))
                             if not expanded:
                                 card.pop("summary", None)
                                 if request_label:
@@ -1210,7 +1223,7 @@ class KnowledgeContextMixin:
                                     card.update(title=title if len(title) <= 40 else title[:23] + "…" + title[-16:],
                                                 read_required=True)
                                 else:
-                                    card["title"] = clip(card["title"], 40)
+                                    card["title"] = index_title
                             note = "[工作历史] " + encode(card)
                             cost = len(note) + 1 + prefix_cost
                             if expanded and dedup.repeated(dedup.prepare("work", work_item, card)):
@@ -1219,7 +1232,7 @@ class KnowledgeContextMixin:
                             # A conclusion and its conditions stay indivisible.
                             # Keep an index if they cannot fit; never slice to 80.
                             card.pop("summary", None)
-                            card["title"] = clip(card["title"], 40)
+                            card["title"] = index_title
                             note = "[工作历史] " + encode(card)
                             cost = len(note) + 1 + prefix_cost
                         if self.host == "antigravity" and delivery == "ephemeral":

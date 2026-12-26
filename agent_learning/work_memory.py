@@ -495,6 +495,16 @@ class _WorkReader(NamedTuple):
     binding: tuple
     checkout: str | None
     compact: bool
+    recovery_stage: int | None = None
+
+    def snapshot_stage(self, row, body):
+        conversation, agent, task, _, assignment = self.binding
+        if (not self.checkout or not task or agent or assignment or not self.recovery_stage
+                or row["workspace_key"] != self.checkout or row["conversation"] != conversation
+                or row["agent"] or body.get("assignment_id") or not row["task_id"] or row["task_id"] == task):
+            return None
+        from .compact_progress import earlier_snapshot
+        return earlier_snapshot(body, self.recovery_stage)
 
     def owns(self, row, body):
         _, agent, task, revision, assignment = self.binding
@@ -518,9 +528,12 @@ _BACKGROUND_SQL = """CASE
     END AS history_only"""
 
 
-def _history_pointer(item):
+def _history_pointer(item, stage=None):
     # Public titles can contain the first line of the old answer verbatim.
-    item.update(reference_status="historical", title="早期工作记录，需核对现状", summary="")
+    if stage:
+        item["_history_stage"] = stage
+    title = f"第{stage}阶段进度（历史记录，需核对现状）" if stage else "早期工作记录，需核对现状"
+    item.update(reference_status="historical", title=title, summary="")
 
 
 def _request_history_topic(query):
@@ -755,6 +768,18 @@ def _same_delivery_preview(first, second, query):
     edge = slice(0, 240) if index == 0 else slice(-240, None)
     return (len(left) >= 240 and left[edge] == right[edge]
             and all(_work_preview(left, query, size) == _work_preview(right, query, size) for size in (80, 240)))
+
+
+def _complete_heads(rows):
+    """Local clipping has a separate opening segment. Missing host text does not."""
+    heads = {}
+    for row in rows:
+        part = _body_projection(row)
+        coverage = part.get("coverage", {})
+        if (part.get("type") == "public_summary" and coverage.get("segment") == 0
+                and not coverage.get("truncated") and coverage.get("full_original_available")):
+            heads[part.get("public_message_id")] = (row, part)
+    return heads
 
 
 def _task_key(task_state):
@@ -1700,6 +1725,7 @@ class WorkMemoryMixin:
             rows = sorted(rows, key=score, reverse=True)
         selected_rows, counts, requests, history = [], {}, [], []
         deliveries, title_only = {}, []
+        heads = None
         query_gate = automatic and query.strip() and file_path is None
         direct_terms = ({word for word in plan["terms"] if len(word) > 1}
                         if query_gate and _reader and not _reader.compact and history_topic is None and not handoff
@@ -1758,6 +1784,22 @@ class WorkMemoryMixin:
             if automatic and _reader is not None and row["history_only"]:
                 history.append(row)
                 continue
+            if query_gate and _reader and _reader.recovery_stage and history_topic is None and not handoff:
+                stage = _reader.snapshot_stage(row, body)
+                if stage and body.get("coverage", {}).get("truncated"):
+                    # Only a matching, complete local segment from this same
+                    # bounded result pool can explain a clipped status report.
+                    if heads is None:
+                        heads = _complete_heads(rows)
+                    head = heads.get(row["event_id"])
+                    if (not head or _reader.snapshot_stage(*head) != stage
+                            or not _same_delivery_preview((row, body), head, query)):
+                        stage = None
+                if stage:
+                    # Decide before applying the slot limit. A stale report
+                    # should not crowd out an eligible result or pending handoff.
+                    history.append(dict(row, history_only=1, history_stage=stage))
+                    continue
             parent = body.get("public_message_id", row["id"])
             if counts.get(parent, 0) >= 2:
                 continue
@@ -2230,7 +2272,7 @@ class WorkMemoryMixin:
                            agent_id=None, limit=3, task_state=None, delivery="persistent", compact=False,
                            context_epoch=None, file_only=False, exclude_event_id=None, handoff_only=False,
                            allow_unfocused_history=True, conclusion_max_chars=80, applicability_query="",
-                           _notice_gate=None, _transition=None):
+                           _notice_gate=None, _transition=None, _recovery_stage=None):
         if not _config(self)["enabled"] or not _config(self)["automatic_context"]:
             return []
         with _snapshot(self):
@@ -2280,7 +2322,7 @@ class WorkMemoryMixin:
             # older conclusion. Progress writes do not change that identity.
             task = task_state if isinstance(task_state, dict) else {}
             binding = (conversation, agent_id, task.get("id"), task.get("revision"), task.get("assignment_id"))
-            reader = _WorkReader(binding, observer, compact and not links)
+            reader = _WorkReader(binding, observer, compact and not links, _recovery_stage)
             row_gate = None
             if _notice_gate is not None and _notice_gate.delivery == "persistent":
                 focus_paths = {_file_focus_key(link) for link in links}
@@ -2410,7 +2452,7 @@ class WorkMemoryMixin:
                     item["_handoff_scope"] = handoff_scope
                     item["reference_role"] = "task_handoff"
                 elif row["history_only"] and not _work_source_recheck(item):
-                    _history_pointer(item)
+                    _history_pointer(item, row["history_stage"] if "history_stage" in row.keys() else None)
                 if any(link.get("task_affinity") == "context_only" for link in links):
                     item["task_affinity"] = "context_only"
                 if item["memory_id"] in seen:
@@ -2770,7 +2812,7 @@ class WorkMemoryMixin:
                         continue
                     current["summary"] = ""
                 elif item.get("reference_status") == "historical":
-                    _history_pointer(current)
+                    _history_pointer(current, item.get("_history_stage"))
                 elif _work_conclusion_upgrade_eligible(current, item.get("_preview_query"), conclusion_max_chars):
                     expanded = _work_conclusion_preview(body.get("summary", ""), item["_preview_query"],
                                                         conclusion_max_chars)
